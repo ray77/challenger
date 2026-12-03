@@ -315,6 +315,8 @@ pub struct ChallengerApp {
     /// always exactly this high – never empty space below the content.
     props_fit_h: f32,
     last_title: String,
+    /// Scroll this item into view (e.g. a new folder) on the next frame.
+    scroll_to: Option<PathBuf>,
     striped: bool,
     show_ext: bool,
     copy_text: Option<String>,
@@ -381,6 +383,7 @@ impl ChallengerApp {
             props_delta: None,
             props_fit_h: 0.0,
             last_title: String::new(),
+            scroll_to: None,
             striped: false,
             show_ext: true,
             copy_text: None,
@@ -596,6 +599,7 @@ impl ChallengerApp {
                         tab.selected.clear();
                         tab.selected.insert(p.clone());
                         let text = p.file_name().unwrap().to_string_lossy().to_string();
+                        self.scroll_to = Some(p.clone());
                         self.rename = Some(Rename { path: p, text, focus: true });
                     }
                     Err(e) => self.error = Some(tf("Element konnte nicht erstellt werden: {}", &[&e])),
@@ -2234,7 +2238,15 @@ impl ChallengerApp {
         let cut_set: HashSet<PathBuf> =
             self.clip.as_ref().filter(|c| c.cut).map(|c| c.paths.iter().cloned().collect()).unwrap_or_default();
 
-        let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, vis.len(), |ui, range| {
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(k) = self.take_scroll_index(vis) {
+            area = area.vertical_scroll_offset((k as f32 * ROW_H - ui.available_height() / 2.0).max(0.0));
+        }
+        // Rows sit directly below each other: tell show_rows there is no extra
+        // spacing, otherwise its row maths drifts and the last rows can't be reached.
+        let old_spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let out = area.show_rows(ui, ROW_H, vis.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for k in range {
                 let e = self.tab().entries[vis[k]].clone();
@@ -2321,6 +2333,7 @@ impl ChallengerApp {
                 }
             }
         });
+        ui.spacing_mut().item_spacing.y = old_spacing;
         let rest = Rect::from_min_max(pos2(full.min.x, out.inner_rect.min.y + vis.len() as f32 * ROW_H - out.state.offset.y), full.max);
         if rest.height() > 2.0 {
             let bg = ui.interact(rest.intersect(out.inner_rect), ui.id().with("listbg"), Sense::click());
@@ -2366,6 +2379,7 @@ impl ChallengerApp {
         let col_w = 260.0;
         let rows_per_col = ((full.height() - 10.0) / ROW_H).floor().max(1.0) as usize;
         let ncols = vis.len().div_ceil(rows_per_col);
+        let target = self.take_scroll_index(vis);
         egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
             let (area, bg) = ui.allocate_exact_size(vec2((ncols as f32 * col_w + 20.0).max(full.width()), full.height() - 4.0), Sense::click());
             self.background_menu(&bg);
@@ -2373,6 +2387,9 @@ impl ChallengerApp {
                 let cx = k / rows_per_col;
                 let cy = k % rows_per_col;
                 let rect = Rect::from_min_size(area.min + vec2(8.0 + cx as f32 * col_w, 6.0 + cy as f32 * ROW_H), vec2(col_w - 8.0, ROW_H));
+                if target == Some(k) {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
                 self.small_item(ui, vis, k, rect);
             }
         });
@@ -2414,6 +2431,7 @@ impl ChallengerApp {
             let col_w = 220.0;
             let per_row = ((full.width() - 16.0) / col_w).floor().max(1.0) as usize;
             let rows = vis.len().div_ceil(per_row);
+            let target = self.take_scroll_index(vis);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let (area, bg) = ui.allocate_exact_size(vec2(full.width(), (rows as f32 * ROW_H + 20.0).max(full.height() - 4.0)), Sense::click());
                 self.background_menu(&bg);
@@ -2422,6 +2440,9 @@ impl ChallengerApp {
                         area.min + vec2(8.0 + (k % per_row) as f32 * col_w, 6.0 + (k / per_row) as f32 * ROW_H),
                         vec2(col_w - 6.0, ROW_H),
                     );
+                    if target == Some(k) {
+                        ui.scroll_to_rect(rect, Some(Align::Center));
+                    }
                     self.small_item(ui, vis, k, rect);
                 }
             });
@@ -2431,6 +2452,7 @@ impl ChallengerApp {
         let cell = vec2(icon + 40.0, icon + 52.0);
         let per_row = ((full.width() - 16.0) / (cell.x + 4.0)).floor().max(1.0) as usize;
         let rows = vis.len().div_ceil(per_row);
+        let target = self.take_scroll_index(vis);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let (area, bg) = ui.allocate_exact_size(vec2(full.width(), (rows as f32 * (cell.y + 4.0) + 20.0).max(full.height() - 4.0)), Sense::click());
             self.background_menu(&bg);
@@ -2440,6 +2462,9 @@ impl ChallengerApp {
                     area.min + vec2(8.0 + (k % per_row) as f32 * (cell.x + 4.0), 8.0 + (k / per_row) as f32 * (cell.y + 4.0)),
                     cell,
                 );
+                if target == Some(k) {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
                 if !clip.intersects(rect) {
                     continue;
                 }
@@ -2476,9 +2501,12 @@ impl ChallengerApp {
 
     fn tiles_view(&mut self, ui: &mut Ui, vis: &[usize]) {
         let full = ui.available_rect_before_wrap();
-        let cell = vec2(300.0, 70.0);
+        // Tile height from the real font size: name + type + size always fit.
+        let (name_h, small_h) = ui.fonts_mut(|f| (f.row_height(&FontId::proportional(13.5)), f.row_height(&FontId::proportional(12.0))));
+        let cell = vec2(300.0, (name_h + 2.0 * small_h + 20.0).max(70.0).ceil());
         let per_row = ((full.width() - 16.0) / (cell.x + 6.0)).floor().max(1.0) as usize;
         let rows = vis.len().div_ceil(per_row);
+        let target = self.take_scroll_index(vis);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let (area, bg) = ui.allocate_exact_size(vec2(full.width(), (rows as f32 * (cell.y + 4.0) + 20.0).max(full.height() - 4.0)), Sense::click());
             self.background_menu(&bg);
@@ -2488,33 +2516,56 @@ impl ChallengerApp {
                     area.min + vec2(10.0 + (k % per_row) as f32 * (cell.x + 6.0), 8.0 + (k / per_row) as f32 * (cell.y + 4.0)),
                     cell,
                 );
+                if target == Some(k) {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
                 if !clip.intersects(rect) {
                     continue;
                 }
                 let e = self.tab().entries[vis[k]].clone();
                 let lines = vec![e.type_name(), if e.is_dir { String::new() } else { fsops::size_human(e.size) }];
-                self.rich_item(ui, vis, k, rect, &e, 48.0, lines);
+                self.rich_item_cols(ui, vis, k, rect, &e, 48.0, lines, vec![]);
             }
         });
     }
 
+    /// Position (in the shown list) of the item to scroll to, if one is pending.
+    fn take_scroll_index(&mut self, vis: &[usize]) -> Option<usize> {
+        let target = self.scroll_to.take()?;
+        let entries = &self.tab().entries;
+        vis.iter().position(|&i| entries[i].path == target)
+    }
+
     fn content_view(&mut self, ui: &mut Ui, vis: &[usize]) {
         let w = ui.available_width();
-        let h = 62.0;
-        let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, h, vis.len(), |ui, range| {
+        // Like Windows: name + type on the left, date + size on the right – two
+        // lines each. Row height comes from the real font size, so nothing is
+        // ever cut off (any resolution or text size).
+        let (name_h, small_h) = ui.fonts_mut(|f| (f.row_height(&FontId::proportional(13.5)), f.row_height(&FontId::proportional(12.0))));
+        let h = (name_h + small_h + 18.0).max(52.0).ceil();
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(k) = self.take_scroll_index(vis) {
+            area = area.vertical_scroll_offset((k as f32 * h - ui.available_height() / 2.0).max(0.0));
+        }
+        // Rows sit directly below each other: tell show_rows there is no extra
+        // spacing, otherwise its row maths drifts and the last rows can't be reached.
+        let old_spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let out = area.show_rows(ui, h, vis.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for k in range {
                 let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                 let e = self.tab().entries[vis[k]].clone();
-                let mut lines = vec![tf("Typ: {}", &[&e.type_name()])];
-                lines.push(tf("Änderungsdatum: {}", &[&fsops::fmt_time(e.modified)]));
-                if !e.is_dir {
-                    lines.push(tf("Größe: {}", &[&fsops::size_human(e.size)]));
-                }
-                self.rich_item(ui, vis, k, rect.shrink2(vec2(4.0, 1.0)), &e, 40.0, lines);
+                let lines = vec![tf("Typ: {}", &[&e.type_name()])];
+                let right = vec![
+                    tf("Änderungsdatum: {}", &[&fsops::fmt_time(e.modified)]),
+                    if e.is_dir { String::new() } else { tf("Größe: {}", &[&fsops::size_human(e.size)]) },
+                ];
+                self.rich_item_cols(ui, vis, k, rect.shrink2(vec2(4.0, 1.0)), &e, 40.0, lines, right);
                 ui.painter().line_segment([pos2(rect.min.x + 8.0, rect.max.y), pos2(rect.max.x - 8.0, rect.max.y)], Stroke::new(1.0, c_border()));
             }
         });
+        ui.spacing_mut().item_spacing.y = old_spacing;
         let rest = Rect::from_min_max(pos2(out.inner_rect.min.x, out.inner_rect.min.y + vis.len() as f32 * h - out.state.offset.y), out.inner_rect.max);
         if rest.height() > 2.0 {
             let bg = ui.interact(rest, ui.id().with("contentbg"), Sense::click());
@@ -2524,7 +2575,7 @@ impl ChallengerApp {
 
     /// Icon on the left, name and extra lines of info on the right (Kacheln / Inhalt).
     #[allow(clippy::too_many_arguments)]
-    fn rich_item(&mut self, ui: &mut Ui, vis: &[usize], k: usize, rect: Rect, e: &Entry, icon: f32, lines: Vec<String>) {
+    fn rich_item_cols(&mut self, ui: &mut Ui, vis: &[usize], k: usize, rect: Rect, e: &Entry, icon: f32, lines: Vec<String>, right: Vec<String>) {
         let resp = ui.interact(rect, ui.id().with(("rich", &e.path)), Sense::click());
         let selected = self.tab().selected.contains(&e.path);
         if selected {
@@ -2543,16 +2594,38 @@ impl ChallengerApp {
         let renaming = self.rename.as_ref().map(|r| r.path == e.path).unwrap_or(false);
         let clip = ui.painter().with_clip_rect(rect.shrink(2.0));
         let lines: Vec<String> = lines.into_iter().filter(|l| !l.is_empty()).collect();
-        let total = 18.0 + lines.len() as f32 * 16.0;
-        let mut y = rect.center().y - total / 2.0 + 9.0;
+        let right: Vec<String> = right.into_iter().filter(|l| !l.is_empty()).collect();
+        let name_font = FontId::proportional(13.5);
+        let small_font = FontId::proportional(12.0);
+        let (name_h, small_h) = ui.fonts_mut(|f| (f.row_height(&name_font), f.row_height(&small_font)));
+        let gap = 2.0;
+        // Right column (date, size): as wide as its longest line, at the right edge.
+        let right_w = right
+            .iter()
+            .map(|l| ui.painter().layout_no_wrap(l.clone(), small_font.clone(), c_muted()).size().x)
+            .fold(0.0f32, f32::max);
+        let right_x = if right.is_empty() { rect.max.x } else { (rect.max.x - right_w - 16.0).max(tx + 120.0) };
+        let left_w = (right_x - tx - 16.0).max(40.0);
+        // Left block (name + lines), vertically centred.
+        let total = name_h + lines.len() as f32 * (small_h + gap);
+        let mut y = rect.center().y - total / 2.0;
         if renaming {
-            self.rename_field(ui, Rect::from_min_size(pos2(tx, y - 11.0), vec2(rect.max.x - tx - 6.0, 22.0)));
+            self.rename_field(ui, Rect::from_min_size(pos2(tx, y + name_h / 2.0 - 11.0), vec2(rect.max.x - tx - 6.0, 22.0)));
         } else {
-            clip.text(pos2(tx, y), Align2::LEFT_CENTER, self.shown_name(e), FontId::proportional(13.5), c_text());
+            clip.galley(pos2(tx, y), elided(ui, self.shown_name(e), name_font.clone(), c_text(), left_w), c_text());
         }
+        y += name_h + gap;
         for l in &lines {
-            y += 16.0;
-            clip.text(pos2(tx, y + 1.0), Align2::LEFT_CENTER, l, FontId::proportional(12.0), c_muted());
+            clip.galley(pos2(tx, y), elided(ui, l.clone(), small_font.clone(), c_muted(), left_w), c_muted());
+            y += small_h + gap;
+        }
+        if !right.is_empty() {
+            let total = right.len() as f32 * small_h + (right.len() as f32 - 1.0) * gap;
+            let mut y = rect.center().y - total / 2.0;
+            for l in &right {
+                clip.galley(pos2(right_x, y), elided(ui, l.clone(), small_font.clone(), c_muted(), rect.max.x - right_x - 4.0), c_muted());
+                y += small_h + gap;
+            }
         }
         if !renaming {
             self.click_select(vis, k, &resp, ui);
@@ -3337,6 +3410,17 @@ impl ChallengerApp {
             DARK.store(false, std::sync::atomic::Ordering::Relaxed);
             setup_style(ctx);
         }
+        // Test aid: create a new folder (in the start folder) as if clicked.
+        if self.frame == 20 && std::env::var("CHALLENGER_SHOT_NEWFOLDER").is_ok() {
+            self.pending.push(Action::NewFolder);
+        }
+        if self.frame == 3 {
+            match std::env::var("CHALLENGER_SHOT_VIEW").as_deref() {
+                Ok("content") => self.view = ViewMode::Content,
+                Ok("tiles") => self.view = ViewMode::Tiles,
+                _ => {}
+            }
+        }
         if self.frame == 3 && std::env::var("CHALLENGER_SHOT_SHARE").is_ok() {
             self.ribbon_tab = RibbonTab::Share;
             self.ribbon_open = true;
@@ -4110,8 +4194,8 @@ fn open_terminal(p: &Path) {
 fn icon_btn(ui: &mut Ui, size: f32, enabled: bool, tip: &str, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), sense);
-    if enabled && resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), Color32::from_rgba_unmultiplied(0, 0, 0, 14));
+    if enabled {
+        hover_feedback(ui, rect, &resp);
     }
     paint(ui.painter(), rect.shrink(size * 0.28), if enabled { c_text() } else { c_disabled() });
     let resp = resp.on_hover_text(tip);
@@ -4130,8 +4214,8 @@ fn cmd_btn(ui: &mut Ui, enabled: bool, label: Option<&str>, dropdown: bool, pain
     let w = 34.0 + text_w + if dropdown { 16.0 } else { 0.0 };
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), sense);
-    if enabled && resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), Color32::from_rgba_unmultiplied(0, 0, 0, 14));
+    if enabled {
+        hover_feedback(ui, rect, &resp);
     }
     let color = if enabled { c_text() } else { c_disabled() };
     let ir = Rect::from_center_size(pos2(rect.min.x + 18.0, rect.center().y), vec2(17.0, 17.0));
@@ -4150,8 +4234,8 @@ fn toggle_btn(ui: &mut Ui, on: bool, label: &str, tip: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 40.0, 34.0), Sense::click());
     if on {
         ui.painter().rect_filled(rect, CornerRadius::same(5), c_sel());
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), Color32::from_rgba_unmultiplied(0, 0, 0, 14));
+    } else {
+        hover_feedback(ui, rect, &resp);
     }
     let ir = Rect::from_center_size(pos2(rect.min.x + 16.0, rect.center().y), vec2(15.0, 15.0));
     ui.painter().rect_stroke(ir, CornerRadius::same(2), Stroke::new(1.2, c_text()), StrokeKind::Inside);
@@ -4652,4 +4736,25 @@ fn app_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> 
             tex
         })
     }
+}
+
+/// Hover and press feedback for toolbar buttons, visible in dark and light mode
+/// (like Windows: light-grey tint on hover, stronger while pressed).
+fn hover_feedback(ui: &Ui, rect: Rect, resp: &egui::Response) {
+    let dark = dark();
+    let fill = if resp.is_pointer_button_down_on() {
+        if dark { Color32::from_white_alpha(46) } else { Color32::from_black_alpha(40) }
+    } else if resp.hovered() {
+        if dark { Color32::from_white_alpha(24) } else { Color32::from_black_alpha(18) }
+    } else {
+        return;
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+}
+
+/// One line of text, shortened with "…" if it is wider than `max_w`.
+fn elided(ui: &Ui, text: String, font: FontId, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+    job.wrap = egui::text::TextWrapping { max_width: max_w.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    ui.fonts_mut(|f| f.layout_job(job))
 }
