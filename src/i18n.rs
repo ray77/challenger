@@ -1,0 +1,407 @@
+//! Interface language: German or English.
+//!
+//! All texts in the code are written in German; `t()` returns the English
+//! version when English is active. "Automatisch" follows the system language:
+//! German only when the system is set to German, otherwise English.
+
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LangSetting {
+    Auto,
+    German,
+    English,
+}
+
+impl LangSetting {
+    pub fn key(self) -> &'static str {
+        match self {
+            LangSetting::Auto => "auto",
+            LangSetting::German => "de",
+            LangSetting::English => "en",
+        }
+    }
+    pub fn from_key(k: &str) -> Option<Self> {
+        Some(match k {
+            "auto" => LangSetting::Auto,
+            "de" => LangSetting::German,
+            "en" => LangSetting::English,
+            _ => return None,
+        })
+    }
+}
+
+// 0 = auto, 1 = German, 2 = English
+static SETTING: AtomicU8 = AtomicU8::new(0);
+
+pub fn setting() -> LangSetting {
+    match SETTING.load(Ordering::Relaxed) {
+        1 => LangSetting::German,
+        2 => LangSetting::English,
+        _ => LangSetting::Auto,
+    }
+}
+
+pub fn set(s: LangSetting) {
+    SETTING.store(
+        match s {
+            LangSetting::Auto => 0,
+            LangSetting::German => 1,
+            LangSetting::English => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// True when the operating system's language is German.
+pub fn system_is_german() -> bool {
+    static SYS: OnceLock<bool> = OnceLock::new();
+    *SYS.get_or_init(|| {
+        let loc = sys_locale::get_locale()
+            .or_else(|| std::env::var("LC_ALL").ok())
+            .or_else(|| std::env::var("LC_MESSAGES").ok())
+            .or_else(|| std::env::var("LANG").ok())
+            .unwrap_or_default()
+            .to_lowercase();
+        loc.starts_with("de")
+    })
+}
+
+/// True when the interface is shown in English.
+pub fn en() -> bool {
+    match setting() {
+        LangSetting::German => false,
+        LangSetting::English => true,
+        LangSetting::Auto => !system_is_german(),
+    }
+}
+
+/// Translate a fixed German text.
+pub fn t(de: &'static str) -> &'static str {
+    if !en() {
+        return de;
+    }
+    dict().get(de).copied().unwrap_or(de)
+}
+
+/// Translate a German template and fill in its `{}` placeholders in order.
+pub fn tf(de: &'static str, args: &[&dyn Display]) -> String {
+    let tmpl = t(de);
+    let mut out = String::with_capacity(tmpl.len() + 16);
+    let mut it = args.iter();
+    let mut rest = tmpl;
+    while let Some(i) = rest.find("{}") {
+        out.push_str(&rest[..i]);
+        if let Some(a) = it.next() {
+            out.push_str(&a.to_string());
+        }
+        rest = &rest[i + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn dict() -> &'static HashMap<&'static str, &'static str> {
+    static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    D.get_or_init(|| PAIRS.iter().copied().collect())
+}
+
+const PAIRS: &[(&str, &str)] = &[
+    // Places
+    ("Schnellzugriff", "Quick access"),
+    ("Dieser Rechner", "This Computer"),
+    ("Senden an", "Send to"),
+    ("Ordner mit Challenger öffnen", "Open folders with Challenger"),
+    ("macOS erlaubt nicht, den Finder für Ordner zu ersetzen. So geht es trotzdem: Rechtsklick auf einen Ordner → „Öffnen mit“ → Challenger, oder den Ordner auf das Challenger-Symbol im Dock ziehen.", "macOS does not allow replacing Finder for folders. What works: right-click a folder → “Open With” → Challenger, or drag the folder onto Challenger's Dock icon."),
+    ("Paketinhalt anzeigen", "Show package contents"),
+    ("Alias", "Alias"),
+    ("Symbolischer Link", "Symbolic link"),
+    ("Ziel:", "Target:"),
+    ("Ziel nicht gefunden", "Target not found"),
+    ("E-Mail-Empfänger", "Mail recipient"),
+    ("E-Mail", "Email"),
+    ("Nachrichten", "Messages"),
+    ("Desktop (Kopie)", "Desktop (copy)"),
+    ("Desktop (Alias erstellen)", "Desktop (create alias)"),
+    ("{} Alias", "{} Alias"),
+    ("Alias konnte nicht erstellt werden: {}", "Could not create alias: {}"),
+    ("AirDrop ist nicht verfügbar. Bitte AirDrop und Bluetooth/WLAN einschalten.", "AirDrop is not available. Please turn on AirDrop and Bluetooth/Wi-Fi."),
+    ("Nachrichten ist nicht verfügbar.", "Messages is not available."),
+    ("Es ist kein E-Mail-Programm eingerichtet.", "No mail program is set up."),
+    ("Dateisystem", "File System"),
+    ("Papierkorb", "Recycle Bin"),
+    ("Dokumente", "Documents"),
+    ("Bilder", "Pictures"),
+    ("Musik", "Music"),
+    // Columns
+    ("Änderungsdatum", "Date modified"),
+    ("Typ", "Type"),
+    ("Größe", "Size"),
+    ("Erstelldatum", "Date created"),
+    // Ribbon
+    ("Datei", "File"),
+    ("Start", "Home"),
+    ("Freigeben", "Share"),
+    ("Ansicht", "View"),
+    ("Neues Fenster öffnen", "Open new window"),
+    ("Im Terminal öffnen", "Open in Terminal"),
+    ("Dunkler Modus", "Dark mode"),
+    ("Schließen", "Close"),
+    ("Hilfe", "Help"),
+    ("Menüband minimieren (Strg+F1)", "Minimize the Ribbon (Ctrl+F1)"),
+    ("Menüband erweitern (Strg+F1)", "Expand the Ribbon (Ctrl+F1)"),
+    ("Zwischenablage", "Clipboard"),
+    ("Vom Schnell-\nzugriff lösen", "Unpin from\nQuick access"),
+    ("An Schnell-\nzugriff anheften", "Pin to Quick\naccess"),
+    ("Kopieren", "Copy"),
+    ("Einfügen", "Paste"),
+    ("Ausschneiden", "Cut"),
+    ("Pfad kopieren", "Copy path"),
+    ("Organisieren", "Organize"),
+    ("Verschieben\nnach", "Move\nto"),
+    ("Kopieren\nnach", "Copy\nto"),
+    ("Löschen", "Delete"),
+    ("In den Papierkorb verschieben", "Recycle"),
+    ("Entf", "Del"),
+    ("Endgültig löschen", "Permanently delete"),
+    ("Umschalt+Entf", "Shift+Del"),
+    ("Umbenennen", "Rename"),
+    ("Neu", "New"),
+    ("Neuer\nOrdner", "New\nfolder"),
+    ("Neues Element", "New item"),
+    ("Ordner", "Folder"),
+    ("Textdokument", "Text Document"),
+    ("Öffnen", "Open"),
+    ("Eigen-\nschaften", "Proper-\nties"),
+    ("Auswählen", "Select"),
+    ("Alles auswählen", "Select all"),
+    ("Nichts auswählen", "Select none"),
+    ("Auswahl umkehren", "Invert selection"),
+    ("Senden", "Send"),
+    ("ZIP-Datei\nerstellen", "Zip"),
+    ("Pfad\nkopieren", "Copy\npath"),
+    ("Mit App\nöffnen", "Open\nwith app"),
+    ("Bereiche", "Panes"),
+    ("Navigations-\nbereich", "Navigation\npane"),
+    ("Vorschaufenster", "Preview pane"),
+    ("Detailbereich", "Details pane"),
+    ("Extra große Symbole", "Extra large icons"),
+    ("Große Symbole", "Large icons"),
+    ("Mittelgroße Symbole", "Medium icons"),
+    ("Kleine Symbole", "Small icons"),
+    ("Liste", "List"),
+    ("Kacheln", "Tiles"),
+    ("Inhalt", "Content"),
+    ("Aktuelle Ansicht", "Current view"),
+    ("Sortieren\nnach", "Sort\nby"),
+    ("Aufsteigend", "Ascending"),
+    ("Absteigend", "Descending"),
+    ("Ein-/ausblenden", "Show/hide"),
+    ("Elementkontrollkästchen", "Item check boxes"),
+    ("Dateinamenerweiterungen", "File name extensions"),
+    ("Ausgeblendete Elemente", "Hidden items"),
+    ("Optionen", "Options"),
+    ("Komprimieren", "Compress"),
+    ("Komprimieren …", "Compress …"),
+    ("In neuem Fenster öffnen", "Open in new window"),
+    ("ZIP", "ZIP"),
+    ("7-Zip", "7-Zip"),
+    ("Windows-kompatibel (ohne macOS-Systemdateien)", "Windows compatible (without macOS system files)"),
+    ("Vor dem Komprimieren nachfragen", "Ask before compressing"),
+    ("\"{}\" komprimieren", "Compress \"{}\""),
+    ("{} Elemente komprimieren", "Compress {} items"),
+    ("Name:", "Name:"),
+    ("Format", "Format"),
+    ("ZIP – lässt sich überall ohne Zusatzprogramm öffnen", "ZIP – opens everywhere without extra software"),
+    ("7-Zip – kleiner, unter Windows wird 7-Zip benötigt", "7-Zip – smaller, needs 7-Zip on Windows"),
+    ("Windows-kompatibel", "Windows compatible"),
+    (
+        "Lässt macOS-Systemdateien weg (.DS_Store, ._-Dateien, .Spotlight-V100, .fseventsd, .Trashes, __MACOSX …), überspringt Verknüpfungen und ersetzt Zeichen, die Windows nicht erlaubt.",
+        "Leaves out macOS system files (.DS_Store, ._ files, .Spotlight-V100, .fseventsd, .Trashes, __MACOSX …), skips symbolic links and replaces characters Windows doesn't allow.",
+    ),
+    ("Diese Auswahl merken und nicht mehr fragen", "Remember this choice and don't ask again"),
+    ("Änderbar unter Ansicht → Optionen.", "You can change this under View → Options."),
+    ("Abbrechen", "Cancel"),
+    ("Wird abgebrochen …", "Cancelling …"),
+    ("Archiv wird abgeschlossen …", "Finishing the archive …"),
+    ("Namen werden für Windows angepasst …", "Adjusting names for Windows …"),
+    ("Teile werden zusammengefügt …", "Joining the parts …"),
+    ("{} ins Archiv geschrieben", "{} written to the archive"),
+    ("{} von {} Dateien · {} von {}", "{} of {} files · {} of {}"),
+    ("Das Archiv konnte nicht erstellt werden: {}", "The archive could not be created: {}"),
+    ("Zeilen abwechselnd hinterlegen", "Alternating row colors"),
+    ("Sprache", "Language"),
+    ("Automatisch (Systemsprache)", "Automatic (system language)"),
+    // Address bar
+    ("Zurück (Alt+Pfeil links)", "Back (Alt+Left Arrow)"),
+    ("Vorwärts (Alt+Pfeil rechts)", "Forward (Alt+Right Arrow)"),
+    ("Zuletzt besuchte Orte", "Recent locations"),
+    ("Nach oben (Alt+Pfeil nach oben)", "Up (Alt+Up Arrow)"),
+    ("Aktualisieren (F5)", "Refresh (F5)"),
+    ("\"{}\" durchsuchen", "Search {}"),
+    // Navigation pane / menus
+    ("In neuem Fenster öffnen", "Open in new window"),
+    ("Vom Schnellzugriff lösen", "Unpin from Quick access"),
+    ("An Schnellzugriff anheften", "Pin to Quick access"),
+    ("Auswerfen", "Eject"),
+    ("In neuer Registerkarte öffnen", "Open in new tab"),
+    ("Speicherort öffnen", "Open file location"),
+    ("Dateispeicherort öffnen", "Open file location"),
+    ("Strg+X", "Ctrl+X"),
+    ("Strg+C", "Ctrl+C"),
+    ("Strg+V", "Ctrl+V"),
+    ("Als Pfad kopieren", "Copy as path"),
+    ("Eigenschaften", "Properties"),
+    ("Alt+Eingabe", "Alt+Enter"),
+    ("Anzeigen", "View"),
+    ("Sortieren nach", "Sort by"),
+    ("Aktualisieren", "Refresh"),
+    ("Standardspalten wiederherstellen", "Restore default columns"),
+    // Status bar
+    ("Element", "item"),
+    ("Elemente", "items"),
+    ("    {} {} ausgewählt", "    {} {} selected"),
+    ("    Zwischenablage: {} {} ({})", "    Clipboard: {} {} ({})"),
+    ("ausgeschnitten", "cut"),
+    ("kopiert", "copied"),
+    // Content
+    ("Keine Elemente entsprechen den Suchkriterien.", "No items match your search."),
+    ("Dieser Ordner ist leer.", "This folder is empty."),
+    ("Typ: {}", "Type: {}"),
+    ("Änderungsdatum: {}", "Date modified: {}"),
+    ("Größe: {}", "Size: {}"),
+    ("Häufig verwendete Ordner ({})", "Frequent folders ({})"),
+    ("Zuletzt verwendete Dateien ({})", "Recent files ({})"),
+    (
+        "Nach dem Öffnen einiger Dateien werden hier die neuesten angezeigt.",
+        "After you've opened some files, we'll show the most recent ones here.",
+    ),
+    ("Geräte und Laufwerke", "Devices and drives"),
+    ("{} frei von {}", "{} free of {}"),
+    ("{}\nBelegt: {}\nFrei: {}\nGesamt: {}", "{}\nUsed: {}\nFree: {}\nTotal: {}"),
+    ("Wählen Sie die Datei aus, für die eine Vorschau angezeigt werden soll.", "Select a file to preview."),
+    ("Keine Vorschau verfügbar.", "No preview available."),
+    ("Wählen Sie eine Datei aus, um Details anzuzeigen.", "Select a file to see its details."),
+    ("{} Elemente ausgewählt", "{} items selected"),
+    ("Geändert", "Modified"),
+    ("Ort", "Location"),
+    ("Vorschau", "Preview"),
+    // Delete dialog
+    ("diese {} Elemente", "these {} items"),
+    ("Möchten Sie {} wirklich endgültig löschen?", "Are you sure you want to permanently delete {}?"),
+    ("Möchten Sie {} wirklich in den Papierkorb verschieben?", "Are you sure you want to move {} to the Recycle Bin?"),
+    ("Element löschen", "Delete File"),
+    ("Dieser Vorgang kann nicht rückgängig gemacht werden.", "This action can't be undone."),
+    ("Ja", "Yes"),
+    ("Nein", "No"),
+    // Properties
+    ("Eigenschaften von {} Elementen", "Properties of {} items"),
+    ("Eigenschaften von {}", "{} Properties"),
+    ("{} Elemente", "{} items"),
+    ("Dateityp:", "Type of file:"),
+    ("Mehrere Typen", "Multiple types"),
+    ("Ort:", "Location:"),
+    ("Größe:", "Size:"),
+    ("Größe auf Datenträger:", "Size on disk:"),
+    ("Status:", "Status:"),
+    ("Liegt in der Cloud (iCloud) – nur online verfügbar", "Stored in the cloud (iCloud) – available online only"),
+    ("Teilweise in der Cloud: {} von {} Dateien liegen nur in iCloud", "Partly in the cloud: {} of {} files are only in iCloud"),
+    ("Teilweise in der Cloud", "Partly in the cloud"),
+    ("Inhalt:", "Contains:"),
+    ("{} Dateien, {} Ordner", "{} Files, {} Folders"),
+    ("Geändert:", "Modified:"),
+    ("Erstellt:", "Created:"),
+    ("Attribute:", "Attributes:"),
+    ("Schreibgeschützt", "Read-only"),
+    ("Lesen/Schreiben", "Read/Write"),
+    (
+        "{} Dateien ({}) liegen nur in iCloud und sind nicht auf diesem Mac geladen – sie belegen hier fast keinen Platz.",
+        "{} files ({}) are only in iCloud and not downloaded to this Mac – they take up almost no space here.",
+    ),
+    (
+        "{} Dateien sind vom Dateisystem komprimiert gespeichert und brauchen weniger Platz als ihre Größe.",
+        "{} files are stored compressed by the file system and use less space than their size.",
+    ),
+    (
+        "Die meisten Dateien belegen auf dem Datenträger weniger Platz als ihre Größe (z. B. Platzhalter, komprimierte oder geteilte Dateien).",
+        "Most files use less space on disk than their size (for example placeholders, compressed or shared files).",
+    ),
+    ("„Größe auf Datenträger“ ist kleiner, weil:", "\"Size on disk\" is smaller because:"),
+    ("Fertig. {} Elemente konnten nicht gelesen werden (keine Berechtigung).", "Done. {} items could not be read (no permission)."),
+    ("Fertig.", "Done."),
+    ("Größe wird berechnet …", "Calculating size …"),
+    // Errors
+    ("Auf \"{}\" kann nicht zugegriffen werden.\n{}", "\"{}\" is not accessible.\n{}"),
+    ("\"{}\" wurde nicht gefunden.", "Can't find \"{}\"."),
+    ("\"{}\" konnte nicht geöffnet werden: {}", "Could not open \"{}\": {}"),
+    ("Element konnte nicht erstellt werden: {}", "Could not create the item: {}"),
+    ("Die ZIP-Datei konnte nicht erstellt werden.", "The zip file could not be created."),
+    ("Das Programm \"zip\" wurde nicht gefunden: {}", "The \"zip\" program was not found: {}"),
+    ("\"{}\" konnte nicht ausgeworfen werden.\n{}", "\"{}\" could not be ejected.\n{}"),
+    ("Auswerfen fehlgeschlagen: {}", "Eject failed: {}"),
+    ("Ein Dateiname darf kein \"/\" enthalten.", "A file name can't contain \"/\"."),
+    ("In diesem Ordner gibt es bereits ein Element namens \"{}\".", "There is already an item named \"{}\" in this folder."),
+    ("Umbenennen fehlgeschlagen: {}", "Rename failed: {}"),
+    ("Ein Ordner kann nicht in sich selbst kopiert werden.", "A folder can't be copied into itself."),
+    ("Ein Ordner kann nicht in sich selbst verschoben werden.", "A folder can't be moved into itself."),
+    ("Kein Benutzerordner", "No home folder"),
+    // New items
+    ("Neuer Ordner", "New folder"),
+    ("Neues Textdokument", "New Text Document"),
+    ("Archiv", "Archive"),
+    // Help
+    ("Tastenkürzel", "Keyboard shortcuts"),
+    ("Über Challenger", "About Challenger"),
+    ("Dateimanager für macOS", "File manager for macOS"),
+    ("Doppelklick / Eingabe", "Double-click / Enter"),
+    ("Alt+Pfeil links / Rücktaste", "Alt+Left Arrow / Backspace"),
+    ("Zurück", "Back"),
+    ("Alt+Pfeil rechts", "Alt+Right Arrow"),
+    ("Vorwärts", "Forward"),
+    ("Alt+Pfeil nach oben", "Alt+Up Arrow"),
+    ("Übergeordneter Ordner", "Parent folder"),
+    ("In den Papierkorb", "To the Recycle Bin"),
+    ("Strg+C / X / V", "Ctrl+C / X / V"),
+    ("Kopieren / Ausschneiden / Einfügen", "Copy / Cut / Paste"),
+    ("Strg+A", "Ctrl+A"),
+    ("Strg+Umschalt+N", "Ctrl+Shift+N"),
+    ("Strg+N", "Ctrl+N"),
+    ("Neues Fenster", "New window"),
+    ("Strg+F / F3", "Ctrl+F / F3"),
+    ("Suchen", "Search"),
+    ("Strg+F1", "Ctrl+F1"),
+    ("Menüband ein-/ausblenden", "Show/hide the Ribbon"),
+    ("Auf macOS gilt ⌘ statt Strg.", "On macOS use ⌘ instead of Ctrl."),
+    // File types
+    ("Dateiordner", "File folder"),
+    ("Markdown-Datei", "Markdown File"),
+    ("PDF-Dokument", "PDF Document"),
+    ("Textverarbeitungsdokument", "Word Processing Document"),
+    ("Tabellendokument", "Spreadsheet"),
+    ("Präsentation", "Presentation"),
+    ("Komprimierter Ordner", "Compressed (zipped) Folder"),
+    ("ZIP-komprimierter Ordner", "Compressed (zipped) Folder"),
+    ("7-Zip-Archiv", "7-Zip Archive"),
+    ("RAR-Archiv", "RAR Archive"),
+    ("TAR-Archiv", "TAR Archive"),
+    ("GZ-Archiv", "GZ Archive"),
+    ("XZ-Archiv", "XZ Archive"),
+    ("Programm", "Program"),
+    ("Anwendung", "Application"),
+    ("HTML-Dokument", "HTML Document"),
+    ("{}-Datei", "{} File"),
+    // Cloud
+    ("Teils in der Cloud", "Partly in the cloud"),
+    ("In der Cloud", "In the cloud"),
+    (
+        "Ein Teil der Dateien liegt nur in iCloud und ist nicht auf diesem Mac geladen.",
+        "Some files are only in iCloud and not downloaded to this Mac.",
+    ),
+    (
+        "Nur online verfügbar: liegt in iCloud und belegt auf diesem Mac fast keinen Platz. Beim Öffnen wird es heruntergeladen.",
+        "Available online only: stored in iCloud and takes up almost no space on this Mac. It is downloaded when you open it.",
+    ),
+];

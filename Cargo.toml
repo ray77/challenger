@@ -1,0 +1,44 @@
+[package]
+description = "Challenger – a file manager in the style of the classic Windows Explorer, for macOS"
+authors = ["Synthetic Development"]
+name = "challenger"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+# Capitalised: the Dock shows the program name when it runs outside the .app.
+name = "Challenger"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+open = "5"
+dirs = "6"
+sys-locale = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# zlib-rs: fast deflate engine for ZIP
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+sevenz-rust = "0.6"
+# macOS integration (AppKit, Finder, Launch Services)
+winit = { version = "0.30", default-features = false }
+objc2 = "0.5"
+objc2-foundation = { version = "0.2", features = ["NSProcessInfo", "NSString", "NSData", "NSDictionary", "NSObject", "NSURL", "NSArray", "NSError", "NSAppleEventManager", "NSAppleEventDescriptor", "NSNotification", "NSBundle"] }
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage", "NSResponder", "NSMenu", "NSMenuItem", "NSSharingService", "NSWorkspace"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Even in debug builds, compile the libraries (deflate, LZMA, image …) optimised:
+# packing and scanning run 10–50x faster than unoptimised.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
