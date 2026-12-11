@@ -1,6 +1,6 @@
 # Challenger
 
-A file manager for **macOS** in the style of the classic Windows 10 Explorer:
+A file manager for **macOS** in the style of a well-known explorer from another operating system:
 ribbon (File / Home / Share / View), address bar with breadcrumbs, search, navigation pane
 with Quick access, and Details / List / Icons / Tiles / Content views.
 
