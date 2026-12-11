@@ -253,6 +253,88 @@ enum SendTarget {
     Zip,
 }
 
+/// Renaming several items at once (like Finder's "Umbenennen" for a selection).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchMode {
+    Replace,
+    Add,
+    Format,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberStyle {
+    Index,
+    Counter,
+    Date,
+}
+
+struct BatchRename {
+    paths: Vec<PathBuf>,
+    mode: BatchMode,
+    find: String,
+    replace: String,
+    add: String,
+    add_before: bool,
+    style: NumberStyle,
+    base: String,
+    start: String,
+    num_before: bool,
+    focus: bool,
+}
+
+impl BatchRename {
+    /// New names for all items (same order as `paths`).
+    fn new_names(&self) -> Vec<String> {
+        let start: u64 = self.start.trim().parse().unwrap_or(1);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                // Folders and files without extension: the whole name is the "name".
+                let (stem, ext) = match (p.is_dir(), name.rfind('.')) {
+                    (false, Some(k)) if k > 0 => (name[..k].to_string(), name[k..].to_string()),
+                    _ => (name.clone(), String::new()),
+                };
+                match self.mode {
+                    BatchMode::Replace => {
+                        if self.find.is_empty() {
+                            name
+                        } else {
+                            name.replace(&self.find, &self.replace)
+                        }
+                    }
+                    BatchMode::Add => {
+                        if self.add_before {
+                            format!("{}{stem}{ext}", self.add)
+                        } else {
+                            format!("{stem}{}{ext}", self.add)
+                        }
+                    }
+                    BatchMode::Format => {
+                        let n = start + i as u64;
+                        let num = match self.style {
+                            NumberStyle::Index => n.to_string(),
+                            NumberStyle::Counter => format!("{n:05}"),
+                            NumberStyle::Date => format!("{today} {n}"),
+                        };
+                        // Empty "Eigenes Format": every item keeps its own name and
+                        // just gets the number (FILE → FILE 1, BILD → BILD 2 …).
+                        let base = if self.base.trim().is_empty() { stem.as_str() } else { self.base.trim() };
+                        let core = if self.num_before {
+                            format!("{num} {base}")
+                        } else {
+                            format!("{base} {num}")
+                        };
+                        format!("{core}{ext}")
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
 enum Action {
     Navigate(Loc),
     NavigateNewTab(Loc),
@@ -267,6 +349,7 @@ enum Action {
     Copy,
     Paste,
     Rename,
+    Undo,
     Delete(bool),
     SelectAll,
     SelectNone,
@@ -308,6 +391,7 @@ pub struct ChallengerApp {
     zip_win: bool,
     zip_ask: bool,
     compress_dialog: Option<CompressDialog>,
+    batch_rename: Option<BatchRename>,
     compress_job: Option<crate::compress::Job>,
     props_size: egui::Vec2,
     props_delta: Option<egui::Vec2>,
@@ -318,6 +402,15 @@ pub struct ChallengerApp {
     /// Scroll this item into view (e.g. a new folder) on the next frame.
     scroll_to: Option<PathBuf>,
     striped: bool,
+    /// Full Disk Access was asked for once (never asked again automatically).
+    fda_asked: bool,
+    /// Renames that can be undone (Cmd+Z / Ctrl+Z), newest last: (old, new).
+    undo: Vec<Vec<(PathBuf, PathBuf)>>,
+    /// Item whose long press already started renaming (until the button is released).
+    long_press_done: Option<PathBuf>,
+    long_press_target: Option<PathBuf>,
+    /// The "Festplattenvollzugriff" helper window is open.
+    fda_dialog: bool,
     show_ext: bool,
     copy_text: Option<String>,
     clip: Option<Clip>,
@@ -340,6 +433,11 @@ pub struct ChallengerApp {
     saved_settings: String,
     last_poll: std::time::Instant,
     dir_stamp: Option<(PathBuf, Option<std::time::SystemTime>, usize)>,
+    /// Folders listed before, with the folder's change time at that moment:
+    /// going back to an unchanged folder is instant (big win on a NAS).
+    dir_cache: HashMap<PathBuf, (std::time::SystemTime, Vec<Entry>)>,
+    /// Next reload may use dir_cache (navigation); own changes always re-read.
+    prefer_cache: bool,
     shot_requested: bool,
 }
 
@@ -378,6 +476,12 @@ impl ChallengerApp {
             zip_win: true,
             zip_ask: true,
             compress_dialog: None,
+            batch_rename: None,
+            fda_asked: false,
+            undo: Vec::new(),
+            long_press_done: None,
+            long_press_target: None,
+            fda_dialog: false,
             compress_job: None,
             props_size: vec2(520.0, 520.0),
             props_delta: None,
@@ -407,6 +511,8 @@ impl ChallengerApp {
             saved_settings: String::new(),
             last_poll: std::time::Instant::now(),
             dir_stamp: None,
+            dir_cache: HashMap::new(),
+            prefer_cache: false,
             shot_requested: false,
         };
         app.expanded.insert(PathBuf::from("::quick"));
@@ -439,11 +545,13 @@ impl ChallengerApp {
     fn reload(&mut self, idx: usize) {
         let show_hidden = self.show_hidden;
         let sort = self.sort;
+        let prefer_cache = std::mem::take(&mut self.prefer_cache);
         let tab = &mut self.tabs[idx];
         tab.error = None;
         tab.search_active = false;
+        let cache = &mut self.dir_cache;
         match &tab.loc {
-            Loc::Dir(p) => match fsops::read_dir(p) {
+            Loc::Dir(p) => match list_dir_cached(cache, p, prefer_cache) {
                 Ok(list) => {
                     tab.entries = list.into_iter().filter(|e| show_hidden || !e.hidden).collect();
                 }
@@ -477,6 +585,7 @@ impl ChallengerApp {
         tab.anchor = None;
         tab.search.clear();
         tab.addr_edit = None;
+        self.prefer_cache = true;
         self.rename = None;
         let a = self.active;
         self.reload(a);
@@ -545,6 +654,7 @@ impl ChallengerApp {
                     tab.selected.clear();
                     tab.search.clear();
                     let a = self.active;
+                    self.prefer_cache = true;
                     self.reload(a);
                 }
             }
@@ -556,6 +666,7 @@ impl ChallengerApp {
                     tab.selected.clear();
                     tab.search.clear();
                     let a = self.active;
+                    self.prefer_cache = true;
                     self.reload(a);
                 }
             }
@@ -646,8 +757,31 @@ impl ChallengerApp {
                     self.error = Some(errors.join("\n"));
                 }
             }
+            Action::Undo => self.undo_last(),
             Action::Rename => {
-                if let Some(p) = self.selected_paths().into_iter().next() {
+                let mut paths = self.selected_paths();
+                if paths.len() > 1 {
+                    // Numbering follows the order shown in the list.
+                    let order: HashMap<PathBuf, usize> = self.visible().iter().enumerate().map(|(k, &i)| (self.tab().entries[i].path.clone(), k)).collect();
+                    paths.sort_by_key(|p| order.get(p).copied().unwrap_or(usize::MAX));
+                    self.batch_rename = Some(BatchRename {
+                        paths,
+                        mode: BatchMode::Add,
+                        find: String::new(),
+                        replace: String::new(),
+                        add: String::new(),
+                        add_before: false,
+                        style: NumberStyle::Index,
+                        base: String::new(),
+                        start: "1".into(),
+                        num_before: false,
+                        focus: true,
+                    });
+                } else if let Some(p) = paths.into_iter().next() {
+                    if let Some(msg) = protected_message(&p) {
+                        self.error = Some(msg);
+                        return;
+                    }
                     let text = p.file_name().unwrap_or_default().to_string_lossy().to_string();
                     self.rename = Some(Rename { path: p, text, focus: true });
                 }
@@ -878,6 +1012,66 @@ impl ChallengerApp {
         self.compress_job = Some(crate::compress::start(paths, target, format, win));
     }
 
+    /// Holding the mouse button on an item for about a second (without moving)
+    /// starts renaming it – long enough that normal clicks never trigger it.
+    fn long_press_rename(&mut self, vis: &[usize], k: usize, resp: &egui::Response, ui: &Ui) {
+        const HOLD: f64 = 1.0;
+        let path = self.tabs[self.active].entries[vis[k]].path.clone();
+        if !ui.input(|i| i.pointer.primary_down()) {
+            return;
+        }
+        // Remember which item the press started on: after a while egui treats a
+        // held button as a possible drag and stops reporting "down on" for it.
+        if resp.is_pointer_button_down_on() && self.long_press_target.is_none() {
+            self.long_press_target = Some(path.clone());
+        }
+        if self.long_press_target.as_ref() != Some(&path) {
+            return;
+        }
+        if self.long_press_done.as_ref() == Some(&path) || self.rename.is_some() {
+            return;
+        }
+        let (held, moved) = ui.input(|i| {
+            let held = i.pointer.press_start_time().map(|t| i.time - t).unwrap_or(0.0);
+            let moved = match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+                (Some(a), Some(b)) => a.distance(b),
+                _ => 0.0,
+            };
+            (held, moved)
+        });
+        if moved > 6.0 || i_modifiers_any(ui) {
+            return;
+        }
+        if held >= HOLD {
+            self.long_press_done = Some(path.clone());
+            if !self.tab().loc.path().is_some() {
+                return;
+            }
+            let tab = self.tab_mut();
+            tab.selected.clear();
+            tab.selected.insert(path.clone());
+            tab.anchor = Some(k);
+            self.pending.push(Action::Rename);
+            // Show the edit field right away, while the button is still held.
+            ui.ctx().request_repaint();
+        } else {
+            // Visible feedback while holding: after a short moment the item fills
+            // up from the left with the accent colour until renaming starts.
+            const DELAY: f64 = 0.25;
+            if held > DELAY {
+                let f = (((held - DELAY) / (HOLD - DELAY)) as f32).clamp(0.0, 1.0);
+                let r = resp.rect;
+                let accent = Color32::from_rgb(40, 140, 235);
+                let fill = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + r.width() * f, r.max.y));
+                let p = ui.painter();
+                p.rect_filled(fill, 3.0, accent.gamma_multiply(0.35));
+                let bar = egui::Rect::from_min_max(egui::pos2(r.min.x, r.max.y - 3.0), egui::pos2(r.min.x + r.width() * f, r.max.y));
+                p.rect_filled(bar, 1.5, accent);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn commit_rename(&mut self) {
         let Some(r) = self.rename.take() else { return };
         let new_name = r.text.trim();
@@ -896,13 +1090,14 @@ impl ChallengerApp {
         }
         match std::fs::rename(&r.path, &target) {
             Ok(()) => {
+                self.undo.push(vec![(r.path.clone(), target.clone())]);
                 let a = self.active;
                 self.reload(a);
                 let tab = self.tab_mut();
                 tab.selected.clear();
                 tab.selected.insert(target);
             }
-            Err(e) => self.error = Some(tf("Umbenennen fehlgeschlagen: {}", &[&e])),
+            Err(e) => self.error = Some(rename_error(&r.path, &e)),
         }
     }
 
@@ -931,7 +1126,7 @@ impl ChallengerApp {
             if m.alt && i.key_pressed(Key::ArrowRight) || (m.command && i.key_pressed(Key::CloseBracket)) {
                 acts.push(Action::Forward);
             }
-            if m.alt && i.key_pressed(Key::ArrowUp) {
+            if (m.alt || m.command) && i.key_pressed(Key::ArrowUp) {
                 acts.push(Action::Up);
             }
             if i.key_pressed(Key::F5) || (m.command && i.key_pressed(Key::R)) {
@@ -966,12 +1161,15 @@ impl ChallengerApp {
             if del_key {
                 acts.push(Action::Delete(m.shift || m.alt));
             }
-            if m.alt && i.key_pressed(Key::Enter) {
+            if (m.alt && i.key_pressed(Key::Enter)) || (m.command && i.key_pressed(Key::I)) {
                 acts.push(Action::Properties);
             } else if i.key_pressed(Key::Enter) {
                 if let Some(p) = self.selected_paths().into_iter().next() {
                     acts.push(Action::Open(p));
                 }
+            }
+            if (m.command || m.ctrl) && !m.shift && i.key_pressed(Key::Z) {
+                acts.push(Action::Undo);
             }
             if m.command && i.key_pressed(Key::A) {
                 acts.push(Action::SelectAll);
@@ -1093,6 +1291,12 @@ impl ChallengerApp {
             }
             language_menu(ui);
             ui.separator();
+            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(t("Umbenennen rückgängig")).shortcut_text("⌘-Z")).clicked() {
+                self.pending.push(Action::Undo);
+            }
+            if ui.button(t("Festplattenvollzugriff …")).clicked() {
+                self.fda_dialog = true;
+            }
             if ui.button(t("Über Challenger")).clicked() {
                 self.show_about = true;
             }
@@ -1143,7 +1347,7 @@ impl ChallengerApp {
             ui.painter().rect_filled(col, CornerRadius::same(2), c_hover());
         }
         icons::chevron(ui.painter(), col.center(), 10.0, if self.ribbon_open { Dir::Up } else { Dir::Down }, c_text());
-        if cres.on_hover_text(if self.ribbon_open { t("Menüband minimieren (Strg+F1)") } else { t("Menüband erweitern (Strg+F1)") }).clicked() {
+        if cres.on_hover_text(if self.ribbon_open { t("Menüband minimieren (⌘-F1)") } else { t("Menüband erweitern (⌘-F1)") }).clicked() {
             self.ribbon_open = !self.ribbon_open;
         }
         if !self.ribbon_open {
@@ -1227,10 +1431,10 @@ impl ChallengerApp {
             let del = big_btn(ui, t("Löschen"), has_sel && in_dir, true, |p, r| icons::trash(p, r, Color32::from_rgb(220, 60, 50)));
             egui::Popup::menu(&del).show(|ui| {
                 ui.set_min_width(220.0);
-                if menu_item(ui, t("In den Papierkorb verschieben"), t("Entf"), |p, r| icons::trash(p, r, c_text())) {
+                if menu_item(ui, t("In den Papierkorb verschieben"), t("⌘-Rückschritt"), |p, r| icons::trash(p, r, c_text())) {
                     self.pending.push(Action::Delete(false));
                 }
-                if menu_item(ui, t("Endgültig löschen"), t("Umschalt+Entf"), |p, r| icons::trash(p, r, Color32::from_rgb(220, 60, 50))) {
+                if menu_item(ui, t("Endgültig löschen"), t("Wahl-⌘-Rückschritt"), |p, r| icons::trash(p, r, Color32::from_rgb(220, 60, 50))) {
                     self.pending.push(Action::Delete(true));
                 }
             });
@@ -1442,10 +1646,10 @@ impl ChallengerApp {
         let can_up = self.tab().loc != Loc::Home;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if icon_btn(ui, 30.0, can_back, t("Zurück (Alt+Pfeil links)"), |p, r, c| icons::arrow(p, r, Dir::Left, c)).clicked() {
+            if icon_btn(ui, 30.0, can_back, t("Zurück (⌘-[)"), |p, r, c| icons::arrow(p, r, Dir::Left, c)).clicked() {
                 self.pending.push(Action::Back);
             }
-            if icon_btn(ui, 30.0, can_fwd, t("Vorwärts (Alt+Pfeil rechts)"), |p, r, c| icons::arrow(p, r, Dir::Right, c)).clicked() {
+            if icon_btn(ui, 30.0, can_fwd, t("Vorwärts (⌘-])"), |p, r, c| icons::arrow(p, r, Dir::Right, c)).clicked() {
                 self.pending.push(Action::Forward);
             }
             let has_hist = can_back || can_fwd;
@@ -1465,7 +1669,7 @@ impl ChallengerApp {
                     }
                 });
             }
-            if icon_btn(ui, 30.0, can_up, t("Nach oben (Alt+Pfeil nach oben)"), |p, r, c| icons::arrow(p, r, Dir::Up, c)).clicked() {
+            if icon_btn(ui, 30.0, can_up, t("Nach oben (⌘-Pfeil nach oben)"), |p, r, c| icons::arrow(p, r, Dir::Up, c)).clicked() {
                 self.pending.push(Action::Up);
             }
             ui.add_space(6.0);
@@ -1643,7 +1847,8 @@ impl ChallengerApp {
                 } else {
                     self.expanded.insert(qa_key);
                 }
-            } else if resp.clicked() {
+            }
+            if resp.clicked() {
                 self.pending.push(Action::Navigate(Loc::Home));
             }
             if qa_open {
@@ -1687,7 +1892,8 @@ impl ChallengerApp {
                 } else {
                     self.expanded.insert(pc_key);
                 }
-            } else if resp.clicked() {
+            }
+            if resp.clicked() {
                 self.pending.push(Action::Navigate(Loc::ThisPc));
             }
             if open {
@@ -1747,7 +1953,8 @@ impl ChallengerApp {
             } else {
                 self.expanded.insert(path.to_path_buf());
             }
-        } else if resp.clicked() {
+        }
+        if resp.clicked() {
             self.pending.push(Action::Navigate(Loc::Dir(path.to_path_buf())));
         }
         self.dir_context_menu(&resp, path);
@@ -1846,7 +2053,9 @@ impl ChallengerApp {
                 return;
             }
             let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-            let count = std::fs::read_dir(&p).map(|r| r.count()).unwrap_or(0);
+            // Local: also count entries (catches every change). Network share:
+            // only the folder's change time – a full listing every 2 s is slow.
+            let count = if fsops::is_local(&p) { std::fs::read_dir(&p).map(|r| r.count()).unwrap_or(0) } else { 0 };
             let stamp = (p.clone(), mtime, count);
             if self.dir_stamp.as_ref() != Some(&stamp) {
                 let first = self.dir_stamp.as_ref().map(|s| s.0 != p).unwrap_or(true);
@@ -1940,6 +2149,7 @@ impl ChallengerApp {
     }
 
     fn click_select(&mut self, vis: &[usize], k: usize, resp: &egui::Response, ui: &Ui) {
+        self.long_press_rename(vis, k, resp, ui);
         let m = ui.input(|i| i.modifiers);
         let tab = &mut self.tabs[self.active];
         let path = tab.entries[vis[k]].path.clone();
@@ -2001,11 +2211,11 @@ impl ChallengerApp {
                 ui.close();
             }
             ui.separator();
-            if ui.add_enabled(in_dir, egui::Button::new(t("Ausschneiden")).shortcut_text("Strg+X")).clicked() {
+            if ui.add_enabled(in_dir, egui::Button::new(t("Ausschneiden")).shortcut_text("⌘-X")).clicked() {
                 self.pending.push(Action::Cut);
                 ui.close();
             }
-            if ui.add(egui::Button::new(t("Kopieren")).shortcut_text("Strg+C")).clicked() {
+            if ui.add(egui::Button::new(t("Kopieren")).shortcut_text("⌘-C")).clicked() {
                 self.pending.push(Action::Copy);
                 ui.close();
             }
@@ -2045,17 +2255,17 @@ impl ChallengerApp {
                 self.pending.push(Action::Rename);
                 ui.close();
             }
-            if ui.add_enabled(in_dir, egui::Button::new(t("Löschen")).shortcut_text("Entf")).clicked() {
+            if ui.add_enabled(in_dir, egui::Button::new(t("Löschen")).shortcut_text(t("⌘-Rückschritt"))).clicked() {
                 let shift = ui.input(|i| i.modifiers.shift);
                 self.pending.push(Action::Delete(shift));
                 ui.close();
             }
-            if ui.add_enabled(in_dir, egui::Button::new(t("Endgültig löschen")).shortcut_text("Umschalt+Entf")).clicked() {
+            if ui.add_enabled(in_dir, egui::Button::new(t("Endgültig löschen")).shortcut_text(t("Wahl-⌘-Rückschritt"))).clicked() {
                 self.pending.push(Action::Delete(true));
                 ui.close();
             }
             ui.separator();
-            if ui.add(egui::Button::new(t("Eigenschaften")).shortcut_text("Alt+Eingabe")).clicked() {
+            if ui.add(egui::Button::new(t("Eigenschaften")).shortcut_text("⌘-I")).clicked() {
                 self.pending.push(Action::Properties);
                 ui.close();
             }
@@ -2097,7 +2307,7 @@ impl ChallengerApp {
                 ui.close();
             }
             ui.separator();
-            if ui.add_enabled(can_paste, egui::Button::new(t("Einfügen")).shortcut_text("Strg+V")).clicked() {
+            if ui.add_enabled(can_paste, egui::Button::new(t("Einfügen")).shortcut_text("⌘-V")).clicked() {
                 self.pending.push(Action::Paste);
                 ui.close();
             }
@@ -2960,6 +3170,264 @@ impl ChallengerApp {
         }
     }
 
+    /// One-time help to add Challenger under Datenschutz & Sicherheit →
+    /// Festplattenvollzugriff (macOS only lets the user do that, not the app).
+    fn fda_window(&mut self, ctx: &egui::Context) {
+        // Ask once on the first normal start, only if access is really missing.
+        if !self.fda_asked && self.screenshot.is_none() && self.frame_count == 30 {
+            self.fda_asked = true;
+            if !has_full_disk_access() {
+                self.fda_dialog = true;
+            }
+        }
+        if !self.fda_dialog {
+            return;
+        }
+        let granted = has_full_disk_access();
+        let mut close = false;
+        modal(ctx, t("Festplattenvollzugriff"), |ui| {
+            ui.set_min_width(500.0);
+            if granted {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("✔").color(Color32::from_rgb(40, 170, 80)).size(18.0));
+                    ui.label(egui::RichText::new(t("Challenger hat Festplattenvollzugriff.")).strong());
+                });
+            } else {
+                ui.add(egui::Label::new(t("Damit Challenger alle Ordner zeigen kann (z. B. Mail, Safari, Time Machine, andere Benutzer) und nicht ständig nachfragt, braucht es „Festplattenvollzugriff“. Das darf nur der Benutzer selbst einschalten:")).wrap());
+                ui.add_space(8.0);
+                for (i, step) in [
+                    t("Auf „Einstellungen öffnen“ klicken – es öffnet sich „Datenschutz & Sicherheit“, Bereich „Festplattenvollzugriff“."),
+                    t("Ist Challenger in der Liste: Schalter einschalten. Sonst auf „+“ klicken und Challenger auswählen – oder Challenger aus dem Finder-Fenster in die Liste ziehen."),
+                    t("Mit Passwort oder Touch ID bestätigen und Challenger neu starten."),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.horizontal_top(|ui| {
+                        ui.label(egui::RichText::new(format!("{}.", i + 1)).strong());
+                        ui.add(egui::Label::new(*step).wrap());
+                    });
+                }
+                if let Some(app) = own_app_bundle() {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(egui::RichText::new(tf("Programm: {}", &[&app.display()])).color(c_muted()).size(12.0)).wrap());
+                }
+            }
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                if granted {
+                    if ui.add(egui::Button::new("OK").min_size(vec2(90.0, 28.0))).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                        close = true;
+                    }
+                } else {
+                    let open = ui.add(egui::Button::new(egui::RichText::new(t("Einstellungen öffnen")).color(Color32::WHITE)).fill(ACCENT).min_size(vec2(150.0, 28.0)));
+                    if open.clicked() {
+                        let _ = std::process::Command::new("/usr/bin/open")
+                            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                            .spawn();
+                        // Show the app in Finder, ready to drag into the list.
+                        if let Some(app) = own_app_bundle() {
+                            let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(app).spawn();
+                        }
+                    }
+                    if ui.add(egui::Button::new(t("Später")).min_size(vec2(90.0, 28.0))).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        close = true;
+                    }
+                }
+            });
+        });
+        if close {
+            self.fda_dialog = false;
+        }
+        if !granted {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    fn batch_rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.batch_rename.as_mut() else { return };
+        let mut cancel = false;
+        let mut apply = false;
+        let title = tf("{} Objekte umbenennen", &[&d.paths.len()]);
+        modal(ctx, &title, |ui| {
+            ui.set_min_width(520.0);
+            // Layout like Finder's "Objekte umbenennen".
+            let pos_combo = |ui: &mut Ui, id: &str, before: &mut bool| {
+                egui::ComboBox::from_id_salt(id.to_string())
+                    .width(160.0)
+                    .selected_text(if *before { t("Vor dem Namen") } else { t("Nach dem Namen") })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(before, false, t("Nach dem Namen"));
+                        ui.selectable_value(before, true, t("Vor dem Namen"));
+                    });
+            };
+            egui::ComboBox::from_id_salt("batch_mode")
+                .width(170.0)
+                .selected_text(match d.mode {
+                    BatchMode::Replace => t("Text ersetzen"),
+                    BatchMode::Add => t("Text hinzufügen"),
+                    BatchMode::Format => t("Format"),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut d.mode, BatchMode::Add, t("Text hinzufügen"));
+                    ui.selectable_value(&mut d.mode, BatchMode::Replace, t("Text ersetzen"));
+                    ui.selectable_value(&mut d.mode, BatchMode::Format, t("Format"));
+                });
+            ui.add_space(10.0);
+            let first_field = match d.mode {
+                BatchMode::Replace => {
+                    ui.horizontal(|ui| {
+                        ui.label(t("Suchen:"));
+                        let a = ui.add(egui::TextEdit::singleline(&mut d.find).desired_width(190.0));
+                        ui.add_space(8.0);
+                        ui.label(t("Ersetzen durch:"));
+                        ui.add(egui::TextEdit::singleline(&mut d.replace).desired_width(190.0));
+                        a
+                    })
+                    .inner
+                }
+                BatchMode::Add => {
+                    ui.horizontal(|ui| {
+                        let a = ui.add(egui::TextEdit::singleline(&mut d.add).desired_width(330.0));
+                        pos_combo(ui, "batch_add_pos", &mut d.add_before);
+                        a
+                    })
+                    .inner
+                }
+                BatchMode::Format => {
+                    let r = egui::Grid::new("batch_fmt").num_columns(4).spacing([8.0, 8.0]).show(ui, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(t("Format des Namens:")));
+                        egui::ComboBox::from_id_salt("batch_style")
+                            .width(170.0)
+                            .selected_text(match d.style {
+                                NumberStyle::Index => t("Name mit Index"),
+                                NumberStyle::Counter => t("Name mit Zähler"),
+                                NumberStyle::Date => t("Name und Datum"),
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut d.style, NumberStyle::Index, t("Name mit Index"));
+                                ui.selectable_value(&mut d.style, NumberStyle::Counter, t("Name mit Zähler"));
+                                ui.selectable_value(&mut d.style, NumberStyle::Date, t("Name und Datum"));
+                            });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(t("Ort:")));
+                        pos_combo(ui, "batch_num_pos", &mut d.num_before);
+                        ui.end_row();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(t("Eigenes Format:")));
+                        let a = ui.add(egui::TextEdit::singleline(&mut d.base).desired_width(170.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(t("Beginnt mit:")));
+                        ui.add(egui::TextEdit::singleline(&mut d.start).desired_width(160.0));
+                        ui.end_row();
+                        a
+                    });
+                    r.inner
+                }
+            };
+            if d.focus {
+                first_field.request_focus();
+                d.focus = false;
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            let names = d.new_names();
+            let example = names.first().cloned().unwrap_or_default();
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                let ok = ui.add(egui::Button::new(egui::RichText::new(t("Umbenennen")).color(Color32::WHITE)).fill(ACCENT).min_size(vec2(110.0, 28.0)));
+                if ok.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                    apply = true;
+                }
+                if ui.add(egui::Button::new(t("Abbrechen")).min_size(vec2(90.0, 28.0))).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    cancel = true;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(tf("Beispiel: {}", &[&example])).color(c_muted())).truncate());
+                });
+            });
+        });
+        if cancel {
+            self.batch_rename = None;
+            return;
+        }
+        if !apply {
+            return;
+        }
+        let d = self.batch_rename.take().unwrap();
+        let names = d.new_names();
+        // Check everything first: no "/", no empty name, no duplicates, nothing overwritten.
+        let mut seen = HashSet::new();
+        let mut plan = vec![];
+        for (p, n) in d.paths.iter().zip(&names) {
+            let n = n.trim();
+            if n.is_empty() || n.contains('/') {
+                self.error = Some(tf("Ungültiger Name: \"{}\"", &[&n]));
+                return;
+            }
+            let target = p.with_file_name(n);
+            if !seen.insert(target.clone()) {
+                self.error = Some(tf("Der Name \"{}\" käme mehrfach vor.", &[&n]));
+                return;
+            }
+            if &target != p {
+                if target.exists() && !d.paths.contains(&target) {
+                    self.error = Some(tf("In diesem Ordner gibt es bereits ein Element namens \"{}\".", &[&n]));
+                    return;
+                }
+                plan.push((p.clone(), target));
+            }
+        }
+        let done = self.apply_renames(&plan);
+        if !done.is_empty() {
+            self.undo.push(plan.into_iter().filter(|(_, to)| done.contains(to)).collect());
+        }
+        let tab = self.tab_mut();
+        tab.selected = done;
+    }
+
+    /// Renames (old → new) in two steps via temporary names, so swapping names
+    /// between items works. Returns the new paths that succeeded; reloads.
+    fn apply_renames(&mut self, plan: &[(PathBuf, PathBuf)]) -> HashSet<PathBuf> {
+        let mut temp = vec![];
+        let mut errors = vec![];
+        for (i, (from, to)) in plan.iter().enumerate() {
+            let tmp = from.with_file_name(format!(".challenger-rename-{}-{i}", std::process::id()));
+            match std::fs::rename(from, &tmp) {
+                Ok(()) => temp.push((tmp, from.clone(), to.clone())),
+                Err(e) => errors.push(rename_error(from, &e)),
+            }
+        }
+        let mut done = HashSet::new();
+        for (tmp, from, to) in temp {
+            if to.exists() {
+                let _ = std::fs::rename(&tmp, &from);
+                errors.push(tf("In diesem Ordner gibt es bereits ein Element namens \"{}\".", &[&to.file_name().unwrap_or_default().to_string_lossy()]));
+                continue;
+            }
+            match std::fs::rename(&tmp, &to) {
+                Ok(()) => {
+                    done.insert(to);
+                }
+                Err(e) => {
+                    let _ = std::fs::rename(&tmp, &from);
+                    errors.push(rename_error(&from, &e));
+                }
+            }
+        }
+        if !errors.is_empty() {
+            self.error = Some(errors.join("\n"));
+        }
+        let a = self.active;
+        self.reload(a);
+        done
+    }
+
+    /// Cmd+Z / Ctrl+Z: undo the last rename (single or several items).
+    fn undo_last(&mut self) {
+        let Some(step) = self.undo.pop() else { return };
+        let back: Vec<(PathBuf, PathBuf)> = step.into_iter().map(|(old, new)| (new, old)).collect();
+        let done = self.apply_renames(&back);
+        let tab = self.tab_mut();
+        tab.selected = done;
+    }
+
     fn compress_dialogs(&mut self, ctx: &egui::Context) {
         use crate::compress::Format;
         let mut start: Option<(PathBuf, Vec<PathBuf>, String, Format, bool, bool)> = None;
@@ -3129,6 +3597,8 @@ impl ChallengerApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.compress_dialogs(ctx);
+        self.batch_rename_dialog(ctx);
+        self.fda_window(ctx);
         if let Some(c) = &self.confirm {
             let n = c.paths.len();
             let permanent = c.permanent;
@@ -3410,6 +3880,30 @@ impl ChallengerApp {
             DARK.store(false, std::sync::atomic::Ordering::Relaxed);
             setup_style(ctx);
         }
+        // Test aid: select everything and open "Umbenennen" (several items).
+        if std::env::var("CHALLENGER_SHOT_BATCH").is_ok() {
+            if self.frame == 10 {
+                self.pending.push(Action::SelectAll);
+            }
+            if self.frame == 12 {
+                self.pending.push(Action::Rename);
+            }
+            if self.frame == 14 {
+                if let Some(d) = self.batch_rename.as_mut() {
+                    match std::env::var("CHALLENGER_SHOT_BATCH").as_deref() {
+                        Ok("replace") => d.mode = BatchMode::Replace,
+                        Ok("format") => d.mode = BatchMode::Format,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if self.frame == 5 && std::env::var("CHALLENGER_SHOT_KEYS").is_ok() {
+            self.show_help = true;
+        }
+        if self.frame == 5 && std::env::var("CHALLENGER_SHOT_FDA").is_ok() {
+            self.fda_dialog = true;
+        }
         // Test aid: create a new folder (in the start folder) as if clicked.
         if self.frame == 20 && std::env::var("CHALLENGER_SHOT_NEWFOLDER").is_ok() {
             self.pending.push(Action::NewFolder);
@@ -3428,7 +3922,8 @@ impl ChallengerApp {
         if self.frame == 5 && std::env::var("CHALLENGER_SHOT_PROPS").is_ok() {
             self.pending.push(Action::Properties);
         }
-        if self.frame >= 120 && !self.shot_requested {
+        let shot_at: u32 = std::env::var("CHALLENGER_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        if self.frame >= shot_at && !self.shot_requested {
             self.shot_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
@@ -3671,6 +4166,7 @@ impl ChallengerApp {
             format!("zip_ask={}", b(self.zip_ask)),
             format!("props_size={}x{}", self.props_size.x.round(), self.props_size.y.round()),
             format!("striped={}", b(self.striped)),
+            format!("fda_asked={}", b(self.fda_asked)),
             format!("nav={}", b(self.show_nav)),
             format!("nav_width={}", self.nav_width.round()),
             format!(
@@ -3741,6 +4237,9 @@ impl ChallengerApp {
         }
         if let Some(v) = flag("striped") {
             self.striped = v;
+        }
+        if let Some(v) = flag("fda_asked") {
+            self.fda_asked = v;
         }
         if let Some((w, h)) = m.get("props_size").and_then(|v| v.split_once('x')) {
             if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
@@ -3850,6 +4349,54 @@ impl ChallengerApp {
 }
 
 impl eframe::App for ChallengerApp {
+    /// Test aid (screenshot mode): CHALLENGER_SHOT_CLICK="x,y;x,y" clicks these
+    /// points (in window points) at frames 30, 50, 70 …
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.screenshot.is_none() {
+            return;
+        }
+        // CHALLENGER_SHOT_UNDO: press Cmd+Z at frame 90.
+        if self.frame == 90 && std::env::var("CHALLENGER_SHOT_UNDO").is_ok() {
+            let modifiers = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
+            raw.modifiers = modifiers;
+            raw.events.push(egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers });
+        }
+        // CHALLENGER_SHOT_HOLD="x,y,frames": press at frame 30, release after `frames`.
+        if let Ok(spec) = std::env::var("CHALLENGER_SHOT_HOLD") {
+            let v: Vec<f32> = spec.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            if v.len() == 3 {
+                let pos = pos2(v[0], v[1]);
+                let up = 30 + v[2] as u32;
+                if self.frame >= 28 && self.frame <= up {
+                    raw.events.push(egui::Event::PointerMoved(pos));
+                }
+                if self.frame == 30 || self.frame == up {
+                    raw.events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: self.frame == 30, modifiers: Default::default() });
+                }
+            }
+        }
+        // CHALLENGER_SHOT_TYPE: text typed at frame 40.
+        if self.frame == 40 {
+            if let Ok(txt) = std::env::var("CHALLENGER_SHOT_TYPE") {
+                raw.events.push(egui::Event::Text(txt));
+            }
+        }
+        let Ok(spec) = std::env::var("CHALLENGER_SHOT_CLICK") else { return };
+        for (n, pt) in spec.split(';').enumerate() {
+            let Some((x, y)) = pt.split_once(',') else { continue };
+            let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) else { continue };
+            let pos = pos2(x, y);
+            let f = 30 + n as u32 * 20;
+            if self.frame == f - 2 {
+                raw.events.push(egui::Event::PointerMoved(pos));
+            }
+            if self.frame == f || self.frame == f + 1 {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: self.frame == f, modifiers: Default::default() });
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.frame_count == 1 {
             crate::set_mac_app_icon();
@@ -3873,6 +4420,10 @@ impl eframe::App for ChallengerApp {
             }
         }
         self.frame_count = self.frame_count.saturating_add(1);
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.long_press_done = None;
+            self.long_press_target = None;
+        }
         self.screenshot_step(ctx);
         self.poll_changes(ctx);
         self.save_settings_if_changed(ctx);
@@ -3959,20 +4510,22 @@ impl eframe::App for ChallengerApp {
                     egui::Grid::new("keys").num_columns(2).spacing([20.0, 4.0]).show(ui, |ui| {
                         for (k, d) in [
                             (t("Doppelklick / Eingabe"), t("Öffnen")),
-                            (t("Alt+Pfeil links / Rücktaste"), t("Zurück")),
-                            (t("Alt+Pfeil rechts"), t("Vorwärts")),
-                            (t("Alt+Pfeil nach oben"), t("Übergeordneter Ordner")),
-                            ("F2", t("Umbenennen")),
-                            (t("Entf"), t("In den Papierkorb")),
-                            (t("Umschalt+Entf"), t("Endgültig löschen")),
-                            (t("Strg+C / X / V"), t("Kopieren / Ausschneiden / Einfügen")),
-                            (t("Strg+A"), t("Alles auswählen")),
-                            (t("Strg+Umschalt+N"), t("Neuer Ordner")),
-                            (t("Strg+N"), t("Neues Fenster")),
-                            (t("Strg+F / F3"), t("Suchen")),
-                            ("F5", t("Aktualisieren")),
-                            (t("Strg+F1"), t("Menüband ein-/ausblenden")),
-                            (t("Alt+Eingabe"), t("Eigenschaften")),
+                            (t("⌘-[ / Wahl-Pfeil links / Rückschritt"), t("Zurück")),
+                            (t("⌘-] / Wahl-Pfeil rechts"), t("Vorwärts")),
+                            (t("⌘-Pfeil nach oben / Wahl-Pfeil nach oben"), t("Übergeordneter Ordner")),
+                            (t("F2 / Maustaste lange halten"), t("Umbenennen")),
+                            ("⌘-Z", t("Umbenennen rückgängig")),
+                            (t("⌘-Rückschritt / Entf"), t("In den Papierkorb")),
+                            (t("Wahl-⌘-Rückschritt / Umschalt-Entf"), t("Endgültig löschen")),
+                            ("⌘-C / ⌘-X / ⌘-V", t("Kopieren / Ausschneiden / Einfügen")),
+                            ("⌘-A", t("Alles auswählen")),
+                            (t("Umschalt-⌘-N"), t("Neuer Ordner")),
+                            ("⌘-N", t("Neues Fenster")),
+                            ("⌘-W", t("Fenster schließen")),
+                            ("⌘-F / F3", t("Suchen")),
+                            ("⌘-R / F5", t("Aktualisieren")),
+                            ("⌘-F1", t("Menüband ein-/ausblenden")),
+                            (t("⌘-I / Wahl-Eingabe"), t("Eigenschaften")),
                         ] {
                             ui.label(egui::RichText::new(k).strong());
                             ui.label(d);
@@ -3980,7 +4533,6 @@ impl eframe::App for ChallengerApp {
                         }
                     });
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(t("Auf macOS gilt ⌘ statt Strg.")).color(c_muted()));
                 });
             self.show_help = open;
         }
@@ -4292,13 +4844,19 @@ fn nav_row(
         ui.painter().rect_filled(r, CornerRadius::same(4), c_hover());
     }
     let x = rect.min.x + 4.0 + depth as f32 * 14.0;
-    let chev_rect = Rect::from_center_size(pos2(x + 9.0, rect.center().y), vec2(18.0, 22.0));
+    // Generous hit area for the arrow (easy to hit for everyone).
+    let chev_rect = Rect::from_center_size(pos2(x + 9.0, rect.center().y), vec2(26.0, 28.0));
     let mut chev_clicked = false;
     if let Some(open) = expand {
         let cr = ui.interact(chev_rect, resp.id.with("chev"), Sense::click());
         let color = if cr.hovered() { c_text() } else { c_muted() };
         icons::chevron(ui.painter(), chev_rect.center(), 8.0, if open { Dir::Down } else { Dir::Right }, color);
         chev_clicked = cr.clicked();
+        // Clicking the name opens the branch too (and closes it when it is
+        // already open and shown) – not only the small arrow.
+        if resp.clicked() && (!open || selected) {
+            chev_clicked = true;
+        }
     }
     paint(ui.painter(), Rect::from_center_size(pos2(x + 30.0, rect.center().y), vec2(16.0, 16.0)));
     ui.painter().with_clip_rect(r).text(pos2(x + 46.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), c_text());
@@ -4321,7 +4879,7 @@ fn section_title(ui: &mut Ui, t: &str) {
 fn modal(ctx: &egui::Context, title: &str, add: impl FnOnce(&mut Ui)) {
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("modal_shade"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -4331,7 +4889,9 @@ fn modal(ctx: &egui::Context, title: &str, add: impl FnOnce(&mut Ui)) {
         .id(egui::Id::new(("modal", title)))
         .collapsible(false)
         .resizable(false)
-        .order(egui::Order::Tooltip)
+        // Foreground (not Tooltip): drop-down lists and menus of the dialog
+        // must open above it.
+        .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .min_width(380.0)
         .max_width(520.0)
@@ -4757,4 +5317,129 @@ fn elided(ui: &Ui, text: String, font: FontId, color: Color32, max_w: f32) -> st
     let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
     job.wrap = egui::text::TextWrapping { max_width: max_w.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Lists a folder, reusing the last listing when the folder hasn't changed
+/// since (its change time is the same – one quick check, even over the network).
+fn list_dir_cached(
+    cache: &mut HashMap<PathBuf, (std::time::SystemTime, Vec<Entry>)>,
+    p: &Path,
+    prefer_cache: bool,
+) -> std::io::Result<Vec<Entry>> {
+    let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if prefer_cache {
+        if let (Some(m), Some((cm, list))) = (mtime, cache.get(p)) {
+            if *cm == m {
+                return Ok(list.clone());
+            }
+        }
+    }
+    let list = fsops::read_dir(p)?;
+    match mtime {
+        // Not when the folder changed in the last 2 s: a change within the same
+        // clock tick could otherwise go unnoticed.
+        Some(m) if m.elapsed().map(|d| d.as_secs() >= 2).unwrap_or(false) => {
+            if cache.len() > 200 {
+                cache.clear();
+            }
+            cache.insert(p.to_path_buf(), (m, list.clone()));
+        }
+        _ => {
+            cache.remove(p);
+        }
+    }
+    Ok(list)
+}
+
+/// Folders macOS protects (Finder can't rename them either).
+fn protected_message(p: &Path) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let special = ["Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music", "Library", "Public", "Applications"];
+    let is_special = p.parent() == Some(home.as_path())
+        && p.file_name().map(|n| special.iter().any(|s| n == *s)).unwrap_or(false);
+    if is_special || p == home.as_path() {
+        Some(tf(
+            "\"{}\" ist ein Systemordner von macOS und kann nicht umbenannt werden – auch nicht im Finder.",
+            &[&display_name(p)],
+        ))
+    } else {
+        None
+    }
+}
+
+fn rename_error(p: &Path, e: &std::io::Error) -> String {
+    if let Some(m) = protected_message(p) {
+        return m;
+    }
+    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        tf("Keine Berechtigung, \"{}\" umzubenennen. Der Ordner oder die Datei ist geschützt oder gehört einem anderen Benutzer.", &[&name])
+    } else {
+        tf("\"{}\" konnte nicht umbenannt werden: {}", &[&name, &e])
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    #[test]
+    fn batch_names() {
+        let dir = std::env::temp_dir().join(format!("ch-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<PathBuf> = ["Scan 1.jpeg", "Scan 2.jpeg"].iter().map(|n| { let p = dir.join(n); std::fs::write(&p, "x").unwrap(); p }).collect();
+        let mut b = BatchRename { paths, mode: BatchMode::Add, find: "Scan".into(), replace: "Foto".into(), add: ".scummvm".into(), add_before: false, style: NumberStyle::Counter, base: "Urlaub".into(), start: "7".into(), num_before: false, focus: false };
+        assert_eq!(b.new_names(), vec!["Scan 1.scummvm.jpeg", "Scan 2.scummvm.jpeg"]);
+        b.mode = BatchMode::Replace;
+        assert_eq!(b.new_names(), vec!["Foto 1.jpeg", "Foto 2.jpeg"]);
+        b.mode = BatchMode::Format;
+        assert_eq!(b.new_names(), vec!["Urlaub 00007.jpeg", "Urlaub 00008.jpeg"]);
+        b.base.clear();
+        assert_eq!(b.new_names(), vec!["Scan 1 00007.jpeg", "Scan 2 00008.jpeg"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Full Disk Access: only then can these system-protected folders be listed
+/// (without it macOS answers "Operation not permitted" – and never asks).
+fn has_full_disk_access() -> bool {
+    let mut probes = vec![PathBuf::from("/Library/Application Support/com.apple.TCC")];
+    if let Some(home) = dirs::home_dir() {
+        probes.push(home.join("Library/Safari"));
+        probes.push(home.join("Library/Mail"));
+    }
+    let mut denied = false;
+    for p in probes {
+        match std::fs::read_dir(&p) {
+            Ok(_) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = true,
+            Err(_) => {}
+        }
+    }
+    !denied
+}
+
+/// Challenger.app (the running bundle, or the built / installed one).
+fn own_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if let Some(app) = exe.ancestors().find(|p| p.extension().map(|e| e == "app").unwrap_or(false)) {
+        return Some(app.to_path_buf());
+    }
+    let mut cands = vec![PathBuf::from("/Applications/Challenger.app")];
+    if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        cands.insert(0, root.join("dist/Challenger.app"));
+    }
+    cands.into_iter().find(|p| p.is_dir())
+}
+
+#[cfg(test)]
+mod fda_tests {
+    #[test]
+    fn fda_probe_runs() {
+        println!("fda: {}", super::has_full_disk_access());
+        println!("app: {:?}", super::own_app_bundle());
+    }
+}
+
+fn i_modifiers_any(ui: &Ui) -> bool {
+    ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.alt || i.modifiers.ctrl)
 }

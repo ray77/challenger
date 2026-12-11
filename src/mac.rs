@@ -31,6 +31,14 @@ declare_class!(
         fn show_about(&self, _sender: Option<&AnyObject>) {
             show_about_panel();
         }
+
+        /// Dock menu "Neues Fenster": another Challenger window.
+        #[method(newWindow:)]
+        fn new_window(&self, _sender: Option<&AnyObject>) {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        }
     }
 );
 
@@ -76,6 +84,10 @@ pub fn install() {
         if let Some(icon) = challenger_icon() {
             app.setApplicationIconImage(Some(&icon));
         }
+        give_program_file_icon();
+        let dock_handler: Retained<AboutHandler> = msg_send_id![super(AboutHandler::alloc().set_ivars(())), init];
+        install_dock_menu(&app, dock_handler.as_ref());
+        std::mem::forget(dock_handler);
         let Some(menu) = app.mainMenu() else { return };
         let Some(app_item) = menu.itemAtIndex(0) else { return };
         let Some(app_menu) = app_item.submenu() else { return };
@@ -352,5 +364,64 @@ mod tests {
         let back = super::resolve_alias(&alias).unwrap();
         assert_eq!(back.file_name().unwrap(), "ziel.txt");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dock menu (right-click on the Dock icon): "Neues Fenster".
+
+static DOCK_MENU: std::sync::atomic::AtomicPtr<AnyObject> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+unsafe extern "C" fn dock_menu(_this: *mut AnyObject, _cmd: objc2::runtime::Sel, _app: *mut AnyObject) -> *mut AnyObject {
+    DOCK_MENU.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// winit owns the application delegate; add `applicationDockMenu:` to its class.
+unsafe fn install_dock_menu(app: &NSApplication, target: &AnyObject) {
+    use objc2_app_kit::{NSMenu, NSMenuItem};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let menu = NSMenu::new(mtm);
+    let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+        mtm.alloc(),
+        &NSString::from_str(crate::i18n::t("Neues Fenster")),
+        Some(sel!(newWindow:)),
+        &NSString::from_str(""),
+    );
+    item.setTarget(Some(target));
+    menu.addItem(&item);
+    let raw = Retained::into_raw(menu) as *mut AnyObject; // kept for the whole run
+    DOCK_MENU.store(raw, std::sync::atomic::Ordering::Relaxed);
+    let delegate: Option<Retained<AnyObject>> = msg_send_id![app, delegate];
+    let Some(delegate) = delegate else { return };
+    let cls = delegate.class() as *const objc2::runtime::AnyClass as *mut objc2::runtime::AnyClass;
+    let imp: objc2::ffi::IMP = Some(std::mem::transmute::<
+        unsafe extern "C" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject) -> *mut AnyObject,
+        unsafe extern "C" fn(),
+    >(dock_menu));
+    objc2::ffi::class_addMethod(cls as *mut objc2::ffi::objc_class, sel!(applicationDockMenu:).as_ptr(), imp, c"@@:@".as_ptr());
+}
+
+/// When the plain program runs (not Challenger.app), the Dock shows the
+/// program file's own icon after quitting – a generic "exec" tile. Give the
+/// file Challenger's icon (once per build; a rebuild replaces the file).
+fn give_program_file_icon() {
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceIconCreationOptions};
+    let Ok(exe) = std::env::current_exe() else { return };
+    if exe.ancestors().any(|p| p.extension().map(|e| e == "app").unwrap_or(false)) {
+        return;
+    }
+    // A custom icon is stored as a resource fork: skip if it is already there.
+    let rsrc = exe.join("..namedfork/rsrc");
+    if std::fs::metadata(&rsrc).map(|m| m.len() > 0).unwrap_or(false) {
+        return;
+    }
+    let Some(icon) = challenger_icon() else { return };
+    // SAFETY: AppKit call on the main thread with a valid image and path.
+    unsafe {
+        NSWorkspace::sharedWorkspace().setIcon_forFile_options(
+            Some(&icon),
+            &NSString::from_str(&exe.to_string_lossy()),
+            NSWorkspaceIconCreationOptions(0),
+        );
     }
 }

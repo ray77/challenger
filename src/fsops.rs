@@ -157,15 +157,37 @@ pub fn kind_of(is_dir: bool, ext: &str) -> Kind {
 }
 
 pub fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
+    // Network drives (NAS, SMB, AFP, NFS): skip everything that reads inside
+    // other files or folders – each extra access is a slow network round trip.
+    let local = is_local(path);
     let mut out = Vec::new();
     for item in fs::read_dir(path)? {
         let Ok(item) = item else { continue };
-        out.push(entry_from(item.path()));
+        out.push(entry_from_ext(item.path(), local));
     }
     Ok(out)
 }
 
+/// True for disks in or attached to this Mac; false for network shares.
+pub fn is_local(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return true };
+    // SAFETY: statfs fills the zeroed struct; the path is a valid C string.
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::statfs(c.as_ptr(), &mut st) != 0 {
+            return true;
+        }
+        st.f_flags & (libc::MNT_LOCAL as u32) != 0
+    }
+}
+
 pub fn entry_from(path: PathBuf) -> Entry {
+    let local = is_local(&path);
+    entry_from_ext(path, local)
+}
+
+fn entry_from_ext(path: PathBuf, local: bool) -> Entry {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -179,8 +201,10 @@ pub fn entry_from(path: PathBuf) -> Entry {
             Ok(m) if is_dir => {
                 if file_flags(m).0 {
                     Cloud::Full
-                } else {
+                } else if local {
                     folder_cloud_state(&path)
+                } else {
+                    Cloud::Local
                 }
             }
             Ok(m) => {
@@ -198,7 +222,7 @@ pub fn entry_from(path: PathBuf) -> Entry {
     let ext_odd = Path::new(&name).extension().map(|e| e.to_string_lossy().contains(' ')).unwrap_or(true);
     let link = if is_symlink {
         Link::Symlink
-    } else if !is_dir && size > 0 && size <= 256 * 1024 && ext_odd && is_alias_file(&path) {
+    } else if local && !is_dir && size > 0 && size <= 256 * 1024 && ext_odd && is_alias_file(&path) {
         Link::Alias
     } else {
         Link::None
@@ -531,5 +555,23 @@ pub fn folder_cloud_state(dir: &Path) -> Cloud {
         (0, _) => Cloud::Local,
         (_, 0) => Cloud::Full,
         _ => Cloud::Partial,
+    }
+}
+
+#[cfg(test)]
+mod nas_bench {
+    /// NAS=/Volumes/video cargo test nas_listing -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn nas_listing() {
+        let Ok(p) = std::env::var("NAS") else { return };
+        let p = std::path::PathBuf::from(p);
+        println!("local: {}", super::is_local(&p));
+        let t = std::time::Instant::now();
+        let n = super::read_dir(&p).unwrap().len();
+        println!("new: {n} entries in {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let n = std::fs::read_dir(&p).unwrap().flatten().map(|e| super::entry_from_ext(e.path(), true)).count();
+        println!("old (as local): {n} entries in {:?}", t.elapsed());
     }
 }

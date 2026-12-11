@@ -2,7 +2,7 @@
 description = "Challenger – a file manager in the style of the classic Windows Explorer, for macOS"
 authors = ["Synthetic Development"]
 name = "challenger"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 build = "build.rs"
 
