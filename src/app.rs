@@ -338,6 +338,8 @@ impl BatchRename {
 enum Action {
     Navigate(Loc),
     NavigateNewTab(Loc),
+    /// Show these items selected in their folder ("Show in Finder"); bool = may reuse the current tab.
+    Reveal(Vec<PathBuf>, bool),
     Open(PathBuf),
     Back,
     Forward,
@@ -411,6 +413,8 @@ pub struct ChallengerApp {
     long_press_target: Option<PathBuf>,
     /// The "Festplattenvollzugriff" helper window is open.
     fda_dialog: bool,
+    /// "macOS-Systemintegration" dialog; Some(state of the file viewer setting).
+    sysint: Option<bool>,
     show_ext: bool,
     copy_text: Option<String>,
     clip: Option<Clip>,
@@ -482,6 +486,7 @@ impl ChallengerApp {
             long_press_done: None,
             long_press_target: None,
             fda_dialog: false,
+            sysint: None,
             compress_job: None,
             props_size: vec2(520.0, 520.0),
             props_delta: None,
@@ -591,6 +596,36 @@ impl ChallengerApp {
         self.reload(a);
     }
 
+    /// Opens the folder of `items` and selects them (like "Show in Finder").
+    /// A tab that already shows the folder is reused; otherwise the current
+    /// tab (`here`) or a new tab.
+    fn reveal(&mut self, items: Vec<PathBuf>, here: bool) {
+        let Some(first) = items.first() else { return };
+        let Some(dir) = first.parent().map(|p| p.to_path_buf()) else {
+            self.navigate(Loc::Dir(first.clone()));
+            return;
+        };
+        let loc = Loc::Dir(dir);
+        if let Some(i) = self.tabs.iter().position(|t| t.loc == loc) {
+            self.active = i;
+            self.reload(i);
+        } else if here {
+            self.navigate(loc);
+        } else {
+            self.handle(Action::NavigateNewTab(loc));
+        }
+        if !self.show_hidden && items.iter().any(|p| p.file_name().map(|n| n.to_string_lossy().starts_with('.')).unwrap_or(false)) {
+            self.show_hidden = true;
+            let a = self.active;
+            self.reload(a);
+        }
+        let tab = self.tab_mut();
+        tab.selected = items.iter().filter(|p| p.parent() == first.parent()).cloned().collect();
+        tab.search.clear();
+        tab.anchor = None;
+        self.scroll_to = Some(first.clone());
+    }
+
     fn visible(&self) -> Vec<usize> {
         let tab = self.tab();
         let q = tab.search.to_lowercase();
@@ -646,6 +681,7 @@ impl ChallengerApp {
                 self.reload(a);
             }
             Action::Open(p) => self.open_entry(p),
+            Action::Reveal(items, here) => self.reveal(items, here),
             Action::Back => {
                 let tab = self.tab_mut();
                 if let Some(l) = tab.back.pop() {
@@ -1615,18 +1651,9 @@ impl ChallengerApp {
                     setup_style(ui.ctx());
                 }
                 ui.checkbox(&mut self.striped, t("Zeilen abwechselnd hinterlegen"));
-                {
-                    // macOS no longer lets any app replace Finder for folders
-                    // (Launch Services answers -50), so explain the ways that work.
-                    ui.label(egui::RichText::new(t("Ordner mit Challenger öffnen")).strong());
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(t("macOS erlaubt nicht, den Finder für Ordner zu ersetzen. So geht es trotzdem: Rechtsklick auf einen Ordner → „Öffnen mit“ → Challenger, oder den Ordner auf das Challenger-Symbol im Dock ziehen."))
-                                .color(c_muted())
-                                .size(12.0),
-                        )
-                        .wrap(),
-                    );
+                if ui.button(t("macOS-Systemintegration …")).clicked() {
+                    self.sysint = Some(crate::mac::file_viewer_is_challenger());
+                    ui.close();
                 }
                 ui.separator();
                 ui.label(egui::RichText::new(t("Komprimieren")).strong());
@@ -3244,6 +3271,72 @@ impl ChallengerApp {
         }
     }
 
+    /// "macOS-Systemintegration": Challenger as file viewer ("Show in Finder"),
+    /// permissions, and a way back to Finder.
+    fn sysint_window(&mut self, ctx: &egui::Context) {
+        let Some(on) = self.sysint else { return };
+        let granted = has_full_disk_access();
+        let mut close = false;
+        let mut set: Option<bool> = None;
+        let mut restore = false;
+        let mut fda = false;
+        modal(ctx, t("macOS-Systemintegration"), |ui| {
+            ui.set_min_width(540.0);
+            ui.set_max_width(540.0);
+            ui.label(egui::RichText::new(t("„Im Finder anzeigen“")).strong());
+            let mut v = on;
+            if ui.checkbox(&mut v, t("Challenger anstelle des Finders verwenden")).changed() {
+                set = Some(v);
+            }
+            ui.add(egui::Label::new(egui::RichText::new(t("Programme, die eine Datei „im Finder anzeigen“ (z. B. Downloads im Browser, „Im Finder zeigen“), öffnen dann Challenger mit der markierten Datei. Gilt für Programme, die danach gestartet werden. Einige Apple-Programme nutzen weiterhin den Finder.")).color(c_muted()).size(12.0)).wrap());
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(egui::RichText::new(t("Berechtigungen")).strong());
+            ui.horizontal(|ui| {
+                let (sym, col, txt) = if granted {
+                    ("✔", Color32::from_rgb(40, 170, 80), t("Festplattenvollzugriff erteilt"))
+                } else {
+                    ("✖", Color32::from_rgb(220, 60, 50), t("Festplattenvollzugriff fehlt"))
+                };
+                ui.label(egui::RichText::new(sym).color(col).size(16.0));
+                ui.label(txt);
+                if !granted && ui.button(t("Einrichten …")).clicked() {
+                    fda = true;
+                }
+            });
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(egui::RichText::new(t("Ordner aus Dock, Schreibtisch und Finder")).strong());
+            ui.add(egui::Label::new(egui::RichText::new(t("macOS erlaubt nicht, den Finder für Ordner zu ersetzen. So geht es trotzdem: Rechtsklick auf einen Ordner, dann „Öffnen mit“ und Challenger wählen, oder den Ordner auf das Challenger-Symbol im Dock ziehen.")).color(c_muted()).size(12.0)).wrap());
+            ui.add_space(14.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new("OK").min_size(vec2(90.0, 28.0))).clicked() || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
+                    close = true;
+                }
+                if ui.add_enabled(on, egui::Button::new(t("Finder wiederherstellen")).min_size(vec2(170.0, 28.0))).clicked() {
+                    restore = true;
+                }
+            });
+        });
+        if let Some(v) = set {
+            if !crate::mac::set_file_viewer(v) {
+                self.error = Some(t("Die Einstellung konnte nicht geändert werden.").to_string());
+            }
+            self.sysint = Some(crate::mac::file_viewer_is_challenger());
+        }
+        if restore {
+            crate::mac::restore_finder();
+            let _ = std::process::Command::new("/usr/bin/defaults").args(["delete", crate::mac::BUNDLE_ID, "PreviousFileViewer"]).status();
+            self.sysint = Some(crate::mac::file_viewer_is_challenger());
+        }
+        if fda {
+            self.fda_dialog = true;
+        }
+        if close {
+            self.sysint = None;
+        }
+    }
+
     fn batch_rename_dialog(&mut self, ctx: &egui::Context) {
         let Some(d) = self.batch_rename.as_mut() else { return };
         let mut cancel = false;
@@ -3598,6 +3691,7 @@ impl ChallengerApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.compress_dialogs(ctx);
         self.batch_rename_dialog(ctx);
+        self.sysint_window(ctx);
         self.fda_window(ctx);
         if let Some(c) = &self.confirm {
             let n = c.paths.len();
@@ -3896,6 +3990,15 @@ impl ChallengerApp {
                         _ => {}
                     }
                 }
+            }
+        }
+        if self.frame == 5 && std::env::var("CHALLENGER_SHOT_SYSINT").is_ok() {
+            self.sysint = Some(crate::mac::file_viewer_is_challenger());
+        }
+        // Test aid: CHALLENGER_SHOT_REVEAL=path acts like "Show in Finder" for it.
+        if self.frame == 10 {
+            if let Ok(p) = std::env::var("CHALLENGER_SHOT_REVEAL") {
+                crate::mac::push_revealed(PathBuf::from(p));
             }
         }
         if self.frame == 5 && std::env::var("CHALLENGER_SHOT_KEYS").is_ok() {
@@ -4406,14 +4509,37 @@ impl eframe::App for ChallengerApp {
             // Folders opened from Finder / the Desktop: right after the start in
             // this window, later in a new tab – and bring Challenger to the front.
             let opened = crate::mac::take_opened();
-            for (i, p) in opened.iter().enumerate() {
-                let dir = if p.is_dir() { p.clone() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| p.clone()) };
-                if self.frame_count < 120 && i == 0 {
-                    self.pending.push(Action::Navigate(Loc::Dir(dir)));
+            let revealed = crate::mac::take_revealed();
+            // Folders open; files (sent by "Show in Finder" when Challenger is
+            // the file viewer) are shown selected in their folder.
+            let mut files: Vec<PathBuf> = revealed.clone();
+            let mut here = self.frame_count < 120;
+            for p in opened.iter() {
+                if p.is_dir() && !p.extension().map(|e| e.eq_ignore_ascii_case("app")).unwrap_or(false) {
+                    if here {
+                        self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
+                        here = false;
+                    } else {
+                        self.pending.push(Action::NavigateNewTab(Loc::Dir(p.clone())));
+                    }
                 } else {
-                    self.pending.push(Action::NavigateNewTab(Loc::Dir(dir)));
+                    files.push(p.clone());
                 }
             }
+            // One reveal per folder.
+            let mut groups: Vec<(Option<PathBuf>, Vec<PathBuf>)> = vec![];
+            for f in files {
+                let parent = f.parent().map(|p| p.to_path_buf());
+                match groups.iter_mut().find(|(p, _)| *p == parent) {
+                    Some((_, v)) => v.push(f),
+                    None => groups.push((parent, vec![f])),
+                }
+            }
+            for (_, items) in groups {
+                self.pending.push(Action::Reveal(items, here));
+                here = false;
+            }
+            let opened = [opened, revealed].concat();
             if !opened.is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

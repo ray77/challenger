@@ -192,6 +192,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static REVEALED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static EGUI_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 
 
@@ -218,39 +219,139 @@ declare_class!(
 
         #[method(handleOpen:withReply:)]
         fn handle_open(&self, event: &objc2_foundation::NSAppleEventDescriptor, _reply: Option<&AnyObject>) {
-            // SAFETY: standard Apple event accessors.
-            unsafe {
-                let list: Option<Retained<objc2_foundation::NSAppleEventDescriptor>> =
-                    msg_send_id![event, paramDescriptorForKeyword: 0x2d2d_2d2du32];
-                let Some(list) = list else { return };
-                let n = list.numberOfItems();
-                let mut found = vec![];
-                if n == 0 {
-                    if let Some(url) = list.fileURLValue().and_then(|u| u.path()) {
-                        found.push(PathBuf::from(url.to_string()));
-                    }
-                }
-                for i in 1..=n {
-                    if let Some(url) = list.descriptorAtIndex(i).and_then(|d| d.fileURLValue()).and_then(|u| u.path()) {
-                        found.push(PathBuf::from(url.to_string()));
-                    }
-                }
-                OPENED.lock().unwrap().extend(found);
-            }
-            if let Some(ctx) = EGUI_CTX.get() {
-                ctx.request_repaint();
-            }
+            let found = event_paths(event);
+            ae_log("odoc", &found);
+            OPENED.lock().unwrap().extend(found);
+            wake_ui();
+        }
+
+        /// "Reveal" (Finder's "misc/mvis" event): sent by other programs'
+        /// "Show in Finder" when Challenger is the file viewer (NSFileViewer).
+        #[method(handleReveal:withReply:)]
+        fn handle_reveal(&self, event: &objc2_foundation::NSAppleEventDescriptor, _reply: Option<&AnyObject>) {
+            let found = event_paths(event);
+            ae_log("mvis", &found);
+            REVEALED.lock().unwrap().extend(found);
+            wake_ui();
+        }
+
+        /// Debug aid (CHALLENGER_AE_LOG=file): records every other Apple event.
+        #[method(handleAny:withReply:)]
+        fn handle_any(&self, event: &objc2_foundation::NSAppleEventDescriptor, _reply: Option<&AnyObject>) {
+            let class: u32 = unsafe { msg_send![event, eventClass] };
+            let id: u32 = unsafe { msg_send![event, eventID] };
+            let fourcc = |v: u32| String::from_utf8_lossy(&v.to_be_bytes()).to_string();
+            ae_log(&format!("{} {}", fourcc(class), fourcc(id)), &event_paths(event));
         }
     }
 );
 
 fn install_odoc(handler: &OpenHandler) {
     use objc2_foundation::NSAppleEventManager;
-    // SAFETY: valid handler object (kept alive for the whole run) and selector.
+    // SAFETY: valid handler object (kept alive for the whole run) and selectors.
     unsafe {
         let mgr = NSAppleEventManager::sharedAppleEventManager();
+        // 'aevt' 'odoc': open documents / folders.
         let _: () = msg_send![&mgr, setEventHandler: handler, andSelector: sel!(handleOpen:withReply:), forEventClass: 0x6165_7674u32, andEventID: 0x6f64_6f63u32];
+        // 'misc' 'mvis': reveal (select in the file viewer).
+        let _: () = msg_send![&mgr, setEventHandler: handler, andSelector: sel!(handleReveal:withReply:), forEventClass: 0x6d69_7363u32, andEventID: 0x6d76_6973u32];
+        if std::env::var("CHALLENGER_AE_LOG").is_ok() {
+            let _: () = msg_send![&mgr, setEventHandler: handler, andSelector: sel!(handleAny:withReply:), forEventClass: 0x2a2a_2a2au32, andEventID: 0x2a2a_2a2au32];
+        }
     }
+}
+
+/// File paths in an Apple event's direct object (one item or a list).
+fn event_paths(event: &objc2_foundation::NSAppleEventDescriptor) -> Vec<PathBuf> {
+    let mut found = vec![];
+    // SAFETY: standard Apple event accessors.
+    unsafe {
+        let list: Option<Retained<objc2_foundation::NSAppleEventDescriptor>> = msg_send_id![event, paramDescriptorForKeyword: 0x2d2d_2d2du32];
+        let Some(list) = list else { return found };
+        let n = list.numberOfItems();
+        if n == 0 {
+            if let Some(url) = list.fileURLValue().and_then(|u| u.path()) {
+                found.push(PathBuf::from(url.to_string()));
+            }
+        }
+        for i in 1..=n {
+            if let Some(url) = list.descriptorAtIndex(i).and_then(|d| d.fileURLValue()).and_then(|u| u.path()) {
+                found.push(PathBuf::from(url.to_string()));
+            }
+        }
+    }
+    found
+}
+
+/// Debug aid: CHALLENGER_AE_LOG=file records incoming Apple events.
+fn ae_log(what: &str, paths: &[PathBuf]) {
+    if let Ok(log) = std::env::var("CHALLENGER_AE_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = writeln!(f, "{what} {paths:?}");
+        }
+    }
+}
+
+fn wake_ui() {
+    if let Some(ctx) = EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+pub fn push_revealed(p: PathBuf) {
+    REVEALED.lock().unwrap().push(p);
+}
+
+/// Items other programs asked Challenger to show ("Show in Finder").
+pub fn take_revealed() -> Vec<PathBuf> {
+    std::mem::take(&mut *REVEALED.lock().unwrap())
+}
+
+// ---------------------------------------------------------------------------
+// File viewer setting: the global "NSFileViewer" default decides which program
+// "Show in Finder" / "Reveal" uses (Path Finder and ForkLift work the same way).
+
+pub const BUNDLE_ID: &str = "com.syntheticdevelopment.challenger";
+
+fn defaults(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/defaults").args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Bundle id of the current file viewer, None = Finder (not set).
+pub fn file_viewer() -> Option<String> {
+    defaults(&["read", "-g", "NSFileViewer"]).filter(|v| !v.is_empty())
+}
+
+pub fn file_viewer_is_challenger() -> bool {
+    file_viewer().map(|v| v.eq_ignore_ascii_case(BUNDLE_ID)).unwrap_or(false)
+}
+
+/// Makes Challenger the file viewer (remembering the previous one) or gives
+/// the role back (to the previous viewer, otherwise Finder).
+pub fn set_file_viewer(on: bool) -> bool {
+    if on {
+        if let Some(prev) = file_viewer().filter(|v| !v.eq_ignore_ascii_case(BUNDLE_ID)) {
+            defaults(&["write", BUNDLE_ID, "PreviousFileViewer", "-string", &prev]);
+        }
+        defaults(&["write", "-g", "NSFileViewer", "-string", BUNDLE_ID]).is_some()
+    } else {
+        let prev = defaults(&["read", BUNDLE_ID, "PreviousFileViewer"]).filter(|v| !v.is_empty());
+        defaults(&["delete", BUNDLE_ID, "PreviousFileViewer"]);
+        match prev {
+            Some(p) => defaults(&["write", "-g", "NSFileViewer", "-string", &p]).is_some(),
+            None => restore_finder(),
+        }
+    }
+}
+
+/// Finder becomes the file viewer again (the macOS default).
+pub fn restore_finder() -> bool {
+    if file_viewer().is_none() {
+        return true;
+    }
+    defaults(&["delete", "-g", "NSFileViewer"]).is_some()
 }
 
 /// Call once in main(), before the window exists.
