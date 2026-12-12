@@ -17,10 +17,12 @@ with Quick access, and Details / List / Icons / Tiles / Content views.
 - Navigation pane with Quick access, "This Computer" and a folder tree; resizable
 - Address bar with breadcrumbs; type a path (or a server address) to go there; back / forward with a history list
 - Search in the open folder and its subfolders
-- Details, List, Icons (four sizes), Tiles and Content views
+- Details, List, Icons (four sizes), Tiles and Content views; large and extra large icons show pictures as thumbnails
 - Sortable, movable and resizable columns (Name, Status, Size, Date modified, Type, Date created)
 - "This Computer" (Dieser Rechner) with drives and free-space bars (blue, red when less than 10 % free), eject, live drive updates
-- Preview pane for text and source files, details pane with file information
+- Preview pane for pictures, text and source files; details pane with file information and,
+  for pictures, a preview, dimensions, colour profile and camera data (EXIF: date taken, camera, lens,
+  exposure, focal length, location with a link to Maps, all metadata)
 - Show or hide hidden items and file name extensions, item check boxes, striped rows
 - Cloud status for iCloud "online only" files
 - Fast listing of network shares (NAS) through a change-aware cache

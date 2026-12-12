@@ -79,6 +79,12 @@ pub fn en() -> bool {
     }
 }
 
+/// English text of a German one, whatever the language setting (tests).
+#[cfg(test)]
+pub fn english(de: &str) -> &str {
+    dict().get(de).copied().unwrap_or(de)
+}
+
 /// Translate a fixed German text.
 pub fn t(de: &'static str) -> &'static str {
     if !en() {
@@ -426,20 +432,15 @@ const PAIRS: &[(&str, &str)] = &[
     // File types
     ("Dateiordner", "File folder"),
     ("Markdown-Datei", "Markdown File"),
-    ("PDF-Dokument", "PDF Document"),
-    ("Textverarbeitungsdokument", "Word Processing Document"),
     ("Tabellendokument", "Spreadsheet"),
     ("Präsentation", "Presentation"),
     ("Komprimierter Ordner", "Compressed (zipped) Folder"),
     ("ZIP-komprimierter Ordner", "Compressed (zipped) Folder"),
     ("7-Zip-Archiv", "7-Zip Archive"),
-    ("RAR-Archiv", "RAR Archive"),
-    ("TAR-Archiv", "TAR Archive"),
     ("GZ-Archiv", "GZ Archive"),
     ("XZ-Archiv", "XZ Archive"),
     ("Programm", "Program"),
     ("Anwendung", "Application"),
-    ("HTML-Dokument", "HTML Document"),
     ("{}-Datei", "{} File"),
     // Cloud
     ("Teils in der Cloud", "Partly in the cloud"),
@@ -549,4 +550,53 @@ const PAIRS: &[(&str, &str)] = &[
     ("\"{}\" wird nicht gelöscht.", "\"{}\" is not deleted."),
     ("Server nicht gefunden.", "Server not found."),
     ("Der Server hat keinen Schlüssel gesendet.", "The server sent no key."),
+    // Pictures (preview / details pane)
+    ("Bild", "Image"),
+    ("Abmessungen", "Dimensions"),
+    ("Auflösung", "Resolution"),
+    ("Farbe", "Color"),
+    ("Farbprofil", "Color profile"),
+    ("Einzelbilder", "Frames"),
+    ("Graustufen", "Grayscale"),
+    ("{} Bit", "{}-bit"),
+    ("Transparenz", "Transparency"),
+    ("Aufnahme", "Photo"),
+    ("Aufnahmedatum", "Date taken"),
+    ("Kamera", "Camera"),
+    ("Objektiv", "Lens"),
+    ("Belichtung", "Exposure"),
+    ("Brennweite", "Focal length"),
+    (" (entspricht {} mm)", " ({} mm equivalent)"),
+    ("Blitz", "Flash"),
+    ("ausgelöst", "fired"),
+    ("nicht ausgelöst", "did not fire"),
+    ("Urheber", "Author"),
+    ("Aufnahmeort", "Location"),
+    ("Höhe", "Altitude"),
+    ("O", "E"),
+    ("In Karten zeigen", "Show in Maps"),
+    ("Alle Metadaten", "All metadata"),
+    // Type names from the format list (fsops::FORMATS)
+    ("Amiga-Diskettenabbild", "Amiga Disk File"),
+    ("Bitmap-Bild", "Bitmap Image"),
+    ("Kommagetrennte Werte", "Comma-Separated Values"),
+    ("Apple-Festplattenimage", "Apple Disk Image"),
+    ("Microsoft Word-Dokument", "Microsoft Word Document"),
+    ("Elektronische Publikation", "Electronic Publication"),
+    ("Windows-Programm", "Windows Executable"),
+    ("Gzip-komprimierte Datei", "Gzip Compressed File"),
+    ("Abbild eines optischen Datenträgers", "Optical Disc Image"),
+    ("Joint Photographic Experts Group-Bild", "Joint Photographic Experts Group Image"),
+    ("Matroska-Video", "Matroska Video"),
+    ("QuickTime-Film", "QuickTime Movie"),
+    ("MPEG-4-Video", "MPEG-4 Video"),
+    ("OpenDocument-Text", "OpenDocument Text"),
+    ("Microsoft PowerPoint-Präsentation", "Microsoft PowerPoint Presentation"),
+    ("Roshal-Archiv", "Roshal Archive"),
+    ("Tape-Archiv", "Tape Archive"),
+    ("Reiner Text", "Plain Text"),
+    ("Waveform-Audiodatei", "Waveform Audio File"),
+    ("WebP-Bild", "WebP Image"),
+    ("Microsoft Excel-Tabelle", "Microsoft Excel Spreadsheet"),
+    ("ZIP-Archiv", "ZIP Archive"),
 ];

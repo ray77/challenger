@@ -27,7 +27,9 @@ pub fn folder(p: &Painter, r: Rect) {
     p.rect_filled(shade, CornerRadius { nw: 0, ne: 0, sw: (w * 0.07) as u8, se: (w * 0.07) as u8 }, Color32::from_rgba_unmultiplied(214, 150, 20, 70));
 }
 
-pub fn file(p: &Painter, r: Rect, kind: Kind) {
+/// Sheet of paper with a folded corner (file icons); returns the area for the
+/// file kind's picture (where pictures show their thumbnail).
+pub fn paper(p: &Painter, r: Rect) -> Rect {
     let w = s(r);
     let h = w;
     let pw = w * 0.76;
@@ -41,12 +43,18 @@ pub fn file(p: &Painter, r: Rect, kind: Kind) {
         pos2(r.min.x, r.max.y),
     ];
     let border = Color32::from_rgb(150, 150, 150);
-    p.add(Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.0, border)));
+    p.add(Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.0_f32, border)));
     p.add(Shape::convex_polygon(
         vec![pos2(r.max.x - fold, r.min.y), pos2(r.max.x, r.min.y + fold), pos2(r.max.x - fold, r.min.y + fold)],
         Color32::from_rgb(225, 225, 225),
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
     ));
+    Rect::from_min_max(pos2(r.min.x + w * 0.12, r.min.y + w * 0.38), pos2(r.max.x - w * 0.12, r.max.y - w * 0.12))
+}
+
+pub fn file(p: &Painter, r: Rect, kind: Kind) {
+    let w = s(r);
+    let inner = paper(p, r);
     let (color, lines) = match kind {
         Kind::Image => (Color32::from_rgb(46, 160, 67), false),
         Kind::Audio => (Color32::from_rgb(224, 82, 145), false),
@@ -59,7 +67,6 @@ pub fn file(p: &Painter, r: Rect, kind: Kind) {
         Kind::Program => (Color32::from_rgb(70, 70, 70), false),
         _ => (Color32::from_rgb(170, 170, 170), false),
     };
-    let inner = Rect::from_min_max(pos2(r.min.x + w * 0.12, r.min.y + w * 0.38), pos2(r.max.x - w * 0.12, r.max.y - w * 0.12));
     if lines {
         let n = 4;
         for i in 0..n {

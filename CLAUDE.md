@@ -23,7 +23,8 @@ cargo build                              # debug (deps optimised, see Cargo.toml
 - `src/mac.rs` – AppKit / Apple events (`odoc`, `mvis` reveal), NSFileViewer default, Finder integration,
   hide-on-close (`hide_window` / `show_window`, Dock reopen handler added to winit's delegate)
 - `src/desktop.rs` – event tap + Accessibility: double-click on a desktop folder opens Challenger (setting `desktop_folders`, one process holds `desktop.lock`)
-- `src/fsops.rs` – file operations; `src/compress.rs` – ZIP / 7-Zip
+- `src/fsops.rs` – file operations, type names by extension (`FORMATS`, German; English pairs in i18n, test checks them
+  against the format list); `src/compress.rs` – ZIP / 7-Zip
 - `src/remote/` – servers: `Backend` trait (`ssh.rs` SFTP with SCP fallback via `ls -la` parsing in `lsparse.rs`,
   `ftp.rs` FTP/FTPS), one worker thread per connection (`conn.rs`), transfers on their own connection (`transfer.rs`),
   `config.rs` (`server.txt`, never the password), `keychain.rs` (internet passwords; key passphrases as account
@@ -31,6 +32,11 @@ cargo build                              # debug (deps optimised, see Cargo.toml
   (ssh-agent, then id_ed25519, id_ecdsa, id_rsa). Entries of a server tab have
   virtual paths `/::remote/<conn>/<path>` (`remote::vpath`) so local code can never hit a real file by mistake.
   Host keys: `~/.ssh/known_hosts` is only read; accepted keys go to `known_hosts` in the settings folder.
+- `src/imageinfo.rs` – pictures via macOS ImageIO (FFI): scaled preview (EXIF orientation applied, sRGB, premultiplied RGBA)
+  and the details rows (size, colour, EXIF / TIFF / GPS, all metadata); thread-safe
+- `src/app/picture.rs` – picture in the preview / details pane (background thread, one at a time) and `Thumbs`:
+  thumbnails in the picture area of the file icon for large / extra large icons (only visible items are queued,
+  3 worker threads, LRU texture cache). Files only in iCloud are never read (would download them).
 - `src/app/remote_ui.rs` – server UI (manager dialog, nav section, file actions, transfers); child module of `app`
 - `src/icons.rs` – icons painted with egui `Painter`
 - `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows; `docs/logo.png` (original) for the README
@@ -45,6 +51,8 @@ cargo build                              # debug (deps optimised, see Cargo.toml
 - Screenshot test aids: `--screenshot out.png` plus `CHALLENGER_SHOT_*` env vars
   (e.g. `CHALLENGER_SHOT_SYSINT`, `CHALLENGER_SHOT_KEYS`, `CHALLENGER_SHOT_ABOUT`, `CHALLENGER_SHOT_REVEAL=path`) open dialogs or
   trigger actions at fixed frames (`CHALLENGER_SHOT_LIGHT` = light mode, any value, even empty). `CHALLENGER_AE_LOG=file` logs Apple events.
+  `CHALLENGER_SHOT_PANE=details|preview` opens a pane, `CHALLENGER_SHOT_VIEW=xl|large|medium|tiles|content` sets the view, `CHALLENGER_SHOT_SIZE=WxH` sets the window size (the screen may
+  limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 ….
   `CHALLENGER_DESKTOP=1` turns the desktop double-click on for one run without
   touching the setting; `CHALLENGER_SHOT_SYSINT=desktop` shows the dialog with it on.
   `CHALLENGER_DOCKMENU=n[@secs]` prints the Dock menu to stderr and picks item n

@@ -12,6 +12,7 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod picture;
 mod remote_ui;
 
 static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -474,6 +475,10 @@ pub struct ChallengerApp {
     server_mgr: Option<remote_ui::ServerMgr>,
     transfers: Vec<crate::remote::transfer::Job>,
     remote_ops: Vec<remote_ui::RemoteOp>,
+    /// Picture shown in the preview / details pane (decoded in the background).
+    pictures: picture::Pictures,
+    /// Thumbnails for the large icon views.
+    thumbs: picture::Thumbs,
 }
 
 impl ChallengerApp {
@@ -558,6 +563,8 @@ impl ChallengerApp {
             server_mgr: None,
             transfers: vec![],
             remote_ops: vec![],
+            pictures: Default::default(),
+            thumbs: Default::default(),
         };
         app.expanded.insert(PathBuf::from("::quick"));
         app.expanded.insert(PathBuf::from("::servers"));
@@ -2891,7 +2898,11 @@ impl ChallengerApp {
                     ui.painter().rect_filled(rect, CornerRadius::same(4), c_hover());
                 }
                 let ir = Rect::from_center_size(pos2(rect.center().x, rect.min.y + 8.0 + icon / 2.0), vec2(icon, icon));
-                entry_icon(ui.painter(), ir, &e);
+                // Large and extra large icons: pictures show a thumbnail.
+                match (icon >= 96.0).then(|| self.thumbs.get(ui.ctx(), &e)).flatten() {
+                    Some(tex) => picture::paint_thumb(ui.painter(), &tex, ir),
+                    None => entry_icon(ui.painter(), ir, &e),
+                }
         icons::cloud_badge(ui.painter(), ir, e.cloud);
         icons::link_badge(ui.painter(), ir, e.link);
                 let renaming = self.rename.as_ref().map(|r| r.path == e.path).unwrap_or(false);
@@ -3300,6 +3311,9 @@ impl ChallengerApp {
                 return;
             };
             let e = fsops::entry_from(p);
+            if self.picture_preview(ui, &e) {
+                return;
+            }
             let kind = e.kind();
             if matches!(kind, Kind::Text | Kind::Code) && e.size < 2_000_000 {
                 if let Ok(bytes) = std::fs::read(&e.path) {
@@ -3330,47 +3344,62 @@ impl ChallengerApp {
             ui.label(egui::RichText::new(t("Wählen Sie eine Datei aus, um Details anzuzeigen.")).color(c_muted()));
             return;
         };
-        ui.vertical_centered(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
-            entry_icon(ui.painter(), r, &e);
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(if sel.len() > 1 { tf("{} Elemente ausgewählt", &[&sel.len()]) } else { e.name.clone() }).size(15.0).strong().color(c_text()));
-        });
-        if sel.len() > 1 {
-            return;
-        }
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(t("Eigenschaften")).strong().color(c_text()));
-        ui.add_space(4.0);
-        egui::Grid::new("detgrid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            ui.label(egui::RichText::new(t("Typ")).color(c_muted()));
-            ui.label(e.type_name());
-            ui.end_row();
-            if !e.is_dir {
-                ui.label(egui::RichText::new(t("Größe")).color(c_muted()));
-                ui.label(fsops::size_human(e.size));
+        let pic = if sel.len() <= 1 { self.picture(ui.ctx(), &e) } else { None };
+        // Picture height: leave room for the details below it in small windows.
+        let pic_h = (ui.available_height() * 0.38).clamp(110.0, 260.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Keep text clear of the scroll bar, which floats over the content.
+            ui.set_max_width(ui.available_width() - 12.0);
+            ui.vertical_centered(|ui| {
+                if !picture::details_picture(ui, pic.as_ref(), pic_h) {
+                    let (r, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
+                    entry_icon(ui.painter(), r, &e);
+                }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(if sel.len() > 1 { tf("{} Elemente ausgewählt", &[&sel.len()]) } else { e.name.clone() }).size(15.0).strong().color(c_text()));
+            });
+            if sel.len() > 1 {
+                return;
+            }
+            let info = pic.as_ref().and_then(|p| p.info.clone());
+            let rows = info.iter().flat_map(|i| i.image.iter().chain(i.photo.iter()).map(|r| r.0));
+            let label_w = picture::label_width(ui, ["Typ", "Größe", "Geändert", "Ort"].into_iter().chain(rows));
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(t("Eigenschaften")).strong().color(c_text()));
+            ui.add_space(4.0);
+            egui::Grid::new("detgrid").num_columns(2).spacing([10.0, 6.0]).min_col_width(label_w).show(ui, |ui| {
+                ui.label(egui::RichText::new(t("Typ")).color(c_muted()));
+                ui.label(e.type_name());
                 ui.end_row();
+                if !e.is_dir {
+                    ui.label(egui::RichText::new(t("Größe")).color(c_muted()));
+                    ui.label(fsops::size_human(e.size));
+                    ui.end_row();
+                }
+                ui.label(egui::RichText::new(t("Geändert")).color(c_muted()));
+                ui.label(fsops::fmt_time(e.modified));
+                ui.end_row();
+                ui.label(egui::RichText::new(t("Ort")).color(c_muted()));
+                ui.add(egui::Label::new(e.path.parent().map(|p| p.display().to_string()).unwrap_or_default()).wrap());
+                ui.end_row();
+            });
+            if let Some(info) = &info {
+                picture::details_picture_info(ui, info, label_w);
             }
-            ui.label(egui::RichText::new(t("Geändert")).color(c_muted()));
-            ui.label(fsops::fmt_time(e.modified));
-            ui.end_row();
-            ui.label(egui::RichText::new(t("Ort")).color(c_muted()));
-            ui.add(egui::Label::new(e.path.parent().map(|p| p.display().to_string()).unwrap_or_default()).wrap());
-            ui.end_row();
-        });
-        let kind = e.kind();
-        if matches!(kind, Kind::Text | Kind::Code) && e.size < 2_000_000 {
-            if let Ok(bytes) = std::fs::read(&e.path) {
-                let text: String = String::from_utf8_lossy(&bytes[..bytes.len().min(4000)]).to_string();
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new(t("Vorschau")).strong().color(c_text()));
-                egui::Frame::new().fill(c_bg()).stroke(Stroke::new(1.0, c_border())).inner_margin(Margin::same(6)).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)).wrap());
+            let kind = e.kind();
+            if matches!(kind, Kind::Text | Kind::Code) && e.size < 2_000_000 {
+                if let Ok(bytes) = std::fs::read(&e.path) {
+                    let text: String = String::from_utf8_lossy(&bytes[..bytes.len().min(4000)]).to_string();
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new(t("Vorschau")).strong().color(c_text()));
+                    egui::Frame::new().fill(c_bg()).stroke(Stroke::new(1.0, c_border())).inner_margin(Margin::same(6)).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)).wrap());
+                        });
                     });
-                });
+                }
             }
-        }
+        });
     }
 
     /// One-time help to add Challenger under Datenschutz & Sicherheit →
@@ -4244,6 +4273,17 @@ impl ChallengerApp {
             match std::env::var("CHALLENGER_SHOT_VIEW").as_deref() {
                 Ok("content") => self.view = ViewMode::Content,
                 Ok("tiles") => self.view = ViewMode::Tiles,
+                Ok("xl") => self.view = ViewMode::Icons(128.0),
+                Ok("large") => self.view = ViewMode::Icons(96.0),
+                Ok("medium") => self.view = ViewMode::Icons(64.0),
+                _ => {}
+            }
+        }
+        // Test aid: CHALLENGER_SHOT_PANE=details|preview opens that pane.
+        if self.frame == 3 {
+            match std::env::var("CHALLENGER_SHOT_PANE").as_deref() {
+                Ok("details") => self.pane = Some(Pane::Details),
+                Ok("preview") => self.pane = Some(Pane::Preview),
                 _ => {}
             }
         }
@@ -4733,6 +4773,22 @@ impl eframe::App for ChallengerApp {
                 }
                 if self.frame == 30 || self.frame == up {
                     raw.events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: self.frame == 30, modifiers: Default::default() });
+                }
+            }
+        }
+        // CHALLENGER_SHOT_WHEEL="x,y,dy": scroll by dy points over x,y at frames 60 and 90.
+        if (58..=60).contains(&self.frame) || (88..=90).contains(&self.frame) {
+            if let Ok(spec) = std::env::var("CHALLENGER_SHOT_WHEEL") {
+                let v: Vec<f32> = spec.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                if v.len() == 3 {
+                    raw.events.push(egui::Event::PointerMoved(pos2(v[0], v[1])));
+                    if self.frame == 60 || self.frame == 90 {
+                        raw.events.push(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -v[2]),
+                            modifiers: Default::default(),
+                        });
+                    }
                 }
             }
         }

@@ -92,27 +92,67 @@ impl Entry {
     }
 }
 
+/// Type names by file extension (column "Typ", details, Eigenschaften).
+/// German name; the English one is its pair in `i18n` (proper names are the same).
+const FORMATS: &[(&str, &str)] = &[
+    ("7z", "7-Zip-Archiv"),
+    ("adf", "Amiga-Diskettenabbild"),
+    ("ai", "Adobe Illustrator"),
+    ("avi", "Audio Video Interleave"),
+    ("bmp", "Bitmap-Bild"),
+    ("csv", "Kommagetrennte Werte"),
+    ("dmg", "Apple-Festplattenimage"),
+    ("doc", "Microsoft Word-Dokument"),
+    ("docx", "Microsoft Word-Dokument"),
+    ("epub", "Elektronische Publikation"),
+    ("exe", "Windows-Programm"),
+    ("flac", "Free Lossless Audio Codec"),
+    ("gif", "Graphics Interchange Format"),
+    ("gz", "Gzip-komprimierte Datei"),
+    ("heic", "High Efficiency Image Container"),
+    ("html", "Hypertext Markup Language"),
+    ("htm", "Hypertext Markup Language"),
+    ("iff", "Interchange File Format"),
+    ("iso", "Abbild eines optischen Datenträgers"),
+    ("jpeg", "Joint Photographic Experts Group-Bild"),
+    ("jpg", "Joint Photographic Experts Group-Bild"),
+    ("json", "JavaScript Object Notation"),
+    ("mkv", "Matroska-Video"),
+    ("mov", "QuickTime-Film"),
+    ("mp3", "MPEG Audio Layer III"),
+    ("mp4", "MPEG-4-Video"),
+    ("odt", "OpenDocument-Text"),
+    ("pdf", "Adobe Portable Document Format"),
+    ("png", "Portable Network Graphics"),
+    ("pptx", "Microsoft PowerPoint-Präsentation"),
+    ("psd", "Adobe Photoshop"),
+    ("rar", "Roshal-Archiv"),
+    ("rtf", "Rich Text Format"),
+    ("svg", "Scalable Vector Graphics"),
+    ("tar", "Tape-Archiv"),
+    ("tif", "Tagged Image File Format"),
+    ("tiff", "Tagged Image File Format"),
+    ("txt", "Reiner Text"),
+    ("wav", "Waveform-Audiodatei"),
+    ("webp", "WebP-Bild"),
+    ("xlsx", "Microsoft Excel-Tabelle"),
+    ("xml", "Extensible Markup Language"),
+    ("zip", "ZIP-Archiv"),
+];
+
 pub fn type_name_for_ext(ext: &str) -> String {
+    if let Some((_, name)) = FORMATS.iter().find(|(e, _)| *e == ext) {
+        return t(*name).to_string();
+    }
     let known = match ext {
         "" => t("Datei"),
-        "txt" => t("Textdokument"),
         "md" => t("Markdown-Datei"),
-        "pdf" => t("PDF-Dokument"),
-        "doc" | "docx" | "odt" => t("Textverarbeitungsdokument"),
-        "xls" | "xlsx" | "ods" | "csv" => t("Tabellendokument"),
-        "ppt" | "pptx" | "odp" => t("Präsentation"),
-        "zip" => t("ZIP-komprimierter Ordner"),
-        "7z" => t("7-Zip-Archiv"),
-        "rar" => t("RAR-Archiv"),
-        "tar" => t("TAR-Archiv"),
-        "gz" | "tgz" => t("GZ-Archiv"),
+        "xls" | "ods" => t("Tabellendokument"),
+        "ppt" | "odp" => t("Präsentation"),
+        "tgz" => t("GZ-Archiv"),
         "xz" => t("XZ-Archiv"),
         "app" => t("Programm"),
-        "exe" | "sh" => t("Anwendung"),
-        "html" | "htm" => t("HTML-Dokument"),
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "heic" | "svg" => "",
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" => "",
-        "mp4" | "mov" | "mkv" | "avi" | "webm" => "",
+        "sh" => t("Anwendung"),
         _ => "",
     };
     if known.is_empty() {
@@ -555,6 +595,64 @@ pub fn folder_cloud_state(dir: &Path) -> Cloud {
         (0, _) => Cloud::Local,
         (_, 0) => Cloud::Full,
         _ => Cloud::Partial,
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    /// The format list as given (dateiformate.txt): English names must match it.
+    const LIST: &str = "7Z - 7-Zip Archive
+ADF - Amiga Disk File
+AI - Adobe Illustrator
+AVI - Audio Video Interleave
+BMP - Bitmap Image
+CSV - Comma-Separated Values
+DMG - Apple Disk Image
+DOC - Microsoft Word Document
+DOCX - Microsoft Word Document
+EPUB - Electronic Publication
+EXE - Windows Executable
+FLAC - Free Lossless Audio Codec
+GIF - Graphics Interchange Format
+GZ - Gzip Compressed File
+HEIC - High Efficiency Image Container
+HTML - Hypertext Markup Language
+IFF - Interchange File Format
+ISO - Optical Disc Image
+JPEG - Joint Photographic Experts Group Image
+JPG - Joint Photographic Experts Group Image
+JSON - JavaScript Object Notation
+MKV - Matroska Video
+MOV - QuickTime Movie
+MP3 - MPEG Audio Layer III
+MP4 - MPEG-4 Video
+ODT - OpenDocument Text
+PDF - Adobe Portable Document Format
+PNG - Portable Network Graphics
+PPTX - Microsoft PowerPoint Presentation
+PSD - Adobe Photoshop
+RAR - Roshal Archive
+RTF - Rich Text Format
+SVG - Scalable Vector Graphics
+TAR - Tape Archive
+TIF - Tagged Image File Format
+TIFF - Tagged Image File Format
+TXT - Plain Text
+WAV - Waveform Audio File
+WEBP - WebP Image
+XLSX - Microsoft Excel Spreadsheet
+XML - Extensible Markup Language
+ZIP - ZIP Archive";
+
+    #[test]
+    fn english_names_match_format_list() {
+        for line in LIST.lines() {
+            let (ext, name) = line.split_once(" - ").unwrap();
+            let ext = ext.to_lowercase();
+            let de = super::FORMATS.iter().find(|(e, _)| *e == ext).unwrap_or_else(|| panic!("{ext} missing")).1;
+            assert_eq!(crate::i18n::english(de), name, "{ext}");
+        }
+        assert_eq!(super::FORMATS.len(), LIST.lines().count() + 1, "list plus the htm alias");
     }
 }
 

@@ -34,6 +34,8 @@ ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 suppaftp = { version = "13", features = ["native-tls"] }
 security-framework = "3"
 security-framework-sys = "2"
+# Picture previews and EXIF via ImageIO (CoreFoundation types).
+core-foundation = "0.10"
 
 [profile.release]
 opt-level = 3

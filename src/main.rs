@@ -7,6 +7,7 @@ mod compress;
 mod desktop;
 mod fsops;
 mod i18n;
+mod imageinfo;
 mod mac;
 mod remote;
 mod icons;
@@ -46,7 +47,11 @@ fn main() -> eframe::Result<()> {
             .and_then(|v| v.split_once('x').map(|(w, h)| (w.parse::<f32>(), h.parse::<f32>())))
             .and_then(|(w, h)| Some([w.ok()?.max(640.0), h.ok()?.max(400.0)]))
     } else {
-        None
+        // Test aid: CHALLENGER_SHOT_SIZE=WxH for a screenshot in another window size.
+        std::env::var("CHALLENGER_SHOT_SIZE").ok().and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
+        })
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Challenger")
