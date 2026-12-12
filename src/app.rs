@@ -12,6 +12,8 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod remote_ui;
+
 static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 fn dark() -> bool {
@@ -69,6 +71,8 @@ pub enum Loc {
     Home,
     ThisPc,
     Dir(PathBuf),
+    /// A folder on a server: connection, its display name, POSIX path.
+    Remote { conn: u32, server: String, path: String },
 }
 
 impl Loc {
@@ -77,6 +81,13 @@ impl Loc {
             Loc::Home => t("Schnellzugriff").into(),
             Loc::ThisPc => t("Dieser Rechner").into(),
             Loc::Dir(p) => display_name(p),
+            Loc::Remote { server, path, .. } => {
+                if path == "/" || path.is_empty() {
+                    server.clone()
+                } else {
+                    crate::remote::file_name(path).to_string()
+                }
+            }
         }
     }
     fn path(&self) -> Option<&Path> {
@@ -195,6 +206,10 @@ struct Tab {
     search: String,
     search_active: bool,
     addr_edit: Option<String>,
+    /// Server tab: listing requested, answer not there yet (request token).
+    loading: Option<u64>,
+    /// Server tab: select these after the next listing (bool: and rename).
+    select_after: Option<(Vec<PathBuf>, bool)>,
 }
 
 impl Tab {
@@ -210,6 +225,8 @@ impl Tab {
             search: String::new(),
             search_active: false,
             addr_edit: None,
+            loading: None,
+            select_after: None,
         }
     }
 }
@@ -227,6 +244,8 @@ struct CompressDialog {
 struct Clip {
     paths: Vec<PathBuf>,
     cut: bool,
+    /// Items from a server: (connection, items) – pasting downloads them.
+    remote: Option<(u32, Vec<crate::remote::transfer::RemoteItem>)>,
 }
 
 struct Rename {
@@ -447,6 +466,14 @@ pub struct ChallengerApp {
     /// Next reload may use dir_cache (navigation); own changes always re-read.
     prefer_cache: bool,
     shot_requested: bool,
+    /// Open server connections ("Server" in the navigation pane).
+    conns: Vec<crate::remote::conn::Conn>,
+    next_conn: u32,
+    /// Saved servers (server.txt; passwords in the keychain).
+    servers: Vec<crate::remote::config::Server>,
+    server_mgr: Option<remote_ui::ServerMgr>,
+    transfers: Vec<crate::remote::transfer::Job>,
+    remote_ops: Vec<remote_ui::RemoteOp>,
 }
 
 impl ChallengerApp {
@@ -525,8 +552,15 @@ impl ChallengerApp {
             dir_cache: HashMap::new(),
             prefer_cache: false,
             shot_requested: false,
+            conns: vec![],
+            next_conn: 1,
+            servers: crate::remote::config::load(&remote_ui::servers_file()),
+            server_mgr: None,
+            transfers: vec![],
+            remote_ops: vec![],
         };
         app.expanded.insert(PathBuf::from("::quick"));
+        app.expanded.insert(PathBuf::from("::servers"));
         app.apply_settings(&saved);
         app.saved_settings = app.settings_text();
         app.load_recent_files();
@@ -596,6 +630,11 @@ impl ChallengerApp {
         let tab = &mut self.tabs[idx];
         tab.error = None;
         tab.search_active = false;
+        if matches!(tab.loc, Loc::Remote { .. }) {
+            self.reload_remote(idx);
+            return;
+        }
+        tab.loading = None;
         let cache = &mut self.dir_cache;
         match &tab.loc {
             Loc::Dir(p) => match list_dir_cached(cache, p, prefer_cache) {
@@ -685,6 +724,9 @@ impl ChallengerApp {
     }
 
     fn open_entry(&mut self, path: PathBuf) {
+        if self.remote_open(&path) {
+            return;
+        }
         // Apps start on double-click / "Öffnen" (the folder tree on the left and
         // "Paketinhalt anzeigen" still browse into them).
         if path.is_dir() && path.extension().map(|e| e.eq_ignore_ascii_case("app")).unwrap_or(false) {
@@ -756,6 +798,9 @@ impl ChallengerApp {
                     },
                     Loc::ThisPc => Some(Loc::Home),
                     Loc::Home => None,
+                    Loc::Remote { conn, server, path } => {
+                        crate::remote::parent(path).map(|p| Loc::Remote { conn: *conn, server: server.clone(), path: p })
+                    }
                 };
                 if let Some(l) = up {
                     self.navigate(l);
@@ -772,6 +817,12 @@ impl ChallengerApp {
                 }
             }
             Action::NewFolder | Action::NewTextFile => {
+                if let Some((conn, dir)) = self.remote_here() {
+                    if matches!(act, Action::NewFolder) {
+                        self.remote_new_folder(conn, &dir);
+                    }
+                    return;
+                }
                 let Some(dir) = self.tab().loc.path().map(|p| p.to_path_buf()) else { return };
                 let res = if matches!(act, Action::NewFolder) {
                     let p = fsops::unique_new(&dir, t("Neuer Ordner"), "");
@@ -795,13 +846,19 @@ impl ChallengerApp {
                 }
             }
             Action::Cut | Action::Copy => {
-                let paths = self.selected_paths();
-                if !paths.is_empty() {
-                    self.clip = Some(Clip { paths, cut: matches!(act, Action::Cut) });
+                if let Some(c) = self.make_clip(matches!(act, Action::Cut)) {
+                    self.clip = Some(c);
                 }
             }
             Action::Paste => {
+                if let Some((conn, dir)) = self.remote_here() {
+                    self.remote_paste(conn, dir);
+                    return;
+                }
                 let Some(dir) = self.tab().loc.path().map(|p| p.to_path_buf()) else { return };
+                if self.paste_from_remote(&dir) {
+                    return;
+                }
                 let Some(clip) = self.clip.take() else { return };
                 let mut errors = vec![];
                 let mut new_sel = HashSet::new();
@@ -838,6 +895,10 @@ impl ChallengerApp {
             Action::Undo => self.undo_last(),
             Action::Rename => {
                 let mut paths = self.selected_paths();
+                if self.remote_here().is_some() {
+                    // Servers: one item at a time.
+                    paths.truncate(1);
+                }
                 if paths.len() > 1 {
                     // Numbering follows the order shown in the list.
                     let order: HashMap<PathBuf, usize> = self.visible().iter().enumerate().map(|(k, &i)| (self.tab().entries[i].path.clone(), k)).collect();
@@ -868,7 +929,9 @@ impl ChallengerApp {
                 let paths = self.selected_paths();
                 if !paths.is_empty() {
                     let in_trash = fsops::trash_dir().map(|t| self.tab().loc.path() == Some(t.as_path())).unwrap_or(false);
-                    self.confirm = Some(Confirm { paths, permanent: permanent || in_trash });
+                    // Servers have no trash.
+                    let remote = self.remote_here().is_some();
+                    self.confirm = Some(Confirm { paths, permanent: permanent || in_trash || remote });
                 }
             }
             Action::SelectAll => {
@@ -903,6 +966,9 @@ impl ChallengerApp {
                 }
             }
             Action::Properties => {
+                if self.remote_here().is_some() {
+                    return;
+                }
                 let mut paths = self.selected_paths();
                 if paths.is_empty() {
                     if let Some(p) = self.tab().loc.path() {
@@ -920,6 +986,19 @@ impl ChallengerApp {
                 }
             }
             Action::CopyPath => {
+                if let Some((conn, dir)) = self.remote_here() {
+                    let mut urls: Vec<String> = self
+                        .selected_paths()
+                        .iter()
+                        .filter_map(|p| crate::remote::split_vpath(p))
+                        .map(|(c, p)| self.remote_url(c, &p))
+                        .collect();
+                    if urls.is_empty() {
+                        urls.push(self.remote_url(conn, &dir));
+                    }
+                    self.copy_text = Some(urls.join("\n"));
+                    return;
+                }
                 let mut paths = self.selected_paths();
                 if paths.is_empty() {
                     if let Some(p) = self.tab().loc.path() {
@@ -931,6 +1010,9 @@ impl ChallengerApp {
                 }
             }
             Action::TogglePin(p) => {
+                if crate::remote::is_virtual(&p) {
+                    return;
+                }
                 if let Some(i) = self.pinned.iter().position(|q| q == &p) {
                     self.pinned.remove(i);
                 } else {
@@ -939,13 +1021,10 @@ impl ChallengerApp {
                 save_pins(&self.pinned);
             }
             Action::TransferTo(dir, cut) => {
-                let paths = self.selected_paths();
-                if paths.is_empty() {
-                    return;
-                }
+                let Some(clip) = self.make_clip(cut) else { return };
                 let prev = self.clip.take();
                 let cur = self.tab().loc.clone();
-                self.clip = Some(Clip { paths, cut });
+                self.clip = Some(clip);
                 // Paste into the target folder without navigating there.
                 self.tab_mut().loc = Loc::Dir(dir);
                 self.handle(Action::Paste);
@@ -956,7 +1035,7 @@ impl ChallengerApp {
             }
             Action::SendTo(to) => {
                 let paths = self.selected_paths();
-                if paths.is_empty() {
+                if paths.is_empty() || self.remote_here().is_some() {
                     return;
                 }
                 match to {
@@ -1054,6 +1133,10 @@ impl ChallengerApp {
                 }
             }
             Action::RunSearch => {
+                // Server folders: the search box only filters the open folder.
+                if self.remote_here().is_some() {
+                    return;
+                }
                 let show_hidden = self.show_hidden;
                 let sort = self.sort;
                 let tab = self.tab_mut();
@@ -1122,7 +1205,7 @@ impl ChallengerApp {
         }
         if held >= HOLD {
             self.long_press_done = Some(path.clone());
-            if !self.tab().loc.path().is_some() {
+            if self.tab().loc.path().is_none() && self.remote_here().is_none() {
                 return;
             }
             let tab = self.tab_mut();
@@ -1161,6 +1244,9 @@ impl ChallengerApp {
             self.error = Some(t("Ein Dateiname darf kein \"/\" enthalten.").into());
             return;
         }
+        if self.remote_rename(&r.path, new_name) {
+            return;
+        }
         let target = r.path.with_file_name(new_name);
         if target.exists() {
             self.error = Some(tf("In diesem Ordner gibt es bereits ein Element namens \"{}\".", &[&new_name]));
@@ -1187,6 +1273,7 @@ impl ChallengerApp {
         let mut acts = vec![];
         let mut toggle_ribbon = false;
         let mut close = false;
+        let mut connect = false;
         ctx.input(|i| {
             let m = i.modifiers;
             if i.pointer.button_pressed(PointerButton::Extra1) {
@@ -1221,6 +1308,9 @@ impl ChallengerApp {
             }
             if m.command && m.shift && i.key_pressed(Key::N) {
                 acts.push(Action::NewFolder);
+            }
+            if m.command && i.key_pressed(Key::K) {
+                connect = true;
             }
             if typing {
                 return;
@@ -1292,6 +1382,9 @@ impl ChallengerApp {
         if toggle_ribbon {
             self.ribbon_open = !self.ribbon_open;
         }
+        if connect {
+            self.open_server_manager();
+        }
         if close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1360,6 +1453,9 @@ impl ChallengerApp {
                 if let Some(p) = self.tab().loc.path() {
                     open_terminal(p);
                 }
+            }
+            if ui.add(egui::Button::new(t("Mit Server verbinden …")).shortcut_text("⌘-K")).clicked() {
+                self.open_server_manager();
             }
             ui.separator();
             let mut d = dark();
@@ -1452,7 +1548,10 @@ impl ChallengerApp {
     }
 
     fn ribbon_start(&mut self, ui: &mut Ui) {
-        let in_dir = self.tab().loc.path().is_some();
+        // `local`: a folder on the Mac; `in_dir`: also a server folder.
+        let local = self.tab().loc.path().is_some();
+        let remote = self.remote_here().is_some();
+        let in_dir = local || remote;
         let has_sel = !self.tab().selected.is_empty();
         let can_paste = self.clip.is_some() && in_dir;
         let pin_target = self.selected_paths().into_iter().find(|p| p.is_dir()).or_else(|| self.tab().loc.path().map(|p| p.to_path_buf()));
@@ -1512,7 +1611,7 @@ impl ChallengerApp {
             let del = big_btn(ui, t("Löschen"), has_sel && in_dir, true, |p, r| icons::trash(p, r, Color32::from_rgb(220, 60, 50)));
             egui::Popup::menu(&del).show(|ui| {
                 ui.set_min_width(220.0);
-                if menu_item(ui, t("In den Papierkorb verschieben"), t("⌘-Rückschritt"), |p, r| icons::trash(p, r, c_text())) {
+                if !remote && menu_item(ui, t("In den Papierkorb verschieben"), t("⌘-Rückschritt"), |p, r| icons::trash(p, r, c_text())) {
                     self.pending.push(Action::Delete(false));
                 }
                 if menu_item(ui, t("Endgültig löschen"), t("Wahl-⌘-Rückschritt"), |p, r| icons::trash(p, r, Color32::from_rgb(220, 60, 50))) {
@@ -1544,14 +1643,14 @@ impl ChallengerApp {
                     if menu_item(ui, t("Ordner"), "", |p, r| icons::folder(p, r)) {
                         self.pending.push(Action::NewFolder);
                     }
-                    if menu_item(ui, t("Textdokument"), "", |p, r| icons::file(p, r, Kind::Text)) {
+                    if local && menu_item(ui, t("Textdokument"), "", |p, r| icons::file(p, r, Kind::Text)) {
                         self.pending.push(Action::NewTextFile);
                     }
                 });
             });
         });
         ribbon_group(ui, t("Öffnen"), |ui| {
-            if big_btn(ui, t("Eigen-\nschaften"), in_dir || has_sel, false, |p, r| icons::props(p, r, c_muted())).clicked() {
+            if big_btn(ui, t("Eigen-\nschaften"), !remote && (in_dir || has_sel), false, |p, r| icons::props(p, r, c_muted())).clicked() {
                 self.pending.push(Action::Properties);
             }
             ui.vertical(|ui| {
@@ -1560,7 +1659,7 @@ impl ChallengerApp {
                         self.pending.push(Action::Open(p));
                     }
                 }
-                if small_btn(ui, t("Im Terminal öffnen"), in_dir, |p, r| icons::pc(p, r)).clicked() {
+                if small_btn(ui, t("Im Terminal öffnen"), local, |p, r| icons::pc(p, r)).clicked() {
                     if let Some(p) = self.tab().loc.path() {
                         open_terminal(p);
                     }
@@ -1595,10 +1694,10 @@ impl ChallengerApp {
             if big_btn(ui, t("Komprimieren"), has_sel && in_dir, false, |p, r| icons::zip(p, r)).clicked() {
                 self.pending.push(Action::Zip);
             }
-            if big_btn(ui, t("Pfad\nkopieren"), in_dir, false, |p, r| icons::copy(p, r, c_text())).clicked() {
+            if big_btn(ui, t("Pfad\nkopieren"), in_dir || self.remote_here().is_some(), false, |p, r| icons::copy(p, r, c_text())).clicked() {
                 self.pending.push(Action::CopyPath);
             }
-            if big_btn(ui, t("Mit App\nöffnen"), has_sel, false, |p, r| icons::file(p, r, Kind::Program)).clicked() {
+            if big_btn(ui, t("Mit App\nöffnen"), has_sel && in_dir, false, |p, r| icons::file(p, r, Kind::Program)).clicked() {
                 for p in self.selected_paths() {
                     if !p.is_dir() {
                         self.pending.push(Action::Open(p));
@@ -1798,6 +1897,10 @@ impl ChallengerApp {
                 let esc = child.input(|i| i.key_pressed(Key::Escape));
                 self.tab_mut().addr_edit = Some(text.clone());
                 if te.lost_focus() || esc {
+                    if enter && !esc && self.open_server_url(text.trim()) {
+                        self.tab_mut().addr_edit = None;
+                        return;
+                    }
                     if enter && !esc {
                         let t = text.trim();
                         let loc = match t.to_lowercase().as_str() {
@@ -1858,6 +1961,7 @@ impl ChallengerApp {
                 if resp.clicked() {
                     let text = match &self.tab().loc {
                         Loc::Dir(p) => p.display().to_string(),
+                        Loc::Remote { conn, path, .. } => self.remote_url(*conn, path),
                         l => l.title(),
                     };
                     self.tab_mut().addr_edit = Some(text);
@@ -1985,6 +2089,8 @@ impl ChallengerApp {
                     self.tree_node_icon(ui, &p, &name, 1, &cur, true);
                 }
             }
+            ui.add_space(10.0);
+            self.nav_servers(ui, &cur);
             ui.add_space(10.0);
             if let Some(home) = dirs::home_dir() {
                 let name = home.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -2158,6 +2264,11 @@ impl ChallengerApp {
                     text.push_str(&format!("  {}", fsops::size_human(total)));
                 }
             }
+            if let Some((conn, _)) = self.remote_here() {
+                if let Some(c) = self.conns.iter().find(|c| c.id == conn) {
+                    text.push_str(&tf("    Verbunden über {}", &[&c.kind()]));
+                }
+            }
             if let Some(c) = &self.clip {
                 text.push_str(&tf("    Zwischenablage: {} {} ({})", &[&c.paths.len(), &if c.paths.len() == 1 { t("Element") } else { t("Elemente") }, &if c.cut { t("ausgeschnitten") } else { t("kopiert") }]));
             }
@@ -2186,7 +2297,7 @@ impl ChallengerApp {
         match self.tab().loc.clone() {
             Loc::Home => self.home_view(ui),
             Loc::ThisPc => self.thispc_view(ui),
-            Loc::Dir(_) => {
+            Loc::Dir(_) | Loc::Remote { .. } => {
                 if let Some(err) = self.tab().error.clone() {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| {
@@ -2195,6 +2306,14 @@ impl ChallengerApp {
                     return;
                 }
                 let vis = self.visible();
+                if vis.is_empty() && self.tab().loading.is_some() {
+                    ui.add_space(30.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Spinner::new().size(18.0));
+                        ui.label(egui::RichText::new(t("Wird geladen …")).color(c_muted()).size(13.0));
+                    });
+                    return;
+                }
                 if vis.is_empty() {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| {
@@ -2257,6 +2376,10 @@ impl ChallengerApp {
     }
 
     fn item_menu(&mut self, resp: &egui::Response, path: &Path, is_dir: bool) {
+        if crate::remote::is_virtual(path) {
+            self.remote_item_menu(resp, path, is_dir);
+            return;
+        }
         let in_dir = self.tab().loc.path().is_some();
         resp.context_menu(|ui| {
             ui.set_min_width(220.0);
@@ -2350,6 +2473,7 @@ impl ChallengerApp {
             self.commit_rename();
         }
         let can_paste = self.clip.is_some();
+        let remote = self.remote_here().is_some();
         resp.context_menu(|ui| {
             ui.set_min_width(220.0);
             ui.menu_button(t("Anzeigen"), |ui| {
@@ -2388,11 +2512,18 @@ impl ChallengerApp {
                     self.pending.push(Action::NewFolder);
                     ui.close();
                 }
-                if ui.button(t("Textdokument")).clicked() {
+                if !remote && ui.button(t("Textdokument")).clicked() {
                     self.pending.push(Action::NewTextFile);
                     ui.close();
                 }
             });
+            if remote {
+                if ui.button(t("Adresse kopieren")).clicked() {
+                    self.pending.push(Action::CopyPath);
+                    ui.close();
+                }
+                return;
+            }
             ui.separator();
             if ui.button(t("Im Terminal öffnen")).clicked() {
                 if let Some(p) = self.tab().loc.path() {
@@ -3781,6 +3912,7 @@ impl ChallengerApp {
         if let Some(c) = &self.confirm {
             let n = c.paths.len();
             let permanent = c.permanent;
+            let on_server = c.paths.iter().any(|p| crate::remote::is_virtual(p));
             let what = if n == 1 {
                 format!("\"{}\"", c.paths[0].file_name().unwrap_or_default().to_string_lossy())
             } else {
@@ -3808,6 +3940,9 @@ impl ChallengerApp {
                         if permanent {
                             ui.label(egui::RichText::new(t("Dieser Vorgang kann nicht rückgängig gemacht werden.")).color(Color32::from_rgb(230, 90, 70)));
                         }
+                        if on_server {
+                            ui.label(egui::RichText::new(t("Auf Servern gibt es keinen Papierkorb.")).color(c_muted()).size(12.0));
+                        }
                     });
                 });
                 ui.add_space(12.0);
@@ -3826,7 +3961,7 @@ impl ChallengerApp {
             });
             if let Some(yes) = close {
                 let c = self.confirm.take().unwrap();
-                if yes {
+                if yes && !self.remote_delete(&c.paths) {
                     let mut errors = vec![];
                     for p in &c.paths {
                         let r = if c.permanent { fsops::remove_permanently(p) } else { fsops::move_to_trash(p) };
@@ -4094,6 +4229,9 @@ impl ChallengerApp {
         }
         if self.frame == 5 && std::env::var("CHALLENGER_SHOT_KEYS").is_ok() {
             self.show_help = true;
+        }
+        if self.frame == 5 && std::env::var("CHALLENGER_SHOT_ABOUT").is_ok() {
+            self.show_about = true;
         }
         if self.frame == 5 && std::env::var("CHALLENGER_SHOT_FDA").is_ok() {
             self.fda_dialog = true;
@@ -4539,6 +4677,10 @@ pub const COPYRIGHT: &str = "(c) 2026 by Synthetic Development";
 
 /// Folder for Challenger's settings; moves the files over from the old "explorer-rs" folder once.
 fn config_dir_path() -> PathBuf {
+    // Test aid: CHALLENGER_CONFIG_DIR=folder keeps all settings of a test run apart.
+    if let Some(d) = std::env::var_os("CHALLENGER_CONFIG_DIR") {
+        return PathBuf::from(d);
+    }
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     let new = base.join("challenger");
     // Settings from earlier names of the program are taken over once.
@@ -4558,7 +4700,8 @@ impl ChallengerApp {
     fn logo_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
         self.logo
             .get_or_insert_with(|| {
-                let img = image::load_from_memory(include_bytes!("../assets/icon.png")).map(|i| i.to_rgba8()).unwrap_or_default();
+                // The wordmark "CHALLENGER – File Browser" (assets/logo.png, 1200 × 194).
+                let img = image::load_from_memory(include_bytes!("../assets/logo.png")).map(|i| i.to_rgba8()).unwrap_or_default();
                 let size = [img.width() as usize, img.height() as usize];
                 ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
             })
@@ -4679,6 +4822,11 @@ impl eframe::App for ChallengerApp {
         }
         self.frame_count = self.frame_count.saturating_add(1);
         self.note_recent_dir();
+        self.poll_remote();
+        if crate::mac::take_connect_request() {
+            self.open_server_manager();
+        }
+        self.server_test_aid();
         // Test aid: CHALLENGER_DOCKMENU=n[@seconds] prints the Dock menu and
         // chooses item n (-1: none) after the given time (default 2 s).
         if let Ok(v) = std::env::var("CHALLENGER_DOCKMENU") {
@@ -4749,7 +4897,7 @@ impl eframe::App for ChallengerApp {
                 self.nav_width = w.round();
             }
         }
-        if let Some(pane) = self.pane {
+        if let Some(pane) = self.pane.filter(|_| self.remote_here().is_none()) {
             egui::SidePanel::right("details")
                 .resizable(true)
                 .default_width(280.0)
@@ -4757,11 +4905,16 @@ impl eframe::App for ChallengerApp {
                 .frame(egui::Frame::new().fill(c_bg()).inner_margin(Margin::symmetric(14, 6)))
                 .show(ctx, |ui| self.details_pane(ui, pane));
         }
-        egui::CentralPanel::default()
+        let central = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(c_bg()).inner_margin(Margin { left: 4, right: 0, top: 2, bottom: 0 }))
-            .show(ctx, |ui| self.content(ui));
+            .show(ctx, |ui| self.content(ui))
+            .response
+            .rect;
+        self.handle_dropped(ctx, central);
 
         self.dialogs(ctx);
+        self.transfers_ui(ctx);
+        self.server_manager(ctx);
         if self.show_help {
             let mut open = true;
             egui::Window::new(t("Tastenkürzel"))
@@ -4772,16 +4925,17 @@ impl eframe::App for ChallengerApp {
                 .show(ctx, |ui| {
                     let logo = self.logo_texture(ctx);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Image::new(&logo).fit_to_exact_size(vec2(56.0, 56.0)));
+                        ui.add(egui::Image::new(&logo).fit_to_exact_size(vec2(260.0, 42.0)));
+                        ui.add_space(12.0);
                         ui.vertical(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(egui::RichText::new("Challenger").size(20.0).strong());
+                            ui.add_space(2.0);
                             ui.label(egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(c_muted()));
                             if ui.link(t("Über Challenger")).clicked() {
                                 self.show_about = true;
                             }
                         });
                     });
+                    ui.add_space(4.0);
                     ui.separator();
                     egui::Grid::new("keys").num_columns(2).spacing([20.0, 4.0]).show(ui, |ui| {
                         for (k, d) in [
@@ -4797,6 +4951,7 @@ impl eframe::App for ChallengerApp {
                             ("⌘-A", t("Alles auswählen")),
                             (t("Umschalt-⌘-N"), t("Neuer Ordner")),
                             ("⌘-N", t("Neues Fenster")),
+                            ("⌘-K", t("Mit Server verbinden")),
                             ("⌘-W", t("Fenster schließen")),
                             ("⌘-F / F3", t("Suchen")),
                             ("⌘-R / F5", t("Aktualisieren")),
@@ -4825,10 +4980,9 @@ impl eframe::App for ChallengerApp {
                 .min_width(340.0)
                 .show(ctx, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(6.0);
-                        ui.add(egui::Image::new(&logo).fit_to_exact_size(vec2(112.0, 112.0)));
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("Challenger").size(24.0).strong());
+                        ui.add_space(10.0);
+                        ui.add(egui::Image::new(&logo).fit_to_exact_size(vec2(320.0, 52.0)));
+                        ui.add_space(10.0);
                         ui.label(egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(14.0));
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(t("Dateimanager für macOS")).color(c_muted()));
@@ -4993,6 +5147,17 @@ fn breadcrumb(loc: &Loc) -> Vec<(String, Loc)> {
             }
             v
         }
+        Loc::Remote { conn, server, path } => {
+            let at = |p: String| Loc::Remote { conn: *conn, server: server.clone(), path: p };
+            let mut v = vec![(server.clone(), at("/".into()))];
+            let mut acc = String::new();
+            for part in path.split('/').filter(|s| !s.is_empty()) {
+                acc.push('/');
+                acc.push_str(part);
+                v.push((part.to_string(), at(acc.clone())));
+            }
+            v
+        }
     }
 }
 
@@ -5000,6 +5165,8 @@ fn paint_loc_icon(p: &egui::Painter, r: Rect, loc: &Loc) {
     match loc {
         Loc::Home => icons::star_filled(p, r, Color32::from_rgb(30, 144, 230)),
         Loc::ThisPc => icons::pc(p, r),
+        // Always the server symbol: long paths push the server name out of the bar.
+        Loc::Remote { .. } => icons::server(p, r),
         Loc::Dir(path) => {
             if path.parent().is_none() {
                 icons::drive(p, r)

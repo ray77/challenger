@@ -8,6 +8,7 @@ mod desktop;
 mod fsops;
 mod i18n;
 mod mac;
+mod remote;
 mod icons;
 
 use eframe::egui;

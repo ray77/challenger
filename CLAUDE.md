@@ -24,7 +24,16 @@ cargo build                              # debug (deps optimised, see Cargo.toml
   hide-on-close (`hide_window` / `show_window`, Dock reopen handler added to winit's delegate)
 - `src/desktop.rs` – event tap + Accessibility: double-click on a desktop folder opens Challenger (setting `desktop_folders`, one process holds `desktop.lock`)
 - `src/fsops.rs` – file operations; `src/compress.rs` – ZIP / 7-Zip
+- `src/remote/` – servers: `Backend` trait (`ssh.rs` SFTP with SCP fallback via `ls -la` parsing in `lsparse.rs`,
+  `ftp.rs` FTP/FTPS), one worker thread per connection (`conn.rs`), transfers on their own connection (`transfer.rs`),
+  `config.rs` (`server.txt`, never the password), `keychain.rs` (internet passwords; key passphrases as account
+  "user [ssh-key]"), `keys.rs` (key files in ~/.ssh, passphrase check). SSH login: password, or key file / automatic
+  (ssh-agent, then id_ed25519, id_ecdsa, id_rsa). Entries of a server tab have
+  virtual paths `/::remote/<conn>/<path>` (`remote::vpath`) so local code can never hit a real file by mistake.
+  Host keys: `~/.ssh/known_hosts` is only read; accepted keys go to `known_hosts` in the settings folder.
+- `src/app/remote_ui.rs` – server UI (manager dialog, nav section, file actions, transfers); child module of `app`
 - `src/icons.rs` – icons painted with egui `Painter`
+- `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows; `docs/logo.png` (original) for the README
 - `src/i18n.rs` – translations
 
 ## Conventions
@@ -34,10 +43,21 @@ cargo build                              # debug (deps optimised, see Cargo.toml
   language follows the system locale.
 - UI changes are triggered via `Action` and handled in `ChallengerApp::handle`.
 - Screenshot test aids: `--screenshot out.png` plus `CHALLENGER_SHOT_*` env vars
-  (e.g. `CHALLENGER_SHOT_SYSINT`, `CHALLENGER_SHOT_REVEAL=path`) open dialogs or
-  trigger actions at fixed frames. `CHALLENGER_AE_LOG=file` logs Apple events.
+  (e.g. `CHALLENGER_SHOT_SYSINT`, `CHALLENGER_SHOT_KEYS`, `CHALLENGER_SHOT_ABOUT`, `CHALLENGER_SHOT_REVEAL=path`) open dialogs or
+  trigger actions at fixed frames (`CHALLENGER_SHOT_LIGHT` = light mode, any value, even empty). `CHALLENGER_AE_LOG=file` logs Apple events.
   `CHALLENGER_DESKTOP=1` turns the desktop double-click on for one run without
   touching the setting; `CHALLENGER_SHOT_SYSINT=desktop` shows the dialog with it on.
   `CHALLENGER_DOCKMENU=n[@secs]` prints the Dock menu to stderr and picks item n
   (the Dock itself cannot be scripted). Recent folders: `ordner-zuletzt.txt` in the settings folder.
+- `CHALLENGER_CONFIG_DIR=dir` uses another settings folder (tests must not touch the real `server.txt` / `known_hosts`).
+- Servers: `CHALLENGER_SERVER_TEST=sftp://user@127.0.0.1:port` + `CHALLENGER_SERVER_TEST_PASS` opens the manager
+  filled in; `CHALLENGER_SERVER_TEST_CONNECT=1` connects (trusts the key only for 127.0.0.1; `=ask` shows the question);
+  `CHALLENGER_SERVER_TEST_DO="newfolder;rename:X;upload:/path;select:name;copy;download:/dir;delete;open:name"` runs steps.
+  `CHALLENGER_SERVER_TEST_KEY=auto|<file>` logs in with an SSH key (`_PASS` = passphrase); `CHALLENGER_SERVER_TEST_PICK=1`
+  opens the key file panel after 2 s (blocks). `CHALLENGER_SSH_DIR` replaces ~/.ssh – with `SSH_AUTH_SOCK` pointing to
+  the test agent, tests never touch the user's own keys or agent.
+- Throwaway test servers: `scripts/remote-test-servers.py <dir>` (needs `asyncssh`, `pyftpdlib` in a venv) starts
+  SFTP, SSH without SFTP (SCP), FTP, FTPS and key-only SFTP / SCP (like Home Assistant) on 127.0.0.1, makes test keys
+  and its own ssh-agent, and prints `CHALLENGER_TEST_*` variables; with those set (and `SSH_AUTH_SOCK=$CHALLENGER_TEST_AGENT`),
+  `cargo test -- --ignored remote::live` runs the live tests (the keychain test adds and removes two test items).
 - README avoids naming the other operating system the look is based on.

@@ -44,6 +44,13 @@ declare_class!(
             show_window();
         }
 
+        /// Dock menu "Mit Server verbinden …": shows the window with the server manager.
+        #[method(connectServer:)]
+        fn connect_server(&self, _sender: Option<&AnyObject>) {
+            CONNECT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            show_window();
+        }
+
         /// Dock menu "Neues Fenster": another Challenger window – or this
         /// one again, if it was only closed (hidden).
         #[method(newWindow:)]
@@ -317,7 +324,33 @@ fn ae_log(what: &str, paths: &[PathBuf]) {
     }
 }
 
-fn wake_ui() {
+/// Modal "Open" panel for one file, starting in `dir` with hidden files shown
+/// (e.g. ~/.ssh). None if cancelled.
+pub fn pick_file(message: &str, dir: &std::path::Path) -> Option<PathBuf> {
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::NSURL;
+    let mtm = MainThreadMarker::new()?;
+    unsafe {
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setShowsHiddenFiles(true);
+        panel.setMessage(Some(&NSString::from_str(message)));
+        if dir.is_dir() {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
+            panel.setDirectoryURL(Some(&url));
+        }
+        // Called while the app is still starting up it fails at once (-2).
+        if panel.runModal() != NSModalResponseOK {
+            return None;
+        }
+        let path = panel.URL()?.path()?;
+        Some(PathBuf::from(path.to_string()))
+    }
+}
+
+pub fn wake_ui() {
     if let Some(ctx) = EGUI_CTX.get() {
         ctx.request_repaint();
     }
@@ -509,12 +542,20 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Dock menu (right-click on the Dock icon): the last folders and "Neues Fenster".
+// Dock menu (right-click on the Dock icon): the last folders, "Neues Fenster"
+// and "Mit Server verbinden …".
 
 /// Target of the Dock menu's items (the AboutHandler, kept for the whole run).
 static DOCK_TARGET: std::sync::atomic::AtomicPtr<AnyObject> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 /// Last folders shown in Challenger (path, name for the menu), newest first.
 static RECENT_FOLDERS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// "Mit Server verbinden …" was chosen in the Dock menu (the app opens its server manager).
+static CONNECT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn take_connect_request() -> bool {
+    CONNECT_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// How many recent folders the Dock menu lists.
 const DOCK_RECENT: usize = 3;
@@ -564,6 +605,9 @@ fn build_dock_menu() -> Option<Retained<objc2_app_kit::NSMenu>> {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
         }
         let item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &NSString::from_str(crate::i18n::t("Neues Fenster")), Some(sel!(newWindow:)), &NSString::from_str(""));
+        item.setTarget(Some(target));
+        menu.addItem(&item);
+        let item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &NSString::from_str(crate::i18n::t("Mit Server verbinden …")), Some(sel!(connectServer:)), &NSString::from_str(""));
         item.setTarget(Some(target));
         menu.addItem(&item);
         Some(menu)

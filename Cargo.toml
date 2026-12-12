@@ -2,7 +2,7 @@
 description = "Challenger – a file manager in the style of the classic Windows Explorer, for macOS"
 authors = ["Synthetic Development"]
 name = "challenger"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 build = "build.rs"
 
@@ -26,8 +26,14 @@ sevenz-rust = "0.6"
 winit = { version = "0.30", default-features = false }
 objc2 = "0.5"
 objc2-foundation = { version = "0.2", features = ["NSProcessInfo", "NSString", "NSData", "NSDictionary", "NSObject", "NSURL", "NSArray", "NSError", "NSAppleEventManager", "NSAppleEventDescriptor", "NSNotification", "NSBundle"] }
-objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage", "NSResponder", "NSMenu", "NSMenuItem", "NSSharingService", "NSWorkspace"] }
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage", "NSResponder", "NSMenu", "NSMenuItem", "NSSharingService", "NSWorkspace", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow"] }
 libc = "0.2"
+# Servers: SFTP / SCP (libssh2, OpenSSL built from source), FTP / FTPS (TLS via
+# the macOS Security framework), passwords in the macOS keychain.
+ssh2 = { version = "0.9", features = ["vendored-openssl"] }
+suppaftp = { version = "13", features = ["native-tls"] }
+security-framework = "3"
+security-framework-sys = "2"
 
 [profile.release]
 opt-level = 3

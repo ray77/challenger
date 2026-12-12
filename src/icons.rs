@@ -126,10 +126,37 @@ pub fn drive(p: &Painter, r: Rect) {
     );
 }
 
+/// Server ("Mit Server verbinden"): two rack units with status lights.
+pub fn server(p: &Painter, r: Rect) {
+    let w = s(r);
+    let c = r.center();
+    let unit_h = w * 0.36;
+    for (k, dy) in [-0.21f32, 0.21].into_iter().enumerate() {
+        let u = Rect::from_center_size(pos2(c.x, c.y + w * dy), vec2(w * 0.9, unit_h));
+        p.rect_filled(u, CornerRadius::same(2), Color32::from_rgb(110, 125, 145));
+        p.rect_stroke(u, CornerRadius::same(2), Stroke::new(1.0_f32, Color32::from_rgb(70, 82, 98)), StrokeKind::Inside);
+        let light = if k == 0 { Color32::from_rgb(60, 200, 90) } else { Color32::from_rgb(40, 150, 235) };
+        p.circle_filled(pos2(u.max.x - w * 0.14, u.center().y), w * 0.055, light);
+        p.line_segment(
+            [pos2(u.min.x + w * 0.1, u.center().y), pos2(u.center().x + w * 0.05, u.center().y)],
+            Stroke::new(1.2_f32, Color32::from_rgb(215, 222, 230)),
+        );
+    }
+}
+
+/// Eject symbol (triangle over a bar).
+pub fn eject(p: &Painter, r: Rect, color: Color32) {
+    let w = s(r);
+    let c = r.center();
+    let tri = vec![pos2(c.x, c.y - w * 0.38), pos2(c.x + w * 0.36, c.y + w * 0.06), pos2(c.x - w * 0.36, c.y + w * 0.06)];
+    p.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+    p.rect_filled(Rect::from_min_max(pos2(c.x - w * 0.36, c.y + w * 0.2), pos2(c.x + w * 0.36, c.y + w * 0.34)), CornerRadius::same(1), color);
+}
+
 pub fn trash(p: &Painter, r: Rect, color: Color32) {
     let w = s(r);
     let c = r.center();
-    let st = Stroke::new(1.3, color);
+    let st = Stroke::new(1.3_f32, color);
     p.line_segment([pos2(c.x - w * 0.4, c.y - w * 0.3), pos2(c.x + w * 0.4, c.y - w * 0.3)], st);
     p.line_segment([pos2(c.x - w * 0.12, c.y - w * 0.42), pos2(c.x + w * 0.12, c.y - w * 0.42)], st);
     let pts = [

@@ -1,4 +1,6 @@
-# Challenger
+<p align="center">
+  <img src="docs/logo.png" alt="Challenger – File Browser" width="640">
+</p>
 
 A file manager for **macOS** in the style of a well-known explorer from another operating system:
 ribbon (File / Home / Share / View), address bar with breadcrumbs, search, navigation pane
@@ -10,19 +12,41 @@ with Quick access, and Details / List / Icons / Tiles / Content views.
 
 ## Features
 
-- Copy, cut, paste, rename, delete to trash or permanently (Option-⌘-Delete), new folder / text file, ZIP and 7-Zip
-- Batch rename like Finder (add text, replace text, format with index / counter / date), undo with ⌘-Z
-- Rename by holding the mouse button on an item for a second (with visual progress)
-- Send to Mail, AirDrop, Messages or the Desktop (alias or copy), open folders in Terminal
-- Optional: double-clicking a folder on the desktop opens it in Challenger instead of Finder (needs Accessibility; hold Option for Finder), and "Show in Finder" in other programs can open Challenger
-- Fast listing of network shares (NAS) through a change-aware cache
+**Browsing**
+- Quick access start page with frequently used folders and recent files; pin and unpin folders
+- Navigation pane with Quick access, "This Computer" and a folder tree; resizable
+- Address bar with breadcrumbs; type a path (or a server address) to go there; back / forward with a history list
+- Search in the open folder and its subfolders
+- Details, List, Icons (four sizes), Tiles and Content views
 - Sortable, movable and resizable columns (Name, Status, Size, Date modified, Type, Date created)
 - "This Computer" (Dieser Rechner) with drives and free-space bars (blue, red when less than 10 % free), eject, live drive updates
-- Properties with full folder size calculated in the background, including iCloud-only and compressed files
+- Preview pane for text and source files, details pane with file information
+- Show or hide hidden items and file name extensions, item check boxes, striped rows
 - Cloud status for iCloud "online only" files
+- Fast listing of network shares (NAS) through a change-aware cache
+
+**Files**
+- Copy, cut, paste, rename, delete to trash or permanently (Option-⌘-Delete), new folder / text file
+- Move to / Copy to a folder of choice; select all, select none, invert selection; copy path
+- Batch rename like Finder (add text, replace text, format with index / counter / date), undo with ⌘-Z
+- Rename by holding the mouse button on an item for a second (with visual progress)
+- Compress to ZIP or 7-Zip, optionally Windows-compatible (without macOS system files) and with a question before
+- Properties with full folder size calculated in the background, including iCloud-only and compressed files
+- Open with another app, send to Mail, AirDrop, Messages or the Desktop (alias or copy), open folders in Terminal
+
+**Servers**
+- Connect to Server (⌘-K): SFTP (falls back to SCP when a server has no SFTP), FTP and FTPS. A small server manager keeps
+  servers and passwords (in the macOS keychain); SFTP / SCP also log in with an SSH key (ssh-agent, ~/.ssh or a chosen key
+  file, with passphrase). Connected servers appear in the navigation pane and are browsed like local
+  folders: open, copy / paste in both directions, drag in from Finder, new folder, rename, delete. Unknown SSH host keys are
+  shown for confirmation; changed keys are refused
+
+**macOS**
+- Optional: double-clicking a folder on the desktop opens it in Challenger instead of Finder (needs Accessibility; hold Option for Finder), and "Show in Finder" in other programs can open Challenger (macOS integration dialog)
+- Helps to grant Full Disk Access
 - Closing the window keeps Challenger running like Finder (click the Dock icon to get it back, ⌘-Q quits)
-- Dock menu (right-click the Dock icon) with the last three folders and "New Window"
-- Light and dark mode, German and English (follows the system language)
+- Dock menu (right-click the Dock icon) with the last three folders, "New Window" and "Connect to Server"
+- Light and dark mode; German and English (follows the system language or chosen in the File menu)
 - Remembers layout, columns, sort order and window size
 
 ## Build
