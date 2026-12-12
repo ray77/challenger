@@ -7,7 +7,7 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::{class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationIcon, NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
     NSAboutPanelOptionVersion, NSApplication, NSImage,
@@ -32,9 +32,26 @@ declare_class!(
             show_about_panel();
         }
 
-        /// Dock menu "Neues Fenster": another Challenger window.
+        /// Dock menu: one of the last folders.
+        #[method(openRecent:)]
+        fn open_recent(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender else { return };
+            // SAFETY: our Dock menu items carry their folder as an NSString.
+            let path: Option<Retained<AnyObject>> = unsafe { msg_send_id![item, representedObject] };
+            let Some(path) = path else { return };
+            let path: Retained<NSString> = unsafe { Retained::cast(path) };
+            OPENED.lock().unwrap().push(PathBuf::from(path.to_string()));
+            show_window();
+        }
+
+        /// Dock menu "Neues Fenster": another Challenger window – or this
+        /// one again, if it was only closed (hidden).
         #[method(newWindow:)]
         fn new_window(&self, _sender: Option<&AnyObject>) {
+            if window_hidden() {
+                show_window();
+                return;
+            }
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe).spawn();
             }
@@ -194,6 +211,7 @@ use std::sync::{Mutex, OnceLock};
 static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static REVEALED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static EGUI_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+static OPEN_HANDLER: std::sync::atomic::AtomicPtr<AnyObject> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 
 declare_class!(
@@ -222,7 +240,7 @@ declare_class!(
             let found = event_paths(event);
             ae_log("odoc", &found);
             OPENED.lock().unwrap().extend(found);
-            wake_ui();
+            show_window();
         }
 
         /// "Reveal" (Finder's "misc/mvis" event): sent by other programs'
@@ -232,7 +250,13 @@ declare_class!(
             let found = event_paths(event);
             ae_log("mvis", &found);
             REVEALED.lock().unwrap().extend(found);
-            wake_ui();
+            show_window();
+        }
+
+        /// show_window() for other threads (performSelectorOnMainThread).
+        #[method(showWindow:)]
+        fn show_window_main(&self, _sender: Option<&AnyObject>) {
+            show_window();
         }
 
         /// Debug aid (CHALLENGER_AE_LOG=file): records every other Apple event.
@@ -359,6 +383,7 @@ pub fn early_install() {
     use objc2_foundation::NSNotificationCenter;
     let handler: Retained<OpenHandler> = unsafe { msg_send_id![super(OpenHandler::alloc().set_ivars(())), init] };
     install_odoc(&handler);
+    OPEN_HANDLER.store(Retained::as_ptr(&handler) as *mut AnyObject, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: the observer lives for the whole run (leaked below).
     unsafe {
         NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
@@ -374,6 +399,21 @@ pub fn early_install() {
 /// Lets an incoming "open" event wake the UI.
 pub fn set_ctx(ctx: &eframe::egui::Context) {
     let _ = EGUI_CTX.set(ctx.clone());
+}
+
+/// Opens a folder as if Finder had sent it (desktop double-click without an
+/// app bundle). Any thread.
+pub fn push_opened(p: PathBuf) {
+    OPENED.lock().unwrap().push(p);
+    let handler = OPEN_HANDLER.load(std::sync::atomic::Ordering::Relaxed);
+    if handler.is_null() {
+        wake_ui();
+        return;
+    }
+    // SAFETY: the handler lives for the whole run; AppKit work happens on the main thread.
+    unsafe {
+        let _: () = msg_send![handler, performSelectorOnMainThread: sel!(showWindow:), withObject: std::ptr::null::<AnyObject>(), waitUntilDone: false];
+    }
 }
 
 /// Folders (or files) Finder asked Challenger to open since the last call.
@@ -469,29 +509,91 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Dock menu (right-click on the Dock icon): "Neues Fenster".
+// Dock menu (right-click on the Dock icon): the last folders and "Neues Fenster".
 
-static DOCK_MENU: std::sync::atomic::AtomicPtr<AnyObject> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// Target of the Dock menu's items (the AboutHandler, kept for the whole run).
+static DOCK_TARGET: std::sync::atomic::AtomicPtr<AnyObject> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// Last folders shown in Challenger (path, name for the menu), newest first.
+static RECENT_FOLDERS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// How many recent folders the Dock menu lists.
+const DOCK_RECENT: usize = 3;
+
+/// The app's list of recently shown folders, for the Dock menu.
+pub fn set_recent_folders(list: Vec<(PathBuf, String)>) {
+    *RECENT_FOLDERS.lock().unwrap() = list;
+}
 
 unsafe extern "C" fn dock_menu(_this: *mut AnyObject, _cmd: objc2::runtime::Sel, _app: *mut AnyObject) -> *mut AnyObject {
-    DOCK_MENU.load(std::sync::atomic::Ordering::Relaxed)
+    match build_dock_menu() {
+        Some(menu) => Retained::autorelease_return(menu) as *mut AnyObject,
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// The Dock asks for its menu every time it opens it: the last folders, then
+/// "Neues Fenster". No file system access here – a folder on a sleeping NAS
+/// must not freeze the menu (a vanished one shows "not found" when chosen).
+fn build_dock_menu() -> Option<Retained<objc2_app_kit::NSMenu>> {
+    use objc2_app_kit::{NSMenu, NSMenuItem};
+    let mtm = MainThreadMarker::new()?;
+    let target = DOCK_TARGET.load(std::sync::atomic::Ordering::Relaxed);
+    if target.is_null() {
+        return None;
+    }
+    // SAFETY: AppKit calls on the main thread; the target lives for the whole run.
+    unsafe {
+        let target: &AnyObject = &*target;
+        let menu = NSMenu::new(mtm);
+        let recent: Vec<(PathBuf, String)> = RECENT_FOLDERS.lock().unwrap().iter().take(DOCK_RECENT).cloned().collect();
+        let folder_icon: Option<Retained<AnyObject>> = msg_send_id![class!(NSImage), imageNamed: &*NSString::from_str("NSFolder")];
+        for (path, name) in &recent {
+            let item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &NSString::from_str(name), Some(sel!(openRecent:)), &NSString::from_str(""));
+            item.setTarget(Some(target));
+            let p = NSString::from_str(&path.to_string_lossy());
+            let _: () = msg_send![&item, setRepresentedObject: &*p];
+            let _: () = msg_send![&item, setToolTip: &*p];
+            if let Some(icon) = &folder_icon {
+                let icon: Retained<AnyObject> = msg_send_id![icon, copy];
+                let _: () = msg_send![&icon, setSize: objc2_foundation::NSSize::new(16.0, 16.0)];
+                let _: () = msg_send![&item, setImage: &*icon];
+            }
+            menu.addItem(&item);
+        }
+        if !recent.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+        let item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &NSString::from_str(crate::i18n::t("Neues Fenster")), Some(sel!(newWindow:)), &NSString::from_str(""));
+        item.setTarget(Some(target));
+        menu.addItem(&item);
+        Some(menu)
+    }
+}
+
+/// Titles of the Dock menu, and optionally choose item `pick` – test aid
+/// (CHALLENGER_SHOT_DOCKMENU), the Dock itself can't be scripted.
+pub fn dock_menu_test(pick: Option<isize>) -> Vec<String> {
+    let Some(menu) = build_dock_menu() else { return vec![] };
+    // SAFETY: NSMenu calls on the main thread.
+    unsafe {
+        let n: isize = msg_send![&menu, numberOfItems];
+        let titles = (0..n)
+            .map(|i| {
+                let item: Retained<AnyObject> = msg_send_id![&menu, itemAtIndex: i];
+                let title: Retained<NSString> = msg_send_id![&item, title];
+                title.to_string()
+            })
+            .collect();
+        if let Some(i) = pick.filter(|i| (0..n).contains(i)) {
+            let _: () = msg_send![&menu, performActionForItemAtIndex: i];
+        }
+        titles
+    }
 }
 
 /// winit owns the application delegate; add `applicationDockMenu:` to its class.
 unsafe fn install_dock_menu(app: &NSApplication, target: &AnyObject) {
-    use objc2_app_kit::{NSMenu, NSMenuItem};
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let menu = NSMenu::new(mtm);
-    let item = NSMenuItem::initWithTitle_action_keyEquivalent(
-        mtm.alloc(),
-        &NSString::from_str(crate::i18n::t("Neues Fenster")),
-        Some(sel!(newWindow:)),
-        &NSString::from_str(""),
-    );
-    item.setTarget(Some(target));
-    menu.addItem(&item);
-    let raw = Retained::into_raw(menu) as *mut AnyObject; // kept for the whole run
-    DOCK_MENU.store(raw, std::sync::atomic::Ordering::Relaxed);
+    DOCK_TARGET.store(target as *const AnyObject as *mut AnyObject, std::sync::atomic::Ordering::Relaxed);
     let delegate: Option<Retained<AnyObject>> = msg_send_id![app, delegate];
     let Some(delegate) = delegate else { return };
     let cls = delegate.class() as *const objc2::runtime::AnyClass as *mut objc2::runtime::AnyClass;
@@ -500,6 +602,29 @@ unsafe fn install_dock_menu(app: &NSApplication, target: &AnyObject) {
         unsafe extern "C" fn(),
     >(dock_menu));
     objc2::ffi::class_addMethod(cls as *mut objc2::ffi::objc_class, sel!(applicationDockMenu:).as_ptr(), imp, c"@@:@".as_ptr());
+    // Click on the Dock icon while the window is closed (hidden): show it again.
+    use objc2::encode::Encode;
+    let reopen: objc2::ffi::IMP = Some(std::mem::transmute::<
+        unsafe extern "C" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject, objc2::runtime::Bool) -> objc2::runtime::Bool,
+        unsafe extern "C" fn(),
+    >(should_handle_reopen));
+    let b = objc2::runtime::Bool::ENCODING;
+    let types = std::ffi::CString::new(format!("{b}@:@{b}")).unwrap();
+    objc2::ffi::class_addMethod(cls as *mut objc2::ffi::objc_class, sel!(applicationShouldHandleReopen:hasVisibleWindows:).as_ptr(), reopen, types.as_ptr());
+}
+
+unsafe extern "C" fn should_handle_reopen(
+    _this: *mut AnyObject,
+    _cmd: objc2::runtime::Sel,
+    _app: *mut AnyObject,
+    has_visible: objc2::runtime::Bool,
+) -> objc2::runtime::Bool {
+    if has_visible.as_bool() || !window_hidden() {
+        // Visible, or only minimised: AppKit's default (un-minimise) is right.
+        return objc2::runtime::Bool::YES;
+    }
+    show_window();
+    objc2::runtime::Bool::NO
 }
 
 /// When the plain program runs (not Challenger.app), the Dock shows the
@@ -524,5 +649,96 @@ fn give_program_file_icon() {
             &NSString::from_str(&exe.to_string_lossy()),
             NSWorkspaceIconCreationOptions(0),
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closing the window keeps Challenger running, like Finder: the window is only
+// ordered out. The Dock icon, folders opened from elsewhere (also the desktop
+// double-click) and the Dock menu "Neues Fenster" bring it back; ⌘-Q quits.
+
+/// Runs `f` with winit's NSWindow (our main window). Main thread only.
+fn with_main_window<R>(f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    use objc2_foundation::NSArray;
+    let mtm = MainThreadMarker::new()?;
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: plain AppKit getters on the main thread.
+    unsafe {
+        let windows: Retained<NSArray<AnyObject>> = msg_send_id![&app, windows];
+        // Observed windows get a KVO subclass ("NSKVONotifying_WinitWindow").
+        let w = windows.iter().find(|w| w.class().name().ends_with("WinitWindow"))?;
+        Some(f(w))
+    }
+}
+
+/// The window was closed (ordered out) but Challenger keeps running.
+pub fn window_hidden() -> bool {
+    // SAFETY: NSWindow getters.
+    with_main_window(|w| unsafe {
+        let visible: bool = msg_send![w, isVisible];
+        let mini: bool = msg_send![w, isMiniaturized];
+        !visible && !mini
+    })
+    .unwrap_or(false)
+}
+
+/// "Closes" the window: hides it, Challenger stays running.
+pub fn hide_window() {
+    // SAFETY: NSWindow call on the main thread.
+    with_main_window(|w| unsafe {
+        let _: () = msg_send![w, orderOut: std::ptr::null::<AnyObject>()];
+    });
+}
+
+/// Brings the window back (also from the Dock or minimised) and to the front.
+pub fn show_window() {
+    // SAFETY: AppKit calls on the main thread.
+    with_main_window(|w| unsafe {
+        let mini: bool = msg_send![w, isMiniaturized];
+        if mini {
+            let _: () = msg_send![w, deminiaturize: std::ptr::null::<AnyObject>()];
+        }
+        let _: () = msg_send![w, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+    });
+    if let Some(mtm) = MainThreadMarker::new() {
+        // SAFETY: main thread.
+        unsafe {
+            let app = NSApplication::sharedApplication(mtm);
+            let _: () = msg_send![&app, activateIgnoringOtherApps: true];
+        }
+    }
+    wake_ui();
+}
+
+/// No other Challenger process (window) runs: closing the window should then
+/// keep this one alive. A second window from the Dock menu is a process of
+/// its own – that one really quits when it is closed.
+pub fn is_only_instance() -> bool {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSArray, NSURL};
+    let me = std::process::id() as i32;
+    let Some(exe) = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()) else { return true };
+    // SAFETY: NSWorkspace / NSRunningApplication getters.
+    unsafe {
+        let apps: Retained<NSArray<AnyObject>> = msg_send_id![&NSWorkspace::sharedWorkspace(), runningApplications];
+        !apps.iter().any(|a| {
+            let pid: i32 = msg_send![a, processIdentifier];
+            let url: Option<Retained<NSURL>> = msg_send_id![a, executableURL];
+            pid != me
+                && url
+                    .and_then(|u| u.path())
+                    .and_then(|p| PathBuf::from(p.to_string()).canonicalize().ok())
+                    .is_some_and(|p| p == exe)
+        })
+    }
+}
+
+/// Quits Challenger (like ⌘-Q).
+pub fn quit() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // SAFETY: main thread.
+    unsafe {
+        let app = NSApplication::sharedApplication(mtm);
+        let _: () = msg_send![&app, terminate: std::ptr::null::<AnyObject>()];
     }
 }

@@ -415,6 +415,8 @@ pub struct ChallengerApp {
     fda_dialog: bool,
     /// "macOS-Systemintegration" dialog; Some(state of the file viewer setting).
     sysint: Option<bool>,
+    /// Double-click on a folder on the desktop opens Challenger (needs Accessibility).
+    desktop_folders: bool,
     show_ext: bool,
     copy_text: Option<String>,
     clip: Option<Clip>,
@@ -423,6 +425,8 @@ pub struct ChallengerApp {
     error: Option<String>,
     props: Option<(Entry, Vec<PathBuf>, SizeJob)>,
     recent: Vec<PathBuf>,
+    /// Folders shown last (newest first), for the Dock menu; kept across starts.
+    recent_dirs: Vec<PathBuf>,
     recent_files: Vec<Entry>,
     tree_cache: HashMap<PathBuf, Vec<PathBuf>>,
     expanded: HashSet<PathBuf>,
@@ -487,6 +491,7 @@ impl ChallengerApp {
             long_press_target: None,
             fda_dialog: false,
             sysint: None,
+            desktop_folders: false,
             compress_job: None,
             props_size: vec2(520.0, 520.0),
             props_delta: None,
@@ -502,6 +507,7 @@ impl ChallengerApp {
             error: None,
             props: None,
             recent: vec![],
+            recent_dirs: load_recent_dirs(),
             recent_files: vec![],
             tree_cache: HashMap::new(),
             expanded: HashSet::new(),
@@ -524,8 +530,44 @@ impl ChallengerApp {
         app.apply_settings(&saved);
         app.saved_settings = app.settings_text();
         app.load_recent_files();
+        app.publish_recent_dirs();
         app.reload(0);
         app
+    }
+
+    /// Remembers the folder the active tab shows (for the Dock menu).
+    fn note_recent_dir(&mut self) {
+        let Loc::Dir(p) = &self.tab().loc else { return };
+        if self.recent_dirs.first() == Some(p) {
+            return;
+        }
+        let p = p.clone();
+        self.recent_dirs.retain(|x| x != &p);
+        self.recent_dirs.insert(0, p);
+        self.recent_dirs.truncate(10);
+        if self.screenshot.is_none() {
+            save_recent_dirs(&self.recent_dirs);
+        }
+        self.publish_recent_dirs();
+    }
+
+    /// Hands the last folders to the Dock menu; equal names get their parent folder added.
+    fn publish_recent_dirs(&self) {
+        let names: Vec<String> = self.recent_dirs.iter().map(|p| display_name(p)).collect();
+        let list = self
+            .recent_dirs
+            .iter()
+            .zip(&names)
+            .map(|(p, n)| {
+                let twice = names.iter().filter(|x| *x == n).count() > 1;
+                let parent = p.parent().map(display_name).filter(|_| twice);
+                (p.clone(), match parent {
+                    Some(par) => format!("{n} – {par}"),
+                    None => n.clone(),
+                })
+            })
+            .collect();
+        crate::mac::set_recent_folders(list);
     }
 
     fn tab(&self) -> &Tab {
@@ -1339,6 +1381,9 @@ impl ChallengerApp {
             ui.separator();
             if ui.button(t("Schließen")).clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if ui.button(t("Challenger beenden")).clicked() {
+                crate::mac::quit();
             }
         });
         x += 66.0;
@@ -3276,10 +3321,13 @@ impl ChallengerApp {
     fn sysint_window(&mut self, ctx: &egui::Context) {
         let Some(on) = self.sysint else { return };
         let granted = has_full_disk_access();
+        let ax = crate::desktop::is_trusted();
         let mut close = false;
         let mut set: Option<bool> = None;
         let mut restore = false;
         let mut fda = false;
+        let mut ax_setup = false;
+        let mut desktop = self.desktop_folders;
         modal(ctx, t("macOS-Systemintegration"), |ui| {
             ui.set_min_width(540.0);
             ui.set_max_width(540.0);
@@ -3289,6 +3337,25 @@ impl ChallengerApp {
                 set = Some(v);
             }
             ui.add(egui::Label::new(egui::RichText::new(t("Programme, die eine Datei „im Finder anzeigen“ (z. B. Downloads im Browser, „Im Finder zeigen“), öffnen dann Challenger mit der markierten Datei. Gilt für Programme, die danach gestartet werden. Einige Apple-Programme nutzen weiterhin den Finder.")).color(c_muted()).size(12.0)).wrap());
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(egui::RichText::new(t("Schreibtisch")).strong());
+            ui.checkbox(&mut desktop, t("Doppelklick auf einen Ordner auf dem Schreibtisch öffnet Challenger"));
+            ui.add(egui::Label::new(egui::RichText::new(t("Solange Challenger läuft, fängt es den Doppelklick ab und zeigt den Ordner statt des Finders. Mit gedrückter Wahltaste öffnet weiterhin der Finder. Dafür braucht Challenger die Berechtigung „Bedienungshilfen“.")).color(c_muted()).size(12.0)).wrap());
+            if desktop {
+                ui.horizontal(|ui| {
+                    let (sym, col, txt) = if ax {
+                        ("✔", Color32::from_rgb(40, 170, 80), t("Bedienungshilfen erteilt"))
+                    } else {
+                        ("✖", Color32::from_rgb(220, 60, 50), t("Bedienungshilfen fehlt"))
+                    };
+                    ui.label(egui::RichText::new(sym).color(col).size(16.0));
+                    ui.label(txt);
+                    if !ax && ui.button(t("Einrichten …")).clicked() {
+                        ax_setup = true;
+                    }
+                });
+            }
             ui.add_space(10.0);
             ui.separator();
             ui.label(egui::RichText::new(t("Berechtigungen")).strong());
@@ -3306,7 +3373,7 @@ impl ChallengerApp {
             });
             ui.add_space(10.0);
             ui.separator();
-            ui.label(egui::RichText::new(t("Ordner aus Dock, Schreibtisch und Finder")).strong());
+            ui.label(egui::RichText::new(t("Ordner aus Dock und Finder-Fenstern")).strong());
             ui.add(egui::Label::new(egui::RichText::new(t("macOS erlaubt nicht, den Finder für Ordner zu ersetzen. So geht es trotzdem: Rechtsklick auf einen Ordner, dann „Öffnen mit“ und Challenger wählen, oder den Ordner auf das Challenger-Symbol im Dock ziehen.")).color(c_muted()).size(12.0)).wrap());
             ui.add_space(14.0);
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
@@ -3331,6 +3398,24 @@ impl ChallengerApp {
         }
         if fda {
             self.fda_dialog = true;
+        }
+        if desktop != self.desktop_folders {
+            self.desktop_folders = desktop;
+            // Turning it on without the permission: ask right away.
+            if desktop && !ax {
+                ax_setup = true;
+            }
+        }
+        if ax_setup {
+            // Registers Challenger in the list and shows the system prompt;
+            // the pane opens too, in case macOS showed that prompt before.
+            crate::desktop::request_permission();
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                .spawn();
+        }
+        if self.desktop_folders && !ax {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         if close {
             self.sysint = None;
@@ -3992,8 +4077,14 @@ impl ChallengerApp {
                 }
             }
         }
-        if self.frame == 5 && std::env::var("CHALLENGER_SHOT_SYSINT").is_ok() {
-            self.sysint = Some(crate::mac::file_viewer_is_challenger());
+        if self.frame == 5 {
+            if let Ok(v) = std::env::var("CHALLENGER_SHOT_SYSINT") {
+                self.sysint = Some(crate::mac::file_viewer_is_challenger());
+                // CHALLENGER_SHOT_SYSINT=desktop: with the desktop option switched on.
+                if v == "desktop" {
+                    self.desktop_folders = true;
+                }
+            }
         }
         // Test aid: CHALLENGER_SHOT_REVEAL=path acts like "Show in Finder" for it.
         if self.frame == 10 {
@@ -4189,6 +4280,26 @@ fn disk_usage(m: &std::fs::Metadata) -> u64 {
 
 // ---------------------------------------------------------------- settings
 
+fn recent_dirs_file() -> PathBuf {
+    config_dir_path().join("ordner-zuletzt.txt")
+}
+
+/// The last folders (one path per line, newest first).
+fn load_recent_dirs() -> Vec<PathBuf> {
+    std::fs::read_to_string(recent_dirs_file())
+        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).take(10).collect())
+        .unwrap_or_default()
+}
+
+fn save_recent_dirs(list: &[PathBuf]) {
+    let f = recent_dirs_file();
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let text: String = list.iter().map(|p| format!("{}\n", p.display())).collect();
+    let _ = std::fs::write(f, text);
+}
+
 fn settings_file() -> Option<PathBuf> {
     dirs::config_dir().map(|_| config_dir_path().join("einstellungen.txt"))
 }
@@ -4270,6 +4381,7 @@ impl ChallengerApp {
             format!("props_size={}x{}", self.props_size.x.round(), self.props_size.y.round()),
             format!("striped={}", b(self.striped)),
             format!("fda_asked={}", b(self.fda_asked)),
+            format!("desktop_folders={}", b(self.desktop_folders)),
             format!("nav={}", b(self.show_nav)),
             format!("nav_width={}", self.nav_width.round()),
             format!(
@@ -4343,6 +4455,9 @@ impl ChallengerApp {
         }
         if let Some(v) = flag("fda_asked") {
             self.fda_asked = v;
+        }
+        if let Some(v) = flag("desktop_folders") {
+            self.desktop_folders = v;
         }
         if let Some((w, h)) = m.get("props_size").and_then(|v| v.split_once('x')) {
             if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
@@ -4505,6 +4620,18 @@ impl eframe::App for ChallengerApp {
             crate::set_mac_app_icon();
             crate::mac::set_ctx(ctx);
         }
+        // The close button (and ⌘-W, "Schließen") only hides the window:
+        // Challenger keeps running like Finder, e.g. for the desktop
+        // double-click. A second window (its own process) really closes.
+        if self.screenshot.is_none() && ctx.input(|i| i.viewport().close_requested()) && crate::mac::is_only_instance() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::mac::hide_window();
+        }
+        if self.screenshot.is_none() {
+            // CHALLENGER_DESKTOP=1 switches it on for a test run without changing the setting.
+            let want = self.desktop_folders || std::env::var_os("CHALLENGER_DESKTOP").is_some();
+            crate::desktop::sync(want, || config_dir_path().join("desktop.lock"));
+        }
         {
             // Folders opened from Finder / the Desktop: right after the start in
             // this window, later in a new tab – and bring Challenger to the front.
@@ -4516,7 +4643,12 @@ impl eframe::App for ChallengerApp {
             let mut here = self.frame_count < 120;
             for p in opened.iter() {
                 if p.is_dir() && !p.extension().map(|e| e.eq_ignore_ascii_case("app")).unwrap_or(false) {
-                    if here {
+                    // Already open in a tab: show that one (Finder brings its window forward too).
+                    if let Some(i) = self.tabs.iter().position(|t| t.loc == Loc::Dir(p.clone())) {
+                        self.active = i;
+                        self.reload(i);
+                        here = false;
+                    } else if here {
                         self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
                         here = false;
                     } else {
@@ -4546,6 +4678,24 @@ impl eframe::App for ChallengerApp {
             }
         }
         self.frame_count = self.frame_count.saturating_add(1);
+        self.note_recent_dir();
+        // Test aid: CHALLENGER_DOCKMENU=n[@seconds] prints the Dock menu and
+        // chooses item n (-1: none) after the given time (default 2 s).
+        if let Ok(v) = std::env::var("CHALLENGER_DOCKMENU") {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let (pick, secs) = v.split_once('@').unwrap_or((&v, "2"));
+            let wait = std::time::Duration::from_secs_f32(secs.parse().unwrap_or(2.0));
+            if !DONE.load(std::sync::atomic::Ordering::Relaxed) {
+                if START.get_or_init(std::time::Instant::now).elapsed() >= wait {
+                    DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let pick = pick.parse::<isize>().ok().filter(|p| *p >= 0);
+                    eprintln!("DOCKMENU {:?}", crate::mac::dock_menu_test(pick));
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                }
+            }
+        }
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.long_press_done = None;
             self.long_press_target = None;
