@@ -33,7 +33,7 @@ Every release goes to GitHub **and** to the update server (installed copies only
 
 ## Layout
 
-- `src/main.rs` – entry, CLI args (`--screenshot <png>`, start folder), viewport setup
+- `src/main.rs` – entry, CLI args (`--screenshot <png>`, `--hidden` = start without a window, start folder), viewport setup
 - `src/app.rs` – the whole UI and app state (`ChallengerApp`, `Action` enum, dialogs)
 - `src/mac.rs` – AppKit / Apple events (`odoc`, `mvis` reveal; since macOS 27 "Show in Finder" arrives as `odoc` with the
   file), NSFileViewer default (global = bundle id; the Dock reads `com.apple.dock` NSFileViewer as the app's *path*, once
@@ -41,7 +41,12 @@ Every release goes to GitHub **and** to the update server (installed copies only
   the Dock reveals Challenger itself), Finder integration, hide-on-close (`hide_window` / `show_window`, Dock reopen handler added
   to winit's delegate), files on the clipboard (NSPasteboard file URLs, `disk_path` turns decomposed names back into the
   stored spelling), drag source (`start_drag`, NSDraggingSession) and `draggingUpdated:` added to winit's view (winit only
-  reports dropped files, so the drop position comes from `mouse_in_view`; drop targets are collected per frame in `drop_zones`)
+  reports dropped files, so the drop position comes from `mouse_in_view`; drop targets are collected per frame in `drop_zones`),
+  start at login (`set_login_item`: LaunchAgent `com.syntheticdevelopment.challenger.login` in ~/Library/LaunchAgents runs the
+  installed app's program with `--hidden`; read at the next login, off = file deleted, never `launchctl bootout`, which would
+  also end a Challenger it started; `sync_login_item` points it at the running app's copy at frame 30). `--hidden`: window
+  transparent in frame 0 (eframe shows it after the first frame), hidden in frame 1, repaints until frame 31 so the frame-30
+  jobs run; quits if Challenger is already open
 - `src/desktop.rs` – event tap + Accessibility: double-click on a desktop folder opens Challenger (setting `desktop_folders`, one process holds `desktop.lock`)
 - `src/fsops.rs` – file operations, type names by extension (`FORMATS`, German; English pairs in i18n, test checks them
   against the format list); `src/compress.rs` – ZIP / 7-Zip
@@ -97,6 +102,8 @@ Every release goes to GitHub **and** to the update server (installed copies only
   `CHALLENGER_DOCKMENU=n[@secs]` prints the Dock menu to stderr and picks item n
   (the Dock itself cannot be scripted). Recent folders: `ordner-zuletzt.txt` in the settings folder.
 - `CHALLENGER_CONFIG_DIR=dir` uses another settings folder (tests must not touch the real `server.txt` / `known_hosts`).
+- `CHALLENGER_LAUNCH_AGENTS_DIR=dir` replaces ~/Library/LaunchAgents (tests must not create a real login item);
+  `CHALLENGER_WINDOW_LOG=0,1,30` prints the window state (visible, minimized, alpha) at those frames.
 - Servers: `CHALLENGER_SERVER_TEST=sftp://user@127.0.0.1:port` + `CHALLENGER_SERVER_TEST_PASS` opens the manager
   filled in; `CHALLENGER_SERVER_TEST_CONNECT=1` connects (trusts the key only for 127.0.0.1; `=ask` shows the question);
   `CHALLENGER_SERVER_TEST_DO="newfolder;rename:X;upload:/path;select:name;copy;download:/dir;delete;open:name"` runs steps.

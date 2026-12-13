@@ -62,6 +62,7 @@ don't need this again.
 
 **macOS**
 - Optional: double-clicking a folder on the desktop opens it in Challenger instead of Finder (needs Accessibility; hold Option for Finder), and "Show in Finder" in other programs and in the Dock can open Challenger (macOS integration dialog; not for Challenger's own Dock icon, macOS sends nothing there)
+- Optional: start at login without a window, as after clicking the close button; the Dock icon opens it (macOS integration dialog, installed app only)
 - Helps to grant Full Disk Access
 - Closing the window keeps Challenger running like Finder (click the Dock icon to get it back, ⌘-Q quits)
 - Dock menu (right-click the Dock icon) with the last three folders, "New Window" and "Connect to Server"

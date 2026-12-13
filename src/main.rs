@@ -38,6 +38,8 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<PathBuf> = None;
     let mut start: Option<PathBuf> = None;
+    // Login item (see mac::set_login_item): start without a window, in the background.
+    let hidden = args.iter().any(|a| a == "--hidden");
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--screenshot" && i + 1 < args.len() {
@@ -71,7 +73,7 @@ fn main() -> eframe::Result<()> {
         .with_icon(std::sync::Arc::new(app_icon()));
 
     let mut options = eframe::NativeOptions::default();
-    if screenshot.is_some() {
+    if screenshot.is_some() || hidden {
         viewport = viewport.with_active(false);
         {
             options.event_loop_builder = Some(Box::new(|builder| {
@@ -85,7 +87,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Challenger",
         options,
-        Box::new(move |cc| Ok(Box::new(app::ChallengerApp::new(cc, start, screenshot)))),
+        Box::new(move |cc| {
+            let mut app = app::ChallengerApp::new(cc, start, screenshot);
+            app.start_hidden = hidden;
+            Ok(Box::new(app))
+        }),
     )
 }
 

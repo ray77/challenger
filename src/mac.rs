@@ -506,6 +506,100 @@ pub fn restart_dock() {
     let _ = std::process::Command::new("/usr/bin/killall").arg("Dock").status();
 }
 
+// ---------------------------------------------------------------------------
+// Start at login: a LaunchAgent in ~/Library/LaunchAgents runs the installed
+// app with `--hidden` (no window, like after the close button). launchd reads
+// it at the next login; nothing is loaded now, so no second Challenger starts.
+// Turning it off only deletes the file (`launchctl bootout` would also end a
+// Challenger that this agent started).
+
+const LOGIN_LABEL: &str = "com.syntheticdevelopment.challenger.login";
+
+fn login_plist() -> Option<PathBuf> {
+    // Test aid: CHALLENGER_LAUNCH_AGENTS_DIR replaces ~/Library/LaunchAgents.
+    let dir = match std::env::var_os("CHALLENGER_LAUNCH_AGENTS_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("HOME")?).join("Library/LaunchAgents"),
+    };
+    Some(dir.join(format!("{LOGIN_LABEL}.plist")))
+}
+
+pub fn login_item_enabled() -> bool {
+    login_plist().is_some_and(|p| p.exists())
+}
+
+/// The LaunchAgent that starts `exe` (…/Challenger.app/Contents/MacOS/Challenger) hidden.
+pub fn login_plist_text(exe: &std::path::Path) -> String {
+    let esc = exe.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{LOGIN_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{esc}</string>
+		<string>--hidden</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>{BUNDLE_ID}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// The program of the installed app that the login item may point to.
+fn login_exe() -> Result<PathBuf, String> {
+    use crate::i18n::t;
+    let app = crate::update::installed_app().ok_or_else(|| t("Nur die installierte App (Challenger.app) kann beim Anmelden starten.").to_string())?;
+    let p = app.to_string_lossy();
+    // Started from the disk image or from a random place macOS copied it to.
+    if p.starts_with("/Volumes/") || p.contains("/AppTranslocation/") {
+        return Err(t("Bitte Challenger zuerst in den Ordner „Programme“ ziehen und von dort starten.").to_string());
+    }
+    Ok(app.join("Contents/MacOS/Challenger"))
+}
+
+pub fn set_login_item(on: bool) -> Result<(), String> {
+    let plist = login_plist().ok_or("HOME")?;
+    if !on {
+        return match std::fs::remove_file(&plist) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    write_login_plist(&plist, &login_exe()?)
+}
+
+fn write_login_plist(plist: &std::path::Path, exe: &std::path::Path) -> Result<(), String> {
+    let dir = plist.parent().ok_or("LaunchAgents")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".{LOGIN_LABEL}.plist.tmp"));
+    std::fs::write(&tmp, login_plist_text(exe)).and_then(|_| std::fs::rename(&tmp, plist)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// Installed app, once per launch: a switched-on login item follows the app
+/// (e.g. after it was moved). Returns true if the file was rewritten.
+pub fn sync_login_item() -> bool {
+    let (Some(plist), Ok(exe)) = (login_plist(), login_exe()) else { return false };
+    match std::fs::read_to_string(&plist) {
+        Ok(have) if have != login_plist_text(&exe) => write_login_plist(&plist, &exe).is_ok(),
+        _ => false,
+    }
+}
+
 /// Call once in main(), before the window exists.
 pub fn early_install() {
     use objc2_foundation::NSNotificationCenter;
@@ -819,6 +913,25 @@ pub fn window_hidden() -> bool {
         !visible && !mini
     })
     .unwrap_or(false)
+}
+
+pub fn set_window_alpha(alpha: f64) {
+    // SAFETY: NSWindow setter on the main thread.
+    with_main_window(|w| unsafe {
+        let _: () = msg_send![w, setAlphaValue: alpha];
+    });
+}
+
+/// Test aid (`CHALLENGER_WINDOW_LOG`): "visible=… minimized=… alpha=…" of the main window.
+pub fn window_state() -> String {
+    // SAFETY: NSWindow getters.
+    with_main_window(|w| unsafe {
+        let visible: bool = msg_send![w, isVisible];
+        let mini: bool = msg_send![w, isMiniaturized];
+        let alpha: f64 = msg_send![w, alphaValue];
+        format!("visible={visible} minimized={mini} alpha={alpha}")
+    })
+    .unwrap_or_else(|| "no window".into())
 }
 
 /// "Closes" the window: hides it, Challenger stays running.
@@ -1270,6 +1383,37 @@ mod pasteboard_tests {
             assert_eq!(files_from(&pb), vec![std::fs::canonicalize(&paths[0]).unwrap()]);
             let _: () = msg_send![&pb, releaseGlobally];
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn login_item_file() {
+        let dir = std::env::temp_dir().join(format!("challenger-login-test-{}", std::process::id()));
+        std::env::set_var("CHALLENGER_LAUNCH_AGENTS_DIR", &dir);
+        let plist = login_plist().unwrap();
+        assert_eq!(plist, dir.join("com.syntheticdevelopment.challenger.login.plist"));
+        // The test program is no installed app: switching on is refused, off is fine.
+        assert!(set_login_item(true).is_err());
+        assert!(!login_item_enabled());
+        assert!(set_login_item(false).is_ok());
+        let exe = std::path::Path::new("/Applications/A & <B>.app/Contents/MacOS/Challenger");
+        write_login_plist(&plist, exe).unwrap();
+        assert!(login_item_enabled());
+        let ok = std::process::Command::new("/usr/bin/plutil").arg("-lint").arg(&plist).output().unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stdout));
+        let json = std::process::Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output().unwrap();
+        let json = String::from_utf8_lossy(&json.stdout).to_string();
+        assert!(json.contains(r#""ProgramArguments":["\/Applications\/A & <B>.app\/Contents\/MacOS\/Challenger","--hidden"]"#), "{json}");
+        assert!(json.contains(r#""RunAtLoad":true"#) && json.contains(r#""LimitLoadToSessionType":"Aqua""#), "{json}");
+        set_login_item(false).unwrap();
+        assert!(!login_item_enabled());
+        std::env::remove_var("CHALLENGER_LAUNCH_AGENTS_DIR");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

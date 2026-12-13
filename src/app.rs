@@ -517,6 +517,8 @@ pub struct ChallengerApp {
     screenshot: Option<PathBuf>,
     frame: u32,
     frame_count: u32,
+    /// Started with `--hidden` (login item): no window, as after the close button.
+    pub start_hidden: bool,
     logo: Option<egui::TextureHandle>,
     nav_width: f32,
     window_size: Option<(f32, f32)>,
@@ -623,6 +625,7 @@ impl ChallengerApp {
             screenshot,
             frame: 0,
             frame_count: 0,
+            start_hidden: false,
             logo: None,
             nav_width: 250.0,
             window_size: None,
@@ -3801,6 +3804,7 @@ impl ChallengerApp {
                 if crate::mac::sync_dock_viewer() {
                     crate::mac::restart_dock();
                 }
+                crate::mac::sync_login_item();
             });
         }
         if !self.fda_asked && self.screenshot.is_none() && self.frame_count == 30 {
@@ -3885,6 +3889,9 @@ impl ChallengerApp {
         let mut fda = false;
         let mut ax_setup = false;
         let mut desktop = self.desktop_folders;
+        let installed = crate::update::installed_app().is_some();
+        let login_on = crate::mac::login_item_enabled();
+        let mut login = login_on;
         modal(ctx, t("macOS-Systemintegration"), |ui| {
             ui.set_min_width(540.0);
             ui.set_max_width(540.0);
@@ -3913,6 +3920,16 @@ impl ChallengerApp {
                     }
                 });
             }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(egui::RichText::new(t("Anmeldung")).strong());
+            ui.add_enabled(installed || login_on, egui::Checkbox::new(&mut login, t("Challenger beim Anmelden ohne Fenster starten")));
+            let hint = if installed || login_on {
+                t("Challenger läuft dann im Hintergrund wie nach dem Schließen des Fensters; ein Klick auf das Symbol im Dock öffnet es. macOS führt es in den Systemeinstellungen unter „Anmeldeobjekte“ als Hintergrundobjekt.")
+            } else {
+                t("Nur die installierte App (Challenger.app) kann beim Anmelden starten.")
+            };
+            ui.add(egui::Label::new(egui::RichText::new(hint).color(c_muted()).size(12.0)).wrap());
             ui.add_space(10.0);
             ui.separator();
             ui.label(egui::RichText::new(t("Berechtigungen")).strong());
@@ -3952,6 +3969,11 @@ impl ChallengerApp {
             crate::mac::restore_finder();
             let _ = std::process::Command::new("/usr/bin/defaults").args(["delete", crate::mac::BUNDLE_ID, "PreviousFileViewer"]).status();
             self.sysint = Some(crate::mac::file_viewer_is_challenger());
+        }
+        if login != login_on {
+            if let Err(e) = crate::mac::set_login_item(login) {
+                self.error = Some(tf("Die Einstellung konnte nicht geändert werden: {}", &[&e]));
+            }
         }
         if fda {
             self.fda_dialog = true;
@@ -5422,6 +5444,32 @@ impl eframe::App for ChallengerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Ok(v) = std::env::var("CHALLENGER_WINDOW_LOG") {
+            if v.split(',').any(|f| f == self.frame_count.to_string()) {
+                eprintln!("WINDOW frame {} {}", self.frame_count, crate::mac::window_state());
+            }
+        }
+        // Start without a window (login item), as if the close button had been
+        // clicked; the Dock icon brings it back. eframe shows the window after
+        // the first frame, so it stays transparent until it is hidden again.
+        if self.start_hidden && self.screenshot.is_none() {
+            match self.frame_count {
+                0 => crate::mac::set_window_alpha(0.0),
+                1 => {
+                    // Challenger is already open (e.g. macOS reopened it at login).
+                    if !crate::mac::is_only_instance() {
+                        crate::mac::quit();
+                    }
+                    crate::mac::hide_window();
+                    crate::mac::set_window_alpha(1.0);
+                    ctx.request_repaint();
+                }
+                // Without a window nothing repaints: keep going so the jobs of
+                // frame 30 (update check, Dock and login item sync) still run.
+                2..=31 => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
+                _ => self.start_hidden = false,
+            }
+        }
         if self.frame_count == 1 {
             crate::set_mac_app_icon();
             crate::mac::set_ctx(ctx);
