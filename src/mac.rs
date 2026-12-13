@@ -881,10 +881,13 @@ pub fn is_only_instance() -> bool {
 /// Quits Challenger (like ⌘-Q).
 pub fn quit() {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    // SAFETY: main thread.
+    // Not right away: terminate: makes winit hand its exit event to the event
+    // handler, which is still busy with the frame calling this – winit panics
+    // and the app aborts. Queued, it runs once the current event is done.
+    // SAFETY: main thread; NSApplication responds to terminate:.
     unsafe {
         let app = NSApplication::sharedApplication(mtm);
-        let _: () = msg_send![&app, terminate: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![&app, performSelectorOnMainThread: sel!(terminate:), withObject: std::ptr::null::<AnyObject>(), waitUntilDone: false];
     }
 }
 

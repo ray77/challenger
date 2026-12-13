@@ -88,7 +88,8 @@ Every release goes to GitHub **and** to the update server (installed copies only
   limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 …
   (`r` before a point = right-click), `CHALLENGER_SHOT_PRESS="down;shift+down;…"` presses keys every 5 frames from frame 80
   (down, up, home, end, enter), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,
-  `CHALLENGER_SHOT_MENU_ABOUT` chooses the app menu's "About Challenger" item,
+  `CHALLENGER_SHOT_MENU_ABOUT` chooses the app menu's "About Challenger" item, `CHALLENGER_SHOT_QUIT` quits at frame 60 like
+  "Challenger beenden" (`mac::quit` queues terminate:, called inside a frame winit would panic and abort),
   `CHALLENGER_SHOT_DROP="x,y;/path/a|/path/b"` drags the files over x,y from frame 40 and drops them at frame 100 (prints `DROP …`).
   A real drag out of the window cannot be simulated (AppKit follows the real mouse).
   `CHALLENGER_DESKTOP=1` turns the desktop double-click on for one run without

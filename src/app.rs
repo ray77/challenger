@@ -4821,6 +4821,10 @@ impl ChallengerApp {
         if self.frame == 5 && std::env::var("CHALLENGER_SHOT_MENU_ABOUT").is_ok() {
             crate::mac::press_about_menu_item();
         }
+        // Test aid: quits the way "Challenger beenden" and the update's relaunch do.
+        if self.frame == 60 && std::env::var("CHALLENGER_SHOT_QUIT").is_ok() {
+            crate::mac::quit();
+        }
         if self.frame == 5 && std::env::var("CHALLENGER_SHOT_FDA").is_ok() {
             self.fda_dialog = true;
         }
