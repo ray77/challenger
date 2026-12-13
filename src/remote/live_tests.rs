@@ -490,3 +490,26 @@ fn live_scp_key_worker_and_transfer() {
     assert!(exists(b.as_mut(), &file).unwrap());
     b.remove_file(&file).unwrap();
 }
+
+/// Publishing an update leaves the new and the previous release on the server.
+#[test]
+#[ignore]
+fn live_prune_releases() {
+    let s = server(Proto::Sftp, "CHALLENGER_TEST_SFTP");
+    let mut o = opts("prune");
+    let mut b = ssh_trusted(&s, &mut o);
+    let dir = join(&b.home().unwrap(), &format!("release-{}", std::process::id()));
+    b.mkdir(&dir).unwrap();
+    let files = ["Challenger-0.4.0.dmg", "Challenger-0.5.0.dmg", "Challenger-0.6.0.dmg", "Challenger-0.7.0.dmg", "latest.txt", "Notiz.dmg"];
+    for n in files {
+        b.upload(&mut &b"x"[..], 1, &join(&dir, n), &mut |_| true).unwrap();
+    }
+    let gone = crate::update::prune_releases(b.as_mut(), &dir, "Challenger-0.6.0.dmg").unwrap();
+    assert_eq!(gone, ["Challenger-0.4.0.dmg"]);
+    let mut left: Vec<String> = b.list(&dir).unwrap().into_iter().map(|e| e.name).collect();
+    left.sort();
+    assert_eq!(left, ["Challenger-0.5.0.dmg", "Challenger-0.6.0.dmg", "Challenger-0.7.0.dmg", "Notiz.dmg", "latest.txt"]);
+    // Nothing more to do the second time.
+    assert!(crate::update::prune_releases(b.as_mut(), &dir, "Challenger-0.6.0.dmg").unwrap().is_empty());
+    remove_tree(b.as_mut(), &dir, true).unwrap();
+}

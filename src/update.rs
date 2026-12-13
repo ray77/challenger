@@ -5,7 +5,8 @@
 //! replaces the installed app, unmounts and deletes the DMG and starts again.
 //!
 //! `Challenger --publish-update <dmg> [notes.txt]` uploads a release there by
-//! SFTP; the password comes from the keychain (never from a file).
+//! SFTP; the password comes from the keychain (never from a file). Only the new
+//! and the previous release DMG stay on the server.
 
 use crate::i18n::{t, tf};
 use std::path::{Path, PathBuf};
@@ -383,14 +384,46 @@ pub fn publish(args: &[String]) -> Result<(), String> {
     put(&mut b, &mut f, size, &format!("{UPLOAD_DIR}/{name}"))?;
     let text = render_info(&info);
     put(&mut b, &mut text.as_bytes(), text.len() as u64, &format!("{UPLOAD_DIR}/latest.txt"))?;
-    // Older DMGs are no longer needed.
-    if let Ok(list) = b.list(UPLOAD_DIR) {
-        for e in list.iter().filter(|e| e.name.starts_with("Challenger-") && e.name.ends_with(".dmg") && e.name != name) {
-            let _ = b.remove_file(&format!("{UPLOAD_DIR}/{}", e.name));
-        }
+    // Only the new and the previous release stay on the server.
+    match prune_releases(&mut b, UPLOAD_DIR, &name) {
+        Ok(gone) => gone.iter().for_each(|n| eprintln!("  removed {n}")),
+        Err(e) => eprintln!("  old releases not removed: {e}"),
     }
     eprintln!("published {} ({} bytes) to {}", info.version, info.size, feed());
     Ok(())
+}
+
+/// The version of a release DMG ("Challenger-1.2.3.dmg"). Other names – also
+/// "Challenger-1.2.3 (2).dmg" – are no release, so they are never deleted.
+fn release_version(name: &str) -> Option<(u32, u32, u32)> {
+    let v = name.strip_prefix("Challenger-")?.strip_suffix(".dmg")?;
+    let num = |x: &str| (!x.is_empty() && x.bytes().all(|c| c.is_ascii_digit())).then(|| x.parse().ok()).flatten();
+    let p: Vec<u32> = v.split('.').map(num).collect::<Option<_>>()?;
+    match p[..] {
+        [a, b, c] => Some((a, b, c)),
+        _ => None,
+    }
+}
+
+/// The release DMGs to delete once `current` is published: all older than the
+/// release before it. The previous one stays (an installed copy may still be
+/// downloading it), newer ones are left alone (publishing an older version).
+fn stale_releases(names: &[String], current: &str) -> Vec<String> {
+    let Some(cur) = release_version(current) else { return Vec::new() };
+    let Some(prev) = names.iter().filter_map(|n| release_version(n)).filter(|v| *v < cur).max() else { return Vec::new() };
+    let mut stale: Vec<&String> = names.iter().filter(|n| release_version(n).is_some_and(|v| v < prev)).collect();
+    stale.sort_by_key(|n| release_version(n));
+    stale.into_iter().cloned().collect()
+}
+
+/// Deletes the stale release DMGs in `dir` on the server; returns their names.
+pub(crate) fn prune_releases(b: &mut dyn crate::remote::backend::Backend, dir: &str, current: &str) -> Result<Vec<String>, String> {
+    let names: Vec<String> = b.list(dir).map_err(|e| e.to_string())?.into_iter().filter(|e| !e.is_dir).map(|e| e.name).collect();
+    let stale = stale_releases(&names, current);
+    for n in &stale {
+        b.remove_file(&crate::remote::join(dir, n)).map_err(|e| format!("{n}: {e}"))?;
+    }
+    Ok(stale)
 }
 
 #[cfg(test)]
@@ -405,6 +438,32 @@ mod tests {
         assert!(!newer("0.5.0", "0.5.0"));
         assert!(!newer("0.4.9", "0.5.0"));
         assert!(!newer("x", "0.5.0"));
+    }
+
+    #[test]
+    fn only_the_previous_release_stays() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let on_server = names(&[
+            "Challenger-0.4.0.dmg",
+            "Challenger-0.5.0.dmg",
+            "Challenger-0.3.9.dmg",
+            "Challenger-0.6.0.dmg",
+            "Challenger-0.7.0.dmg",
+            "Challenger-0.2.0 (2).dmg",
+            ".Challenger-0.6.0.dmg.part",
+            "latest.txt",
+        ]);
+        assert_eq!(stale_releases(&on_server, "Challenger-0.6.0.dmg"), ["Challenger-0.3.9.dmg", "Challenger-0.4.0.dmg"]);
+        // Versions compare as numbers, not as text.
+        assert_eq!(stale_releases(&names(&["Challenger-0.9.0.dmg", "Challenger-0.10.0.dmg", "Challenger-0.8.1.dmg"]), "Challenger-0.10.0.dmg"), ["Challenger-0.8.1.dmg"]);
+        // First releases on the server: nothing to delete.
+        assert!(stale_releases(&names(&["Challenger-0.6.0.dmg"]), "Challenger-0.6.0.dmg").is_empty());
+        assert!(stale_releases(&names(&["Challenger-0.5.0.dmg", "Challenger-0.6.0.dmg"]), "Challenger-0.6.0.dmg").is_empty());
+        assert!(stale_releases(&on_server, "kaputt.dmg").is_empty());
+        assert_eq!(release_version("Challenger-1.2.3.dmg"), Some((1, 2, 3)));
+        assert_eq!(release_version("Challenger-1.2.dmg"), None);
+        assert_eq!(release_version("Challenger-1.2.3 (2).dmg"), None);
+        assert_eq!(release_version("Challenger-1.2.+3.dmg"), None);
     }
 
     #[test]

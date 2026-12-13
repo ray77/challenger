@@ -26,7 +26,8 @@ Every release goes to GitHub **and** to the update server (installed copies only
    `dist/Challenger.app`, don't overwrite it: build a staged bundle (same steps as `bundle-macos.sh`, signed with
    `scripts/sign-macos.sh`) and make the DMG from that; copy it into `dist/` after the user quit the app.
 3. `gh release create vX.Y.Z dist/Challenger-X.Y.Z.dmg --title "Challenger X.Y.Z" --notes-file <notes.md>`
-4. `./scripts/publish-update.sh <notes.txt>` (plain text, shown in the update window).
+4. `./scripts/publish-update.sh <notes.txt>` (plain text, shown in the update window). It also deletes release DMGs
+   older than the previous one, so only the new and the previous release stay on the server.
 5. Check: `curl -s https://arcade4ever.net/challenger-release-88438843/latest.txt` shows the new version and the
    DMG's sha256.
 
@@ -65,7 +66,7 @@ Every release goes to GitHub **and** to the update server (installed copies only
   app satisfies the running app's designated requirement (same certificate), swap via `.Challenger-update.app`, unmount,
   delete, relaunch. `Challenger --publish-update <dmg> [notes]` uploads by SFTP (keychain internet password of the upload
   server; unknown host key needs `CHALLENGER_ACCEPT_KEY=<SHA256 fingerprint>`, then it is kept in the settings folder's
-  `known_hosts`). UI in `src/app/update_ui.rs`; quiet check at launch (frame 30, installed app only). Test aids:
+  `known_hosts`) and deletes release DMGs older than the previous one (`prune_releases`). UI in `src/app/update_ui.rs`; quiet check at launch (frame 30, installed app only). Test aids:
   `CHALLENGER_UPDATE_URL=file:///dir/` (local feed), `CHALLENGER_SHOT_UPDATE=1|install` (with `CHALLENGER_SHOT_FRAME=500`
   for installs; screenshot runs never relaunch). Test with copies of the bundle signed by `scripts/sign-macos.sh`.
 - `src/icons.rs` – icons painted with egui `Painter`
