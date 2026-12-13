@@ -17,6 +17,19 @@ cargo build                              # debug (deps optimised, see Cargo.toml
 
 `target/`, `shots/`, `dist/` are git-ignored.
 
+## Release
+
+Every release goes to GitHub **and** to the update server (installed copies only see what is on the server):
+
+1. Bump `version` in `Cargo.toml` (+ `Cargo.lock` via `cargo build`), commit, push, tag `vX.Y.Z`, push the tag.
+2. Build the DMG: `./scripts/bundle-macos.sh && ./scripts/dmg-macos.sh`. If the user's Challenger runs from
+   `dist/Challenger.app`, don't overwrite it: build a staged bundle (same steps as `bundle-macos.sh`, signed with
+   `scripts/sign-macos.sh`) and make the DMG from that; copy it into `dist/` after the user quit the app.
+3. `gh release create vX.Y.Z dist/Challenger-X.Y.Z.dmg --title "Challenger X.Y.Z" --notes-file <notes.md>`
+4. `./scripts/publish-update.sh <notes.txt>` (plain text, shown in the update window).
+5. Check: `curl -s https://arcade4ever.net/challenger-release-88438843/latest.txt` shows the new version and the
+   DMG's sha256.
+
 ## Layout
 
 - `src/main.rs` – entry, CLI args (`--screenshot <png>`, start folder), viewport setup
