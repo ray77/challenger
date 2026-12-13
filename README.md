@@ -57,6 +57,7 @@ with Quick access, and Details / List / Icons / Tiles / Content views.
 - Dock menu (right-click the Dock icon) with the last three folders, "New Window" and "Connect to Server"
 - Light and dark mode; German and English (follows the system language or chosen in the File menu)
 - Remembers layout, columns, sort order and window size
+- Built-in updates: checks for a new version at launch and with "Check for Updates …" (app menu, File menu, About window); downloads the DMG, checks its checksum and that the app in it carries the same signature, replaces the app, removes the DMG and restarts
 
 ## Build
 

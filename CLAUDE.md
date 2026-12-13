@@ -12,6 +12,7 @@ cargo build                              # debug (deps optimised, see Cargo.toml
 ./target/debug/Challenger [folder]       # start, optionally in a folder
 ./scripts/bundle-macos.sh                # release → dist/Challenger.app (signed, stable local cert)
 ./scripts/dmg-macos.sh                   # → dist/Challenger-<version>.dmg
+./scripts/publish-update.sh [notes.txt]  # upload the DMG + latest.txt to the update server (SFTP, password from keychain)
 ```
 
 `target/`, `shots/`, `dist/` are git-ignored.
@@ -46,6 +47,14 @@ cargo build                              # debug (deps optimised, see Cargo.toml
   thumbnails in the picture area of the file icon for large / extra large icons (only visible items are queued,
   3 worker threads, LRU texture cache). Files only in iCloud are never read (would download them).
 - `src/app/remote_ui.rs` – server UI (manager dialog, nav section, file actions, transfers); child module of `app`
+- `src/update.rs` – built-in updates: `latest.txt` (version, dmg, size, sha256, notes) in the release folder (`FEED`,
+  HTTPS); download with curl to `~/Library/Caches/Challenger/update`, mount hidden, check sha256, version and that the
+  app satisfies the running app's designated requirement (same certificate), swap via `.Challenger-update.app`, unmount,
+  delete, relaunch. `Challenger --publish-update <dmg> [notes]` uploads by SFTP (keychain internet password of the upload
+  server; unknown host key needs `CHALLENGER_ACCEPT_KEY=<SHA256 fingerprint>`, then it is kept in the settings folder's
+  `known_hosts`). UI in `src/app/update_ui.rs`; quiet check at launch (frame 30, installed app only). Test aids:
+  `CHALLENGER_UPDATE_URL=file:///dir/` (local feed), `CHALLENGER_SHOT_UPDATE=1|install` (with `CHALLENGER_SHOT_FRAME=500`
+  for installs; screenshot runs never relaunch). Test with copies of the bundle signed by `scripts/sign-macos.sh`.
 - `src/icons.rs` – icons painted with egui `Painter`
 - `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows; `docs/logo.png` (original) for the README
 - `src/i18n.rs` – translations

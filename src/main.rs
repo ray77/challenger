@@ -12,11 +12,21 @@ mod imageinfo;
 mod mac;
 mod remote;
 mod icons;
+mod update;
 
 use eframe::egui;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
+    // Developer tool: upload a release for the built-in update (see update.rs).
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).is_some_and(|a| a == "--publish-update") {
+        if let Err(e) = update::publish(&argv[2..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     // Mac menu bar and "About" use the process name: show "Challenger", not "challenger".
     {
         use objc2_foundation::{NSProcessInfo, NSString};

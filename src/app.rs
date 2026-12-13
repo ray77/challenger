@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 mod picture;
 mod remote_ui;
+mod update_ui;
 
 static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -443,6 +444,7 @@ pub struct ChallengerApp {
     ribbon_open: bool,
     show_help: bool,
     show_about: bool,
+    update: Option<update_ui::UpdateUi>,
     pinned: Vec<PathBuf>,
     checkboxes: bool,
     zip_format: crate::compress::Format,
@@ -570,6 +572,7 @@ impl ChallengerApp {
             ribbon_open: true,
             show_help: false,
             show_about: false,
+            update: None,
             pinned: load_pins(),
             checkboxes: false,
             zip_format: crate::compress::Format::Zip,
@@ -1825,6 +1828,9 @@ impl ChallengerApp {
             }
             if ui.button(t("Über Challenger")).clicked() {
                 self.show_about = true;
+            }
+            if ui.button(t("Nach Updates suchen …")).clicked() {
+                self.check_for_update(false);
             }
             ui.separator();
             if ui.button(t("Schließen")).clicked() {
@@ -5260,7 +5266,7 @@ impl ChallengerApp {
 pub const COPYRIGHT: &str = "(c) 2026 by Synthetic Development";
 
 /// Folder for Challenger's settings; moves the files over from the old "explorer-rs" folder once.
-fn config_dir_path() -> PathBuf {
+pub(crate) fn config_dir_path() -> PathBuf {
     // Test aid: CHALLENGER_CONFIG_DIR=folder keeps all settings of a test run apart.
     if let Some(d) = std::env::var_os("CHALLENGER_CONFIG_DIR") {
         return PathBuf::from(d);
@@ -5477,6 +5483,7 @@ impl eframe::App for ChallengerApp {
         if crate::mac::take_about_request() {
             self.show_about = true;
         }
+        self.poll_update(ctx);
         self.server_test_aid();
         // Test aid: CHALLENGER_DOCKMENU=n[@seconds] prints the Dock menu and
         // chooses item n (-1: none) after the given time (default 2 s).
@@ -5624,6 +5631,7 @@ impl eframe::App for ChallengerApp {
             let logo = self.logo_texture(ctx);
             let mut open = true;
             let mut ok = false;
+            let mut check_update = false;
             egui::Window::new(t("Über Challenger"))
                 .open(&mut open)
                 .collapsible(false)
@@ -5641,6 +5649,10 @@ impl eframe::App for ChallengerApp {
                         ui.label(egui::RichText::new(t("Dateimanager für macOS")).color(c_muted()));
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(COPYRIGHT).color(c_muted()));
+                        ui.add_space(6.0);
+                        if ui.link(t("Nach Updates suchen …")).clicked() {
+                            check_update = true;
+                        }
                         ui.add_space(10.0);
                         if ui.add(egui::Button::new("OK").min_size(vec2(90.0, 28.0))).clicked()
                             || ui.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter))
@@ -5653,7 +5665,12 @@ impl eframe::App for ChallengerApp {
             if !open || ok {
                 self.show_about = false;
             }
+            if check_update {
+                self.show_about = false;
+                self.check_for_update(false);
+            }
         }
+        self.update_window(ctx);
 
         let acts = std::mem::take(&mut self.pending);
         for a in acts {

@@ -29,6 +29,13 @@ declare_class!(
             show_window();
         }
 
+        /// App menu "Nach Updates suchen …".
+        #[method(checkUpdates:)]
+        fn check_updates(&self, _sender: Option<&AnyObject>) {
+            UPDATE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            show_window();
+        }
+
         /// Dock menu: one of the last folders.
         #[method(openRecent:)]
         fn open_recent(&self, sender: Option<&AnyObject>) {
@@ -76,6 +83,13 @@ pub fn take_about_request() -> bool {
     ABOUT_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// "Nach Updates suchen …" was chosen in the app menu.
+static UPDATE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn take_update_request() -> bool {
+    UPDATE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Test aid: chooses the app menu's first item ("About Challenger") as a click would.
 pub fn press_about_menu_item() {
     let Some(mtm) = MainThreadMarker::new() else { return };
@@ -111,6 +125,16 @@ pub fn install() {
         let target: &AnyObject = handler.as_ref();
         about.setTarget(Some(target));
         about.setAction(Some(sel!(showAbout:)));
+        // "Nach Updates suchen …" right below "About Challenger".
+        let title = NSString::from_str(crate::i18n::t("Nach Updates suchen …"));
+        let item = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &title,
+            Some(sel!(checkUpdates:)),
+            &NSString::from_str(""),
+        );
+        item.setTarget(Some(target));
+        app_menu.insertItem_atIndex(&item, 1);
         // Menu targets are weak references: keep the handler alive for the whole run.
         std::mem::forget(handler);
     }
