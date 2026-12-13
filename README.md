@@ -27,7 +27,7 @@ don't need this again.
 - Navigation pane with Quick access, "This Computer" and a folder tree; resizable
 - Address bar with breadcrumbs; type a path (or a server address) to go there; back / forward with a history list
 - Search in the open folder and its subfolders
-- Details, List, Icons (four sizes), Tiles and Content views; large and extra large icons show pictures as thumbnails
+- Details, List, Icons (four sizes), Tiles and Content views; large and extra large icons show pictures as thumbnails; file icons show the kind of file (e.g. a note for audio, a film reel for video)
 - Sortable, movable and resizable columns (Name, Status, Size, Date modified, Type, Date created)
 - "This Computer" (Dieser Rechner) with drives and free-space bars (blue, red when less than 10 % free), eject, live drive updates
 - Preview pane for pictures, text and source files; details pane with file information and,

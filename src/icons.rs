@@ -81,6 +81,10 @@ pub fn file(p: &Painter, r: Rect, kind: Kind) {
             color,
             Stroke::NONE,
         ));
+    } else if kind == Kind::Audio {
+        note(p, inner, color);
+    } else if kind == Kind::Video {
+        reel(p, inner, color);
     } else if kind != Kind::Other {
         p.rect_filled(
             Rect::from_center_size(inner.center(), vec2(inner.width() * 0.8, inner.height() * 0.55)),
@@ -88,6 +92,71 @@ pub fn file(p: &Painter, r: Rect, kind: Kind) {
             color,
         );
     }
+}
+
+/// Points of an ellipse turned by `angle` (radians), for convex_polygon.
+fn ellipse(c: Pos2, rx: f32, ry: f32, angle: f32) -> Vec<Pos2> {
+    let (sa, ca) = angle.sin_cos();
+    (0..20)
+        .map(|i| {
+            let t = i as f32 / 20.0 * std::f32::consts::TAU;
+            let (x, y) = (rx * t.cos(), ry * t.sin());
+            pos2(c.x + x * ca - y * sa, c.y + x * sa + y * ca)
+        })
+        .collect()
+}
+
+/// Two beamed eighth notes (audio files), filling the square in `a`.
+fn note(p: &Painter, a: Rect, col: Color32) {
+    let g = a.width().min(a.height()) * 1.08;
+    let a = Rect::from_center_size(a.center(), vec2(g, g));
+    let (rx, ry, tilt) = (g * 0.17, g * 0.12, -0.38);
+    let sw = (g * 0.08).max(1.0);
+    let beam = (g * 0.17).max(1.5);
+    let h1 = pos2(a.min.x + g * 0.2, a.max.y - g * 0.15);
+    let h2 = pos2(a.max.x - g * 0.24, a.max.y - g * 0.27);
+    // Stems on the right side of each head, up to a slanted beam.
+    let x1 = h1.x + rx * 0.86 - sw / 2.0;
+    let x2 = h2.x + rx * 0.86 - sw / 2.0;
+    let (y1, y2) = (a.min.y + g * 0.12, a.min.y + g * 0.02);
+    for (h, x, y) in [(h1, x1, y1), (h2, x2, y2)] {
+        p.add(Shape::convex_polygon(ellipse(h, rx, ry, tilt), col, Stroke::NONE));
+        p.rect_filled(Rect::from_min_max(pos2(x - sw / 2.0, y + beam * 0.5), pos2(x + sw / 2.0, h.y - ry * 0.3)), 0.0, col);
+    }
+    p.add(Shape::convex_polygon(
+        vec![pos2(x1 - sw / 2.0, y1), pos2(x2 + sw / 2.0, y2), pos2(x2 + sw / 2.0, y2 + beam), pos2(x1 - sw / 2.0, y1 + beam)],
+        col,
+        Stroke::NONE,
+    ));
+}
+
+/// A film reel with the film running off it (video files), filling the square in `a`.
+fn reel(p: &Painter, a: Rect, col: Color32) {
+    let g = a.width().min(a.height()) * 1.08;
+    let a = Rect::from_center_size(a.center(), vec2(g, g));
+    let r = g * 0.36;
+    let c = pos2(a.min.x + r, a.min.y + g * 0.42);
+    let paper = Color32::WHITE;
+    // Film leaving the bottom of the reel to the right, with sprocket holes when there is room.
+    let strip = Rect::from_min_max(pos2(c.x, c.y + r - g * 0.19), pos2(a.max.x, c.y + r));
+    p.rect_filled(strip, 0.0, col);
+    p.circle_filled(c, r, col);
+    if g >= 14.0 {
+        let hole = vec2(g * 0.06, g * 0.06);
+        let mut x = c.x + r + g * 0.04;
+        while x + hole.x <= strip.max.x {
+            p.rect_filled(Rect::from_min_size(pos2(x, strip.min.y + g * 0.035), hole), 0.0, paper);
+            p.rect_filled(Rect::from_min_size(pos2(x, strip.max.y - g * 0.035 - hole.y), hole), 0.0, paper);
+            x += g * 0.1;
+        }
+    }
+    // Five holes around a small hub.
+    let n = if g >= 10.0 { 5 } else { 3 };
+    for i in 0..n {
+        let t = -std::f32::consts::FRAC_PI_2 + i as f32 / n as f32 * std::f32::consts::TAU;
+        p.circle_filled(pos2(c.x + r * 0.56 * t.cos(), c.y + r * 0.56 * t.sin()), (r * 0.22).max(0.9), paper);
+    }
+    p.circle_filled(c, (r * 0.1).max(0.6), paper);
 }
 
 pub fn for_kind(p: &Painter, r: Rect, kind: Kind) {
