@@ -280,6 +280,7 @@ const PAIRS: &[(&str, &str)] = &[
     ("Kein passendes Laufwerk angeschlossen.", "No suitable drive connected."),
     ("Lesen", "Read"),
     ("Laufwerk", "Drive"),
+    ("Programme", "Applications"),
     ("Das Laufwerk konnte nicht geöffnet werden: {}", "The drive could not be opened: {}"),
     ("Hilfe", "Help"),
     ("Zwischenablage", "Clipboard"),

@@ -510,6 +510,14 @@ pub fn folder_badge(p: &Painter, r: Rect, which: &str) {
                     Stroke::NONE,
                 ));
             }
+            // Applications: a grid of four app tiles.
+            "Programme" | "Applications" => {
+                let tile = g * 0.4;
+                for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let tc = pos2(c.x + dx * g * 0.26, c.y + dy * g * 0.26);
+                    p.rect_stroke(Rect::from_center_size(tc, vec2(tile, tile)), CornerRadius::same((g * 0.1) as u8), st, StrokeKind::Middle);
+                }
+            }
             _ => {}
         }
     }

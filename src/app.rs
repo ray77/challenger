@@ -117,6 +117,9 @@ fn display_name(p: &Path) -> String {
     if p == Path::new("/") {
         return "Macintosh HD".into();
     }
+    if p == Path::new(APPLICATIONS) {
+        return t("Programme").into();
+    }
     if let Some(t) = fsops::trash_dir() {
         if p == t {
             return crate::i18n::t("Papierkorb").into();
@@ -127,6 +130,9 @@ fn display_name(p: &Path) -> String {
     }
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
 }
+
+/// The Mac's programs folder; shown as "Programme" like Finder does.
+const APPLICATIONS: &str = "/Applications";
 
 fn known_folders() -> Vec<(&'static str, PathBuf)> {
     let mut v = Vec::new();
@@ -6280,14 +6286,51 @@ fn pins_file() -> Option<PathBuf> {
     dirs::config_dir().map(|_| config_dir_path().join("schnellzugriff.txt"))
 }
 
+/// Quick access at first start: the known folders, "Programme" after Downloads.
+fn default_pins() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = known_folders().into_iter().map(|(_, p)| p).collect();
+    add_applications(&mut v);
+    v
+}
+
+/// Puts /Applications after Downloads (else at the end), once.
+fn add_applications(pins: &mut Vec<PathBuf>) {
+    let apps = PathBuf::from(APPLICATIONS);
+    if pins.contains(&apps) || !apps.is_dir() {
+        return;
+    }
+    let at = dirs::download_dir().and_then(|d| pins.iter().position(|p| *p == d)).map_or(pins.len(), |i| i + 1);
+    pins.insert(at, apps);
+}
+
 fn load_pins() -> Vec<PathBuf> {
     if let Some(f) = pins_file() {
         if let Ok(text) = std::fs::read_to_string(&f) {
-            let v: Vec<PathBuf> = text.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).collect();
+            let mut v: Vec<PathBuf> = text.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).collect();
+            // Lists saved before "Programme" was a default get it once; the
+            // marker keeps it away after the user unpins it.
+            if !applications_marker().exists() {
+                add_applications(&mut v);
+                save_pins(&v);
+                mark_applications();
+            }
             return v;
         }
     }
-    known_folders().into_iter().map(|(_, p)| p).collect()
+    mark_applications();
+    default_pins()
+}
+
+fn applications_marker() -> PathBuf {
+    config_dir_path().join("schnellzugriff-programme")
+}
+
+fn mark_applications() {
+    let m = applications_marker();
+    if let Some(d) = m.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(m, "");
 }
 
 fn save_pins(pins: &[PathBuf]) {
