@@ -262,6 +262,25 @@ struct Clip {
     remote: Option<(u32, Vec<crate::remote::transfer::RemoteItem>)>,
 }
 
+/// Where dragged files can be dropped.
+#[derive(Clone, PartialEq, Debug)]
+enum DropDest {
+    /// A folder on the Mac (an item, a folder in the navigation pane, the open folder).
+    Dir(PathBuf),
+    /// "Papierkorb" in the navigation pane.
+    Trash,
+    /// The open server folder (upload).
+    Remote,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DropOp {
+    Move,
+    Copy,
+    Trash,
+    Upload,
+}
+
 struct Rename {
     path: PathBuf,
     text: String,
@@ -454,6 +473,24 @@ pub struct ChallengerApp {
     /// Item whose long press already started renaming (until the button is released).
     long_press_done: Option<PathBuf>,
     long_press_target: Option<PathBuf>,
+    /// This mouse press already started dragging the items (until the button is released).
+    drag_this_press: bool,
+    /// Items being dragged out of the window; the folder is reloaded (or they go
+    /// to the Trash) when the drag ends.
+    drag_paths: Vec<PathBuf>,
+    /// The drag of our items ended with this operation (crate::mac::DRAG_*).
+    drag_end: Option<usize>,
+    /// Places where dragged files can be dropped, collected while drawing this frame.
+    drop_zones: Vec<(Rect, DropDest)>,
+    /// Files are dragged over the window (or dropped) in this frame.
+    dnd_hover: bool,
+    /// The dragged paths as reported and as spelled on disk.
+    dnd_paths: (Vec<PathBuf>, Vec<PathBuf>),
+    /// Clipboard change count when `clip` was set: a newer one means something
+    /// was copied elsewhere since (e.g. files in Finder).
+    clip_change: Option<isize>,
+    /// The clipboard holds files – checked at most once a second (for the Paste buttons).
+    pb_files: (std::time::Instant, bool),
     /// The "Festplattenvollzugriff" helper window is open.
     fda_dialog: bool,
     /// "macOS-Systemintegration" dialog; Some(state of the file viewer setting).
@@ -544,6 +581,14 @@ impl ChallengerApp {
             undo: Vec::new(),
             long_press_done: None,
             long_press_target: None,
+            drag_this_press: false,
+            drag_paths: vec![],
+            drag_end: None,
+            drop_zones: vec![],
+            dnd_hover: false,
+            dnd_paths: (vec![], vec![]),
+            clip_change: None,
+            pb_files: (std::time::Instant::now() - std::time::Duration::from_secs(10), false),
             fda_dialog: false,
             sysint: None,
             desktop_folders: false,
@@ -741,6 +786,256 @@ impl ChallengerApp {
         tab.anchor = None;
         tab.cursor = None;
         self.scroll_to = Some(first.clone());
+        let tab = self.tab();
+        let shown = tab.entries.iter().filter(|e| tab.selected.contains(&e.path)).count();
+        crate::mac::ae_log(&format!("reveal in {:?}, tab {}, {} of {} selected and listed", tab.loc, self.active, shown, items.len()), &items);
+    }
+
+    /// Files copied elsewhere since Challenger's own "Kopieren" (e.g. in Finder)
+    /// become the clipboard for "Einfügen".
+    fn clip_from_pasteboard(&mut self) {
+        let now = crate::mac::pasteboard_change_count();
+        if self.clip_change == Some(now) {
+            return;
+        }
+        let files = crate::mac::pasteboard_files();
+        if !files.is_empty() {
+            self.clip = Some(Clip { paths: files, cut: false, remote: None });
+            self.clip_change = Some(now);
+        }
+    }
+
+    /// Something to paste: Challenger's clipboard or files copied in another program.
+    fn can_paste(&mut self) -> bool {
+        if self.clip.is_some() {
+            return true;
+        }
+        if self.pb_files.0.elapsed() > std::time::Duration::from_secs(1) {
+            self.pb_files = (std::time::Instant::now(), crate::mac::pasteboard_has_files());
+        }
+        self.pb_files.1
+    }
+
+    /// "Einfügen" into the open folder (on the Mac or a server).
+    fn paste_here(&mut self) {
+        if let Some((conn, dir)) = self.remote_here() {
+            self.remote_paste(conn, dir);
+            return;
+        }
+        let Some(dir) = self.tab().loc.path().map(|p| p.to_path_buf()) else { return };
+        if self.paste_from_remote(&dir) {
+            return;
+        }
+        let Some(clip) = self.clip.take() else { return };
+        let (new_sel, errors) = copy_or_move(&clip.paths, &dir, clip.cut);
+        if !clip.cut {
+            self.clip = Some(clip);
+        }
+        let a = self.active;
+        self.reload(a);
+        self.tab_mut().selected = new_sel;
+        if !errors.is_empty() {
+            self.error = Some(errors.join("\n"));
+        }
+    }
+
+    // ------------------------------------------------------------ drag & drop
+
+    /// `rect` takes dropped files (only collected while files are dragged over the window).
+    fn drop_zone(&mut self, ui: &Ui, rect: Rect, dest: DropDest) {
+        if !self.dnd_hover {
+            return;
+        }
+        let r = rect.intersect(ui.clip_rect());
+        if r.is_positive() {
+            self.drop_zones.push((r, dest));
+        }
+    }
+
+    /// What dropping `srcs` on `dest` does, like Finder: move on the same volume,
+    /// copy to another one; ⌥ copies, ⌘ moves. None = not possible here.
+    fn drop_op(&self, srcs: &[PathBuf], dest: &DropDest) -> Option<DropOp> {
+        if srcs.is_empty() || srcs.iter().any(|s| crate::remote::is_virtual(s)) {
+            return None;
+        }
+        match dest {
+            DropDest::Remote => Some(DropOp::Upload),
+            DropDest::Trash => {
+                let trash = fsops::trash_dir();
+                (!srcs.iter().any(|s| trash.as_ref().is_some_and(|t| s.starts_with(t)))).then_some(DropOp::Trash)
+            }
+            DropDest::Dir(d) => {
+                // Not into itself or one of its own subfolders.
+                if srcs.iter().any(|s| d.starts_with(s)) {
+                    return None;
+                }
+                let (option, command) = crate::mac::modifier_keys();
+                let same = srcs.iter().take(20).all(|s| same_volume(s, d));
+                let copy = option || (!same && !command);
+                if !copy && srcs.iter().all(|s| s.parent() == Some(d.as_path())) {
+                    return None;
+                }
+                Some(if copy { DropOp::Copy } else { DropOp::Move })
+            }
+        }
+    }
+
+    /// Starts dragging the selected items once the mouse moved with the button
+    /// held on one of them. Wins over "hold to rename": renaming that already
+    /// started by holding is dropped again.
+    fn maybe_start_drag(&mut self, ctx: &egui::Context) {
+        if self.drag_this_press || crate::mac::drag_active() {
+            return;
+        }
+        let Some(path) = self.long_press_target.clone() else { return };
+        let (down, moved) = ctx.input(|i| {
+            let moved = match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+                (Some(a), Some(b)) => a.distance(b),
+                _ => 0.0,
+            };
+            (i.pointer.primary_down(), moved)
+        });
+        if !down || moved <= 6.0 || crate::remote::is_virtual(&path) || self.tab().loc.path().is_none() {
+            return;
+        }
+        self.drag_this_press = true;
+        if self.rename.as_ref().is_some_and(|r| r.path == path) {
+            self.rename = None;
+        }
+        let tab = self.tab_mut();
+        if !tab.selected.contains(&path) {
+            tab.selected.clear();
+            tab.selected.insert(path.clone());
+        }
+        let paths = self.selected_paths();
+        if crate::mac::start_drag(&paths) {
+            self.drag_paths = paths;
+        }
+    }
+
+    /// Files dragged over the window (from here, Finder or another program):
+    /// highlights the folder under the pointer, tells the drag what a drop would
+    /// do, and moves / copies / uploads on drop.
+    fn handle_drop(&mut self, ctx: &egui::Context, central: Rect) {
+        let (hovered, dropped) = ctx.input(|i| {
+            let paths = |v: &[egui::HoveredFile]| v.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>();
+            (paths(&i.raw.hovered_files), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>())
+        });
+        if hovered.is_empty() && dropped.is_empty() {
+            return;
+        }
+        // Names as stored on disk (drags hand them out decomposed); once per drag.
+        let raw = if dropped.is_empty() { &hovered } else { &dropped };
+        if self.dnd_paths.0 != *raw {
+            self.dnd_paths = (raw.clone(), raw.iter().map(|p| crate::mac::disk_path(p)).collect());
+        }
+        let fixed = self.dnd_paths.1.clone();
+        let (hovered, dropped) = if dropped.is_empty() { (fixed, vec![]) } else { (vec![], fixed) };
+        // Below the items: the open folder itself.
+        match &self.tab().loc {
+            Loc::Dir(d) => self.drop_zones.push((central, DropDest::Dir(d.clone()))),
+            Loc::Remote { .. } => self.drop_zones.push((central, DropDest::Remote)),
+            _ => {}
+        }
+        let pos = self.shot_drop().map(|(p, _)| p).or_else(|| crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y)));
+        let zone = pos.and_then(|p| {
+            self.drop_zones
+                .iter()
+                .filter(|(r, _)| r.contains(p))
+                .min_by(|a, b| a.0.area().total_cmp(&b.0.area()))
+                .cloned()
+        });
+        let srcs = if dropped.is_empty() { &hovered } else { &dropped };
+        let op = zone.as_ref().and_then(|(_, d)| self.drop_op(srcs, d));
+        crate::mac::set_drop_operation(match op {
+            Some(DropOp::Move) | Some(DropOp::Trash) => crate::mac::DRAG_MOVE,
+            Some(DropOp::Copy) | Some(DropOp::Upload) => crate::mac::DRAG_COPY,
+            None => crate::mac::DRAG_NONE,
+        });
+        if !dropped.is_empty() {
+            if let (Some((_, dest)), Some(op)) = (zone, op) {
+                self.perform_drop(dropped, dest, op);
+            }
+            return;
+        }
+        if let (Some((r, dest)), Some(_)) = (&zone, op) {
+            if *dest == DropDest::Remote {
+                self.paint_upload_hint(ctx, central);
+            } else {
+                let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_target")));
+                let r = if *r == central { r.shrink(4.0) } else { *r };
+                p.rect_filled(r, CornerRadius::same(5), ACCENT.gamma_multiply(0.16));
+                p.rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
+            }
+        }
+        // Keep following the pointer (AppKit only reports drag movements now and then).
+        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+    }
+
+    /// Test aid CHALLENGER_SHOT_DROP="x,y;/path/a|/path/b": the files are dragged
+    /// over x,y from frame 40 and dropped there at frame 100.
+    fn shot_drop(&self) -> Option<(egui::Pos2, Vec<PathBuf>)> {
+        self.screenshot.as_ref()?;
+        let spec = std::env::var("CHALLENGER_SHOT_DROP").ok()?;
+        let (at, files) = spec.split_once(';')?;
+        let v: Vec<f32> = at.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        (v.len() == 2).then(|| (pos2(v[0], v[1]), files.split('|').map(PathBuf::from).collect()))
+    }
+
+    fn perform_drop(&mut self, srcs: Vec<PathBuf>, dest: DropDest, op: DropOp) {
+        if self.screenshot.is_some() {
+            eprintln!("DROP {op:?} -> {dest:?}: {srcs:?}");
+        }
+        let mut errors = vec![];
+        let mut new_sel = HashSet::new();
+        let mut target = None;
+        match (dest, op) {
+            (DropDest::Remote, _) => {
+                self.upload_dropped(srcs);
+                return;
+            }
+            (_, DropOp::Trash) => {
+                for p in &srcs {
+                    if let Err(e) = fsops::move_to_trash(p) {
+                        errors.push(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                }
+            }
+            (DropDest::Dir(d), op) => {
+                (new_sel, errors) = copy_or_move(&srcs, &d, op == DropOp::Move);
+                target = Some(d);
+            }
+            _ => return,
+        }
+        self.tree_cache.clear();
+        let a = self.active;
+        self.reload(a);
+        if target.is_some() && self.tab().loc.path() == target.as_deref() {
+            self.tab_mut().selected = new_sel;
+        }
+        if !errors.is_empty() {
+            self.error = Some(errors.join("\n"));
+        }
+    }
+
+    /// The drag of our items is over: things may have moved (Finder, Trash) – reload.
+    fn finish_drag(&mut self) {
+        let Some(op) = self.drag_end.take() else { return };
+        let paths = std::mem::take(&mut self.drag_paths);
+        if op == crate::mac::DRAG_NONE {
+            return;
+        }
+        // Dropped on the Trash in the Dock: moved there unless the Dock already did.
+        if op == crate::mac::DRAG_DELETE {
+            for p in paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()) {
+                if let Err(e) = fsops::move_to_trash(p) {
+                    self.error = Some(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy()));
+                }
+            }
+        }
+        self.tree_cache.clear();
+        let a = self.active;
+        self.reload(a);
     }
 
     fn visible(&self) -> Vec<usize> {
@@ -929,50 +1224,20 @@ impl ChallengerApp {
             }
             Action::Cut | Action::Copy => {
                 if let Some(c) = self.make_clip(matches!(act, Action::Cut)) {
+                    // Files on the Mac also go on the system clipboard: Finder (and
+                    // the Desktop) can paste them. Server items stay inside Challenger.
+                    self.clip_change = Some(if c.remote.is_none() {
+                        crate::mac::pasteboard_write_files(&c.paths)
+                    } else {
+                        crate::mac::pasteboard_change_count()
+                    });
+                    self.pb_files.0 -= std::time::Duration::from_secs(10);
                     self.clip = Some(c);
                 }
             }
             Action::Paste => {
-                if let Some((conn, dir)) = self.remote_here() {
-                    self.remote_paste(conn, dir);
-                    return;
-                }
-                let Some(dir) = self.tab().loc.path().map(|p| p.to_path_buf()) else { return };
-                if self.paste_from_remote(&dir) {
-                    return;
-                }
-                let Some(clip) = self.clip.take() else { return };
-                let mut errors = vec![];
-                let mut new_sel = HashSet::new();
-                for src in &clip.paths {
-                    let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let res = if clip.cut {
-                        if src.parent() == Some(dir.as_path()) {
-                            new_sel.insert(src.clone());
-                            continue;
-                        }
-                        let dst = fsops::unique_new(&dir, &name, "");
-                        fsops::move_path(src, &dst).map(|_| dst)
-                    } else {
-                        let dst = fsops::unique_target(&dir, &name);
-                        fsops::copy_recursive(src, &dst).map(|_| dst)
-                    };
-                    match res {
-                        Ok(d) => {
-                            new_sel.insert(d);
-                        }
-                        Err(e) => errors.push(format!("{name}: {e}")),
-                    }
-                }
-                if !clip.cut {
-                    self.clip = Some(clip);
-                }
-                let a = self.active;
-                self.reload(a);
-                self.tab_mut().selected = new_sel;
-                if !errors.is_empty() {
-                    self.error = Some(errors.join("\n"));
-                }
+                self.clip_from_pasteboard();
+                self.paste_here();
             }
             Action::Undo => self.undo_last(),
             Action::Rename => {
@@ -1109,7 +1374,7 @@ impl ChallengerApp {
                 self.clip = Some(clip);
                 // Paste into the target folder without navigating there.
                 self.tab_mut().loc = Loc::Dir(dir);
-                self.handle(Action::Paste);
+                self.paste_here();
                 self.tab_mut().loc = cur;
                 let a = self.active;
                 self.reload(a);
@@ -1640,7 +1905,7 @@ impl ChallengerApp {
         let remote = self.remote_here().is_some();
         let in_dir = local || remote;
         let has_sel = !self.tab().selected.is_empty();
-        let can_paste = self.clip.is_some() && in_dir;
+        let can_paste = in_dir && self.can_paste();
         let pin_target = self.selected_paths().into_iter().find(|p| p.is_dir()).or_else(|| self.tab().loc.path().map(|p| p.to_path_buf()));
         ribbon_group(ui, t("Zwischenablage"), |ui| {
             let pinned = pin_target.as_ref().map(|p| self.pinned.contains(p)).unwrap_or(false);
@@ -2095,7 +2360,7 @@ impl ChallengerApp {
     }
 
     fn nav_pane(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(8.0);
             let cur = self.tab().loc.clone();
@@ -2124,6 +2389,7 @@ impl ChallengerApp {
                         icons::folder_badge(pa, r, &badge);
                     });
                     let r = resp.rect;
+                    self.drop_zone(ui, r, DropDest::Dir(p.clone()));
                     icons::pin(ui.painter(), Rect::from_center_size(pos2(r.max.x - 18.0, r.center().y), vec2(13.0, 13.0)), c_muted());
                     if resp.clicked() {
                         self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
@@ -2169,6 +2435,7 @@ impl ChallengerApp {
                     if resp.clicked() {
                         self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
                     }
+                    self.drop_zone(ui, resp.rect, DropDest::Dir(p.clone()));
                     self.dir_context_menu(&resp, &p);
                 }
                 let drives: Vec<(String, PathBuf)> = self.drives.iter().map(|d| (d.name.clone(), d.path.clone())).collect();
@@ -2186,7 +2453,9 @@ impl ChallengerApp {
             ui.add_space(10.0);
             if let Some(t) = fsops::trash_dir() {
                 let sel = cur == Loc::Dir(t.clone());
-                if nav_row(ui, 0, None, sel, crate::i18n::t("Papierkorb"), |p, r| icons::trash(p, r, c_muted())).1.clicked() {
+                let resp = nav_row(ui, 0, None, sel, crate::i18n::t("Papierkorb"), |p, r| icons::trash(p, r, c_muted())).1;
+                self.drop_zone(ui, resp.rect, DropDest::Trash);
+                if resp.clicked() {
                     if !t.is_dir() {
                         let _ = std::fs::create_dir_all(&t);
                     }
@@ -2222,6 +2491,7 @@ impl ChallengerApp {
         if resp.clicked() {
             self.pending.push(Action::Navigate(Loc::Dir(path.to_path_buf())));
         }
+        self.drop_zone(ui, resp.rect, DropDest::Dir(path.to_path_buf()));
         self.dir_context_menu(&resp, path);
         if open && depth < 30 {
             let show_hidden = self.show_hidden;
@@ -2428,6 +2698,13 @@ impl ChallengerApp {
 
     fn click_select(&mut self, vis: &[usize], k: usize, resp: &egui::Response, ui: &Ui) {
         self.long_press_rename(vis, k, resp, ui);
+        if self.dnd_hover {
+            let e = &self.tabs[self.active].entries[vis[k]];
+            if e.is_dir && !crate::remote::is_virtual(&e.path) && !is_package(&e.path) {
+                let p = e.path.clone();
+                self.drop_zone(ui, resp.rect, DropDest::Dir(p));
+            }
+        }
         let m = ui.input(|i| i.modifiers);
         let tab = &mut self.tabs[self.active];
         let path = tab.entries[vis[k]].path.clone();
@@ -2579,7 +2856,7 @@ impl ChallengerApp {
             self.tab_mut().selected.clear();
             self.commit_rename();
         }
-        let can_paste = self.clip.is_some();
+        let can_paste = self.can_paste();
         let remote = self.remote_here().is_some();
         resp.context_menu(|ui| {
             ui.set_min_width(220.0);
@@ -2758,7 +3035,7 @@ impl ChallengerApp {
         let cut_set: HashSet<PathBuf> =
             self.clip.as_ref().filter(|c| c.cut).map(|c| c.paths.iter().cloned().collect()).unwrap_or_default();
 
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]);
         if let Some(off) = self.take_scroll_index(vis).and_then(|(k, align)| row_scroll_offset(ui, k, ROW_H, align.is_none())) {
             area = area.vertical_scroll_offset(off);
         }
@@ -2900,7 +3177,7 @@ impl ChallengerApp {
         let rows_per_col = ((full.height() - 10.0) / ROW_H).floor().max(1.0) as usize;
         let ncols = vis.len().div_ceil(rows_per_col);
         let target = self.take_scroll_index(vis);
-        egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::horizontal().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
             let (area, bg) = ui.allocate_exact_size(vec2((ncols as f32 * col_w + 20.0).max(full.width()), full.height() - 4.0), Sense::click());
             self.background_menu(&bg);
             for k in 0..vis.len() {
@@ -2952,7 +3229,7 @@ impl ChallengerApp {
             let per_row = ((full.width() - 16.0) / col_w).floor().max(1.0) as usize;
             let rows = vis.len().div_ceil(per_row);
             let target = self.take_scroll_index(vis);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
                 let (area, bg) = ui.allocate_exact_size(vec2(full.width(), (rows as f32 * ROW_H + 20.0).max(full.height() - 4.0)), Sense::click());
                 self.background_menu(&bg);
                 for k in 0..vis.len() {
@@ -2973,7 +3250,7 @@ impl ChallengerApp {
         let per_row = ((full.width() - 16.0) / (cell.x + 4.0)).floor().max(1.0) as usize;
         let rows = vis.len().div_ceil(per_row);
         let target = self.take_scroll_index(vis);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
             let (area, bg) = ui.allocate_exact_size(vec2(full.width(), (rows as f32 * (cell.y + 4.0) + 20.0).max(full.height() - 4.0)), Sense::click());
             self.background_menu(&bg);
             let clip = ui.clip_rect();
@@ -3031,7 +3308,7 @@ impl ChallengerApp {
         let per_row = ((full.width() - 16.0) / (cell.x + 6.0)).floor().max(1.0) as usize;
         let rows = vis.len().div_ceil(per_row);
         let target = self.take_scroll_index(vis);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
             let (area, bg) = ui.allocate_exact_size(vec2(full.width(), (rows as f32 * (cell.y + 4.0) + 20.0).max(full.height() - 4.0)), Sense::click());
             self.background_menu(&bg);
             let clip = ui.clip_rect();
@@ -3070,7 +3347,7 @@ impl ChallengerApp {
         // ever cut off (any resolution or text size).
         let (name_h, small_h) = ui.fonts_mut(|f| (f.row_height(&FontId::proportional(13.5)), f.row_height(&FontId::proportional(12.0))));
         let h = (name_h + small_h + 18.0).max(52.0).ceil();
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]);
         if let Some(off) = self.take_scroll_index(vis).and_then(|(k, align)| row_scroll_offset(ui, k, h, align.is_none())) {
             area = area.vertical_scroll_offset(off);
         }
@@ -3197,7 +3474,7 @@ impl ChallengerApp {
 
     fn home_view(&mut self, ui: &mut Ui) {
         let files = self.home_recent();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(8.0);
             let folders = self.pinned.clone();
@@ -3346,7 +3623,7 @@ impl ChallengerApp {
     }
 
     fn thispc_view(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(10.0);
             section_title(ui, t("Ordner"));
             let width = ui.available_width();
@@ -3358,6 +3635,7 @@ impl ChallengerApp {
             for (k, (name, p)) in folders.iter().enumerate() {
                 let r = Rect::from_min_size(area.min + vec2(16.0 + (k % per_row) as f32 * (tile.x + 8.0), (k / per_row) as f32 * (tile.y + 6.0)), tile);
                 let resp = ui.interact(r, ui.id().with(("pcf", k)), Sense::click());
+                self.drop_zone(ui, r, DropDest::Dir(p.clone()));
                 if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(6), c_hover());
                 }
@@ -3381,6 +3659,7 @@ impl ChallengerApp {
             for (k, (name, p, space)) in drives.iter().enumerate() {
                 let r = Rect::from_min_size(area.min + vec2(16.0 + (k % per_row) as f32 * (tile.x + 8.0), (k / per_row) as f32 * (tile.y + 6.0)), tile);
                 let resp = ui.interact(r, ui.id().with(("drv", k)), Sense::click());
+                self.drop_zone(ui, r, DropDest::Dir(p.clone()));
                 if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(6), c_hover());
                 }
@@ -3421,7 +3700,7 @@ impl ChallengerApp {
             if matches!(kind, Kind::Text | Kind::Code) && e.size < 2_000_000 {
                 if let Ok(bytes) = std::fs::read(&e.path) {
                     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(20000)]).to_string();
-                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::both().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
                         ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.5).color(c_text())).extend());
                     });
                     return;
@@ -3450,7 +3729,7 @@ impl ChallengerApp {
         let pic = if sel.len() <= 1 { self.picture(ui.ctx(), &e) } else { None };
         // Picture height: leave room for the details below it in small windows.
         let pic_h = (ui.available_height() * 0.38).clamp(110.0, 260.0);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
             // Keep text clear of the scroll bar, which floats over the content.
             ui.set_max_width(ui.available_width() - 12.0);
             ui.vertical_centered(|ui| {
@@ -3496,7 +3775,7 @@ impl ChallengerApp {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new(t("Vorschau")).strong().color(c_text()));
                     egui::Frame::new().fill(c_bg()).stroke(Stroke::new(1.0, c_border())).inner_margin(Margin::same(6)).show(ui, |ui| {
-                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).max_height(300.0).show(ui, |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)).wrap());
                         });
                     });
@@ -4340,7 +4619,7 @@ impl ChallengerApp {
                         .rect
                         .height();
                     egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
-                    content_h = egui::ScrollArea::vertical()
+                    content_h = egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -5018,6 +5297,17 @@ impl eframe::App for ChallengerApp {
     /// Test aid (screenshot mode): CHALLENGER_SHOT_CLICK="x,y;x,y" clicks these
     /// points (in window points) at frames 30, 50, 70 …
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // A drag of our items ended: AppKit kept the mouse-up for itself, so
+        // egui still thinks the button is held.
+        if let Some(op) = crate::mac::take_drag_ended() {
+            self.drag_end = Some(op);
+            let pos = crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y)).unwrap_or_default();
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: raw.modifiers });
+            if !raw.screen_rect.is_some_and(|r| r.contains(pos)) {
+                raw.events.push(egui::Event::PointerGone);
+            }
+        }
         if self.screenshot.is_none() {
             return;
         }
@@ -5055,6 +5345,14 @@ impl eframe::App for ChallengerApp {
                         });
                     }
                 }
+            }
+        }
+        if let Some((_, files)) = self.shot_drop() {
+            if (40..100).contains(&self.frame) {
+                raw.hovered_files = files.iter().map(|p| egui::HoveredFile { path: Some(p.clone()), ..Default::default() }).collect();
+            } else if self.frame == 100 {
+                raw.hovered_files.clear();
+                raw.dropped_files = files.iter().map(|p| egui::DroppedFile { path: Some(p.clone()), ..Default::default() }).collect();
             }
         }
         // CHALLENGER_SHOT_TYPE: text typed at frame 40.
@@ -5108,7 +5406,11 @@ impl eframe::App for ChallengerApp {
         if self.frame_count == 1 {
             crate::set_mac_app_icon();
             crate::mac::set_ctx(ctx);
+            crate::mac::install_drop_updates();
         }
+        self.drop_zones.clear();
+        self.dnd_hover = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+        self.finish_drag();
         // The close button (and ⌘-W, "Schließen") only hides the window:
         // Challenger keeps running like Finder, e.g. for the desktop
         // double-click. A second window (its own process) really closes.
@@ -5196,6 +5498,7 @@ impl eframe::App for ChallengerApp {
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.long_press_done = None;
             self.long_press_target = None;
+            self.drag_this_press = false;
         }
         self.screenshot_step(ctx);
         self.poll_changes(ctx);
@@ -5259,7 +5562,8 @@ impl eframe::App for ChallengerApp {
             .show(ctx, |ui| self.content(ui))
             .response
             .rect;
-        self.handle_dropped(ctx, central);
+        self.maybe_start_drag(ctx);
+        self.handle_drop(ctx, central);
 
         self.dialogs(ctx);
         self.transfers_ui(ctx);
@@ -6250,6 +6554,54 @@ fn row_scroll_offset(ui: &Ui, k: usize, h: f32, keep: bool) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// Scroll areas scroll with the wheel / trackpad and the scroll bar, never by
+/// dragging the content (a drag on an item moves the item, like in Finder).
+const NO_DRAG_SCROLL: egui::containers::scroll_area::ScrollSource =
+    egui::containers::scroll_area::ScrollSource { scroll_bar: true, drag: false, mouse_wheel: true };
+
+/// Folders Finder shows as one file (apps, libraries …): not a drop target.
+fn is_package(path: &Path) -> bool {
+    const PACKAGES: [&str; 9] = ["app", "bundle", "framework", "plugin", "kext", "photoslibrary", "rtfd", "xcodeproj", "pkg"];
+    path.extension().map(|e| e.to_string_lossy().to_lowercase()).is_some_and(|e| PACKAGES.contains(&e.as_str()))
+}
+
+/// Both paths are on the same volume (a move there is only a rename).
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::symlink_metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev(),
+        _ => false,
+    }
+}
+
+/// Copies or moves `srcs` into `dir` (taken names get a new one, like Finder).
+/// Returns the new paths and the errors.
+fn copy_or_move(srcs: &[PathBuf], dir: &Path, cut: bool) -> (HashSet<PathBuf>, Vec<String>) {
+    let mut errors = vec![];
+    let mut new_sel = HashSet::new();
+    for src in srcs {
+        let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let res = if cut {
+            if src.parent() == Some(dir) {
+                new_sel.insert(src.clone());
+                continue;
+            }
+            let dst = fsops::unique_new(dir, &name, "");
+            fsops::move_path(src, &dst).map(|_| dst)
+        } else {
+            let dst = fsops::unique_target(dir, &name);
+            fsops::copy_recursive(src, &dst).map(|_| dst)
+        };
+        match res {
+            Ok(d) => {
+                new_sel.insert(d);
+            }
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    (new_sel, errors)
 }
 
 fn i_modifiers_any(ui: &Ui) -> bool {

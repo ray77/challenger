@@ -20,8 +20,11 @@ cargo build                              # debug (deps optimised, see Cargo.toml
 
 - `src/main.rs` – entry, CLI args (`--screenshot <png>`, start folder), viewport setup
 - `src/app.rs` – the whole UI and app state (`ChallengerApp`, `Action` enum, dialogs)
-- `src/mac.rs` – AppKit / Apple events (`odoc`, `mvis` reveal), NSFileViewer default, Finder integration,
-  hide-on-close (`hide_window` / `show_window`, Dock reopen handler added to winit's delegate)
+- `src/mac.rs` – AppKit / Apple events (`odoc`, `mvis` reveal; since macOS 27 "Show in Finder" arrives as `odoc` with the
+  file), NSFileViewer default, Finder integration, hide-on-close (`hide_window` / `show_window`, Dock reopen handler added
+  to winit's delegate), files on the clipboard (NSPasteboard file URLs, `disk_path` turns decomposed names back into the
+  stored spelling), drag source (`start_drag`, NSDraggingSession) and `draggingUpdated:` added to winit's view (winit only
+  reports dropped files, so the drop position comes from `mouse_in_view`; drop targets are collected per frame in `drop_zones`)
 - `src/desktop.rs` – event tap + Accessibility: double-click on a desktop folder opens Challenger (setting `desktop_folders`, one process holds `desktop.lock`)
 - `src/fsops.rs` – file operations, type names by extension (`FORMATS`, German; English pairs in i18n, test checks them
   against the format list); `src/compress.rs` – ZIP / 7-Zip
@@ -60,7 +63,9 @@ cargo build                              # debug (deps optimised, see Cargo.toml
   limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 …
   (`r` before a point = right-click), `CHALLENGER_SHOT_PRESS="down;shift+down;…"` presses keys every 5 frames from frame 80
   (down, up, home, end, enter), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,
-  `CHALLENGER_SHOT_MENU_ABOUT` chooses the app menu's "About Challenger" item.
+  `CHALLENGER_SHOT_MENU_ABOUT` chooses the app menu's "About Challenger" item,
+  `CHALLENGER_SHOT_DROP="x,y;/path/a|/path/b"` drags the files over x,y from frame 40 and drops them at frame 100 (prints `DROP …`).
+  A real drag out of the window cannot be simulated (AppKit follows the real mouse).
   `CHALLENGER_DESKTOP=1` turns the desktop double-click on for one run without
   touching the setting; `CHALLENGER_SHOT_SYSINT=desktop` shows the dialog with it on.
   `CHALLENGER_DOCKMENU=n[@secs]` prints the Dock menu to stderr and picks item n

@@ -455,20 +455,22 @@ impl ChallengerApp {
         true
     }
 
-    /// Files dropped on the window (from Finder): upload into the open server folder.
-    pub(super) fn handle_dropped(&mut self, ctx: &egui::Context, content: Rect) {
+    /// Files dropped on a server tab (from Finder or a Mac folder in Challenger): upload into the open folder.
+    pub(super) fn upload_dropped(&mut self, items: Vec<PathBuf>) {
         let Some((conn, dir)) = self.remote_here() else { return };
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !dropped.is_empty() {
-            self.start_transfer(conn, TransferKind::Upload { items: dropped, dest: dir, cut: false });
+        if !items.is_empty() {
+            self.start_transfer(conn, TransferKind::Upload { items, dest: dir, cut: false });
         }
-        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_upload")));
-            p.rect_filled(content.shrink(6.0), CornerRadius::same(8), ACCENT.gamma_multiply(0.18));
-            p.rect_stroke(content.shrink(6.0), CornerRadius::same(8), Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
-            let server = self.conn(conn).map(|c| c.server.title()).unwrap_or_default();
-            p.text(content.center(), Align2::CENTER_CENTER, tf("Zum Hochladen auf \"{}\" loslassen", &[&server]), FontId::proportional(16.0), c_text());
-        }
+    }
+
+    /// While files are dragged over a server tab.
+    pub(super) fn paint_upload_hint(&self, ctx: &egui::Context, content: Rect) {
+        let Some((conn, _)) = self.remote_here() else { return };
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_upload")));
+        p.rect_filled(content.shrink(6.0), CornerRadius::same(8), ACCENT.gamma_multiply(0.18));
+        p.rect_stroke(content.shrink(6.0), CornerRadius::same(8), Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
+        let server = self.conn(conn).map(|c| c.server.title()).unwrap_or_default();
+        p.text(content.center(), Align2::CENTER_CENTER, tf("Zum Hochladen auf \"{}\" loslassen", &[&server]), FontId::proportional(16.0), c_text());
     }
 
     pub(super) fn disconnect(&mut self, id: u32) {
@@ -599,8 +601,9 @@ impl ChallengerApp {
                 }
                 ui.close();
             }
-            if is_dir && ui.add_enabled(self.clip.is_some(), egui::Button::new(t("Einfügen")).shortcut_text("⌘-V")).clicked() {
+            if is_dir && ui.add_enabled(self.can_paste(), egui::Button::new(t("Einfügen")).shortcut_text("⌘-V")).clicked() {
                 if let Some((conn, p)) = remote::split_vpath(path) {
+                    self.clip_from_pasteboard();
                     self.remote_paste(conn, p);
                 }
                 ui.close();
@@ -972,7 +975,7 @@ impl ChallengerApp {
                         egui::Frame::new().stroke(Stroke::new(1.0_f32, c_border())).inner_margin(Margin::same(4)).show(ui, |ui| {
                             ui.set_width(190.0);
                             ui.set_min_height(250.0);
-                            egui::ScrollArea::vertical().max_height(250.0).auto_shrink([false, true]).show(ui, |ui| {
+                            egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).max_height(250.0).auto_shrink([false, true]).show(ui, |ui| {
                                 if servers.is_empty() {
                                     ui.label(egui::RichText::new(t("Noch keine Server gespeichert.")).color(c_muted()).size(12.0));
                                 }

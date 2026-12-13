@@ -305,8 +305,8 @@ fn event_paths(event: &objc2_foundation::NSAppleEventDescriptor) -> Vec<PathBuf>
     found
 }
 
-/// Debug aid: CHALLENGER_AE_LOG=file records incoming Apple events.
-fn ae_log(what: &str, paths: &[PathBuf]) {
+/// Debug aid: CHALLENGER_AE_LOG=file records incoming Apple events (and what the app did with them).
+pub fn ae_log(what: &str, paths: &[PathBuf]) {
     if let Ok(log) = std::env::var("CHALLENGER_AE_LOG") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
@@ -736,10 +736,16 @@ pub fn show_window() {
         let _: () = msg_send![w, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
     });
     if let Some(mtm) = MainThreadMarker::new() {
-        // SAFETY: main thread.
+        // SAFETY: main thread; `activate` exists from macOS 14 on, where
+        // activateIgnoringOtherApps: is deprecated and may be ignored.
         unsafe {
             let app = NSApplication::sharedApplication(mtm);
-            let _: () = msg_send![&app, activateIgnoringOtherApps: true];
+            let modern: bool = msg_send![&app, respondsToSelector: sel!(activate)];
+            if modern {
+                let _: () = msg_send![&app, activate];
+            } else {
+                let _: () = msg_send![&app, activateIgnoringOtherApps: true];
+            }
         }
     }
     wake_ui();
@@ -775,5 +781,388 @@ pub fn quit() {
     unsafe {
         let app = NSApplication::sharedApplication(mtm);
         let _: () = msg_send![&app, terminate: std::ptr::null::<AnyObject>()];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files on the system clipboard (NSPasteboard) and drag & drop with other
+// programs: copied items can be pasted in Finder, items dragged out of the
+// window land in Finder / on the Desktop, and the window knows where a drag
+// over it points to (winit only reports the files, not the position).
+
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+const FILE_URL: &str = "public.file-url";
+const PLAIN_TEXT: &str = "public.utf8-plain-text";
+
+pub const DRAG_NONE: usize = 0;
+pub const DRAG_COPY: usize = 1;
+pub const DRAG_LINK: usize = 2;
+pub const DRAG_GENERIC: usize = 4;
+pub const DRAG_MOVE: usize = 16;
+pub const DRAG_DELETE: usize = 32;
+
+fn general_pasteboard() -> Retained<AnyObject> {
+    // SAFETY: class method without arguments.
+    unsafe { msg_send_id![class!(NSPasteboard), generalPasteboard] }
+}
+
+/// Puts the files on the clipboard the way Finder does: one file URL per item,
+/// the names as text (so ⌘-V also works in text fields). Returns the
+/// clipboard's change count afterwards.
+pub fn pasteboard_write_files(paths: &[PathBuf]) -> isize {
+    write_files_to(&general_pasteboard(), paths)
+}
+
+fn write_files_to(pb: &AnyObject, paths: &[PathBuf]) -> isize {
+    use objc2_foundation::{NSArray, NSURL};
+    let names: Vec<String> = paths.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
+    // SAFETY: NSPasteboard / NSPasteboardItem calls with valid objects.
+    unsafe {
+        let _: isize = msg_send![pb, clearContents];
+        let mut items: Vec<Retained<AnyObject>> = vec![];
+        for (i, p) in paths.iter().enumerate() {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()));
+            let Some(s) = url.absoluteString() else { continue };
+            let item: objc2::rc::Allocated<AnyObject> = msg_send_id![class!(NSPasteboardItem), alloc];
+            let item: Retained<AnyObject> = msg_send_id![item, init];
+            let _: bool = msg_send![&item, setString: &*s, forType: &*NSString::from_str(FILE_URL)];
+            if i == 0 {
+                let _: bool = msg_send![&item, setString: &*NSString::from_str(&names.join("\n")), forType: &*NSString::from_str(PLAIN_TEXT)];
+            }
+            items.push(item);
+        }
+        let arr = NSArray::from_vec(items);
+        let _: bool = msg_send![pb, writeObjects: &*arr];
+        msg_send![pb, changeCount]
+    }
+}
+
+/// Counts up whenever any program changes the clipboard.
+pub fn pasteboard_change_count() -> isize {
+    let pb = general_pasteboard();
+    // SAFETY: plain getter.
+    unsafe { msg_send![&pb, changeCount] }
+}
+
+/// The clipboard holds files (copied in Finder or here).
+pub fn pasteboard_has_files() -> bool {
+    has_files_in(&general_pasteboard())
+}
+
+fn has_files_in(pb: &AnyObject) -> bool {
+    use objc2_foundation::NSArray;
+    // SAFETY: plain getter with an array of type names.
+    unsafe {
+        let types = NSArray::from_vec(vec![NSString::from_str(FILE_URL)]);
+        let t: Option<Retained<NSString>> = msg_send_id![pb, availableTypeFromArray: &*types];
+        t.is_some()
+    }
+}
+
+/// Files on the clipboard. Finder writes file reference URLs
+/// ("file:///.file/id=…"); they are turned into normal paths.
+pub fn pasteboard_files() -> Vec<PathBuf> {
+    files_from(&general_pasteboard())
+}
+
+fn files_from(pb: &AnyObject) -> Vec<PathBuf> {
+    use objc2_foundation::{NSArray, NSURL};
+    let mut out = vec![];
+    // SAFETY: NSPasteboard / NSURL getters.
+    unsafe {
+        let items: Option<Retained<NSArray<AnyObject>>> = msg_send_id![pb, pasteboardItems];
+        let ty = NSString::from_str(FILE_URL);
+        for item in items.iter().flat_map(|a| a.iter()) {
+            let s: Option<Retained<NSString>> = msg_send_id![item, stringForType: &*ty];
+            let Some(url) = s.and_then(|s| NSURL::URLWithString(&s)) else { continue };
+            let url: Option<Retained<NSURL>> = msg_send_id![&url, filePathURL];
+            if let Some(p) = url.and_then(|u| u.path()) {
+                out.push(disk_path(std::path::Path::new(&p.to_string())));
+            }
+        }
+    }
+    out
+}
+
+/// NFC form of a string.
+pub fn nfc(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    let ns = NSString::from_str(s);
+    // SAFETY: plain NSString method.
+    let out: Retained<NSString> = unsafe { msg_send_id![&ns, precomposedStringWithCanonicalMapping] };
+    out.to_string()
+}
+
+/// The path with every name spelled as it is stored on disk. APFS keeps the
+/// Unicode form a name was created with, but file URLs (clipboard, drags)
+/// hand out decomposed names ("a\u{308}" for "ä") – comparisons with the
+/// paths Challenger lists would fail.
+pub fn disk_path(p: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    if p.to_str().is_some_and(|s| s.is_ascii()) {
+        return p.to_path_buf();
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        let name = c.as_os_str();
+        if matches!(c, Component::Normal(_)) && !name.to_str().is_some_and(|s| s.is_ascii()) {
+            let want = nfc(&name.to_string_lossy());
+            if let Some(found) = std::fs::read_dir(&out).ok().and_then(|rd| rd.flatten().find(|e| nfc(&e.file_name().to_string_lossy()) == want)) {
+                out.push(found.file_name());
+                continue;
+            }
+        }
+        out.push(name);
+    }
+    out
+}
+
+/// Option (copy) and Command (move) as held right now – also during a drag,
+/// when the window gets no key events.
+pub fn modifier_keys() -> (bool, bool) {
+    // SAFETY: class getter.
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    (flags & (1 << 19) != 0, flags & (1 << 20) != 0)
+}
+
+/// Mouse position in the window's content, in points from the top left.
+pub fn mouse_in_view() -> Option<(f32, f32)> {
+    with_main_window(|w| unsafe {
+        let view: Option<Retained<AnyObject>> = msg_send_id![w, contentView];
+        let view = view?;
+        let p: NSPoint = msg_send![w, mouseLocationOutsideOfEventStream];
+        let p: NSPoint = msg_send![&view, convertPoint: p, fromView: std::ptr::null::<AnyObject>()];
+        let b: NSRect = msg_send![&view, bounds];
+        let flipped: bool = msg_send![&view, isFlipped];
+        let y = if flipped { p.y } else { b.size.height - p.y };
+        Some((p.x as f32, y as f32))
+    })
+    .flatten()
+}
+
+static DRAG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DRAG_ENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static DROP_OP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DRAG_COPY);
+static DRAG_SOURCE: std::sync::atomic::AtomicPtr<AnyObject> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+declare_class!(
+    struct DragSource;
+
+    // SAFETY: NSObject has no subclassing requirements; no Drop impl.
+    unsafe impl ClassType for DragSource {
+        type Super = NSObject;
+        type Mutability = mutability::InteriorMutable;
+        const NAME: &'static str = "ChallengerDragSource";
+    }
+
+    impl DeclaredClass for DragSource {}
+
+    unsafe impl DragSource {
+        /// Inside the window Challenger moves / copies itself; outside, Finder
+        /// decides (same volume = move, ⌥ = copy, ⌥⌘ = alias, Trash = delete).
+        #[method(draggingSession:sourceOperationMaskForDraggingContext:)]
+        fn op_mask(&self, _session: &AnyObject, context: isize) -> usize {
+            if context == 1 {
+                DRAG_COPY | DRAG_MOVE | DRAG_GENERIC
+            } else {
+                DRAG_COPY | DRAG_LINK | DRAG_GENERIC | DRAG_MOVE | DRAG_DELETE
+            }
+        }
+
+        #[method(draggingSession:endedAtPoint:operation:)]
+        fn ended(&self, _session: &AnyObject, _at: NSPoint, op: usize) {
+            DRAG_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+            DRAG_ENDED.store(op, std::sync::atomic::Ordering::Relaxed);
+            wake_ui();
+        }
+    }
+);
+
+/// A drag of our items is under way (started with `start_drag`).
+pub fn drag_active() -> bool {
+    DRAG_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The operation of a finished drag of our items (DRAG_*), once.
+pub fn take_drag_ended() -> Option<usize> {
+    let op = DRAG_ENDED.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+    (op != usize::MAX).then_some(op)
+}
+
+/// What a drop at the mouse position would do (DRAG_*), told to the drag
+/// while files are dragged over the window: the pointer shows "+" for copy,
+/// nothing for move, and a drop where nothing can be dropped is refused.
+pub fn set_drop_operation(op: usize) {
+    DROP_OP.store(op, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `draggingUpdated:` for winit's view (winit only implements draggingEntered,
+/// which always answers "copy"). Also wakes the UI so it can follow the pointer.
+unsafe extern "C" fn dragging_updated(_this: *mut AnyObject, _cmd: objc2::runtime::Sel, _info: *mut AnyObject) -> usize {
+    wake_ui();
+    DROP_OP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Adds `draggingUpdated:` to the window's view. Call once on the main thread
+/// after the window exists.
+pub fn install_drop_updates() {
+    with_main_window(|w| unsafe {
+        let view: Option<Retained<AnyObject>> = msg_send_id![w, contentView];
+        let Some(view) = view else { return };
+        let cls = objc2::ffi::object_getClass(Retained::as_ptr(&view) as *const objc2::ffi::objc_object);
+        let imp: objc2::ffi::IMP = Some(std::mem::transmute::<
+            unsafe extern "C" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject) -> usize,
+            unsafe extern "C" fn(),
+        >(dragging_updated));
+        objc2::ffi::class_addMethod(cls as *mut objc2::ffi::objc_class, sel!(draggingUpdated:).as_ptr(), imp, c"Q@:@".as_ptr());
+    });
+}
+
+/// Starts dragging the files out of the window (Finder, Desktop, other
+/// programs, Dock, Trash – or a folder in this window). Call while the mouse
+/// button is held. False if it could not start.
+pub fn start_drag(paths: &[PathBuf]) -> bool {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSArray, NSProcessInfo, NSURL};
+    if paths.is_empty() || drag_active() {
+        return false;
+    }
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let source = {
+        let p = DRAG_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
+        if p.is_null() {
+            // SAFETY: plain NSObject subclass; kept alive for the whole run.
+            let s: Retained<DragSource> = unsafe { msg_send_id![super(DragSource::alloc().set_ivars(())), init] };
+            let p = Retained::into_raw(s) as *mut AnyObject;
+            DRAG_SOURCE.store(p, std::sync::atomic::Ordering::Relaxed);
+            p
+        } else {
+            p
+        }
+    };
+    let started = with_main_window(|w| unsafe {
+        let view: Option<Retained<AnyObject>> = msg_send_id![w, contentView];
+        let view = view?;
+        let win_pt: NSPoint = msg_send![w, mouseLocationOutsideOfEventStream];
+        let pt: NSPoint = msg_send![&view, convertPoint: win_pt, fromView: std::ptr::null::<AnyObject>()];
+        let ws = NSWorkspace::sharedWorkspace();
+        let size = 48.0;
+        let mut items: Vec<Retained<AnyObject>> = vec![];
+        let mut icon: Option<Retained<NSImage>> = None;
+        for (i, p) in paths.iter().enumerate() {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()));
+            let item: objc2::rc::Allocated<AnyObject> = msg_send_id![class!(NSDraggingItem), alloc];
+            let item: Retained<AnyObject> = msg_send_id![item, initWithPasteboardWriter: &*url];
+            // Real icons for the first few; the rest share the last one (fast with thousands).
+            if i < 12 || icon.is_none() {
+                icon = Some(ws.iconForFile(&NSString::from_str(&p.to_string_lossy())));
+            }
+            let off = (i.min(6) as f64) * 4.0;
+            let frame = NSRect::new(NSPoint::new(pt.x - size / 2.0 + off, pt.y - size / 2.0 - off), NSSize::new(size, size));
+            let _: () = msg_send![&item, setDraggingFrame: frame, contents: &**icon.as_ref().unwrap()];
+            items.push(item);
+        }
+        let items = NSArray::from_vec(items);
+        // The drag needs the mouse event it starts from; egui runs after it, so
+        // use the current one if it is a mouse event, otherwise make one.
+        let app = NSApplication::sharedApplication(mtm);
+        let cur: Option<Retained<AnyObject>> = msg_send_id![&app, currentEvent];
+        let cur = cur.filter(|e| {
+            // `-[NSEvent type]` ("type" is a Rust keyword, so not via msg_send!).
+            let ty: usize = objc2::runtime::MessageReceiver::send_message(&**e, objc2::runtime::Sel::register("type"), ());
+            ty == 1 || ty == 6
+        });
+        let event = match cur {
+            Some(e) => e,
+            None => {
+                let num: isize = msg_send![w, windowNumber];
+                let ts: f64 = msg_send![&*NSProcessInfo::processInfo(), systemUptime];
+                let e: Option<Retained<AnyObject>> = msg_send_id![
+                    class!(NSEvent),
+                    mouseEventWithType: 6usize,
+                    location: win_pt,
+                    modifierFlags: 0usize,
+                    timestamp: ts,
+                    windowNumber: num,
+                    context: std::ptr::null::<AnyObject>(),
+                    eventNumber: 0isize,
+                    clickCount: 1isize,
+                    pressure: 1.0f32
+                ];
+                e?
+            }
+        };
+        let session: Option<Retained<AnyObject>> = msg_send_id![&view, beginDraggingSessionWithItems: &*items, event: &*event, source: source];
+        let session = session?;
+        let _: () = msg_send![&session, setAnimatesToStartingPositionsOnCancelOrFail: true];
+        Some(())
+    })
+    .flatten()
+    .is_some();
+    if started {
+        DRAG_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    started
+}
+
+#[cfg(test)]
+mod pasteboard_tests {
+    use super::*;
+
+    /// A private pasteboard: the tests never touch the real clipboard.
+    fn private_pasteboard() -> Retained<AnyObject> {
+        // SAFETY: class method; the pasteboard is released in the test.
+        unsafe { msg_send_id![class!(NSPasteboard), pasteboardWithUniqueName] }
+    }
+
+    #[test]
+    fn disk_path_finds_the_stored_spelling() {
+        let dir = std::env::temp_dir().join(format!("challenger-nfd-{}", std::process::id()));
+        let stored = dir.join("Über").join("ä ö.txt");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "x").unwrap();
+        let decomposed = dir.join("U\u{308}ber").join("a\u{308} o\u{308}.txt");
+        assert_ne!(decomposed, stored);
+        assert_eq!(disk_path(&decomposed), stored);
+        assert_eq!(disk_path(&stored), stored);
+        // Not there (yet): unchanged.
+        assert_eq!(disk_path(&dir.join("fehlt-ä")), dir.join("fehlt-ä"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_round_trip_like_finder() {
+        let dir = std::env::temp_dir().join(format!("challenger-pb-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Ordner mit Leerzeichen")).unwrap();
+        std::fs::write(dir.join("ä ö.txt"), "x").unwrap();
+        let paths = vec![dir.join("ä ö.txt"), dir.join("Ordner mit Leerzeichen")];
+        let pb = private_pasteboard();
+        assert!(!has_files_in(&pb));
+        write_files_to(&pb, &paths);
+        assert!(has_files_in(&pb));
+        assert_eq!(files_from(&pb), paths);
+        // SAFETY: getters / setters on our private pasteboard.
+        unsafe {
+            let text: Option<Retained<NSString>> = msg_send_id![&pb, stringForType: &*NSString::from_str(PLAIN_TEXT)];
+            assert_eq!(text.unwrap().to_string(), "ä ö.txt\nOrdner mit Leerzeichen");
+            // Finder writes file reference URLs ("file:///.file/id=…").
+            use objc2_foundation::{NSArray, NSURL};
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&paths[0].to_string_lossy()));
+            let r: Option<Retained<NSURL>> = msg_send_id![&url, fileReferenceURL];
+            let r = r.unwrap();
+            assert!(r.absoluteString().unwrap().to_string().contains(".file/id="));
+            let _: isize = msg_send![&pb, clearContents];
+            let item: objc2::rc::Allocated<AnyObject> = msg_send_id![class!(NSPasteboardItem), alloc];
+            let item: Retained<AnyObject> = msg_send_id![item, init];
+            let _: bool = msg_send![&item, setString: &*r.absoluteString().unwrap(), forType: &*NSString::from_str(FILE_URL)];
+            let _: bool = msg_send![&pb, writeObjects: &*NSArray::from_vec(vec![item])];
+            // (a reference URL resolves to the real path: /var → /private/var)
+            assert_eq!(files_from(&pb), vec![std::fs::canonicalize(&paths[0]).unwrap()]);
+            let _: () = msg_send![&pb, releaseGlobally];
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

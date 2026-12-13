@@ -29,6 +29,10 @@ with Quick access, and Details / List / Icons / Tiles / Content views.
 
 **Files**
 - Copy, cut, paste, rename, delete to trash or permanently (Option-⌘-Delete), new folder / text file
+- Copied files go on the system clipboard: paste them in Finder or on the Desktop, and paste files copied in Finder here
+- Drag & drop like Finder: drag items to Finder, the Desktop, other apps or the Trash in the Dock; drop on a folder in the
+  list, the navigation pane or the open folder (same volume = move, other volume = copy, ⌥ copies, ⌘ moves), also files
+  dragged in from Finder. Holding the button to rename gives way as soon as the mouse moves
 - Select with Shift-click or Shift-↑/↓ (also Home / End), ⌘-click to add single items
 - Move to / Copy to a folder of choice; select all, select none, invert selection; copy path
 - Batch rename like Finder (add text, replace text, format with index / counter / date), undo with ⌘-Z
