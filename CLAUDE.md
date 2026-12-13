@@ -36,7 +36,9 @@ Every release goes to GitHub **and** to the update server (installed copies only
 - `src/main.rs` – entry, CLI args (`--screenshot <png>`, start folder), viewport setup
 - `src/app.rs` – the whole UI and app state (`ChallengerApp`, `Action` enum, dialogs)
 - `src/mac.rs` – AppKit / Apple events (`odoc`, `mvis` reveal; since macOS 27 "Show in Finder" arrives as `odoc` with the
-  file), NSFileViewer default, Finder integration, hide-on-close (`hide_window` / `show_window`, Dock reopen handler added
+  file), NSFileViewer default (global = bundle id; the Dock reads `com.apple.dock` NSFileViewer as the app's *path*, once
+  per Dock process, so `sync_dock_viewer` writes the path there and `restart_dock` restarts it; macOS sends nothing when
+  the Dock reveals Challenger itself), Finder integration, hide-on-close (`hide_window` / `show_window`, Dock reopen handler added
   to winit's delegate), files on the clipboard (NSPasteboard file URLs, `disk_path` turns decomposed names back into the
   stored spelling), drag source (`start_drag`, NSDraggingSession) and `draggingUpdated:` added to winit's view (winit only
   reports dropped files, so the drop position comes from `mouse_in_view`; drop targets are collected per frame in `drop_zones`)

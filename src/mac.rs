@@ -261,6 +261,7 @@ declare_class!(
         fn handle_open(&self, event: &objc2_foundation::NSAppleEventDescriptor, _reply: Option<&AnyObject>) {
             let found = event_paths(event);
             ae_log("odoc", &found);
+            ae_log_event(event);
             OPENED.lock().unwrap().extend(found);
             show_window();
         }
@@ -271,6 +272,7 @@ declare_class!(
         fn handle_reveal(&self, event: &objc2_foundation::NSAppleEventDescriptor, _reply: Option<&AnyObject>) {
             let found = event_paths(event);
             ae_log("mvis", &found);
+            ae_log_event(event);
             REVEALED.lock().unwrap().extend(found);
             show_window();
         }
@@ -288,6 +290,7 @@ declare_class!(
             let id: u32 = unsafe { msg_send![event, eventID] };
             let fourcc = |v: u32| String::from_utf8_lossy(&v.to_be_bytes()).to_string();
             ae_log(&format!("{} {}", fourcc(class), fourcc(id)), &event_paths(event));
+            ae_log_event(event);
         }
     }
 );
@@ -316,17 +319,41 @@ fn event_paths(event: &objc2_foundation::NSAppleEventDescriptor) -> Vec<PathBuf>
         let Some(list) = list else { return found };
         let n = list.numberOfItems();
         if n == 0 {
-            if let Some(url) = list.fileURLValue().and_then(|u| u.path()) {
-                found.push(PathBuf::from(url.to_string()));
-            }
+            found.extend(descriptor_path(&list));
         }
         for i in 1..=n {
-            if let Some(url) = list.descriptorAtIndex(i).and_then(|d| d.fileURLValue()).and_then(|u| u.path()) {
-                found.push(PathBuf::from(url.to_string()));
+            if let Some(d) = list.descriptorAtIndex(i) {
+                found.extend(descriptor_path(&d));
             }
         }
     }
     found
+}
+
+/// One item of an Apple event as a path: a file URL, or anything the Apple
+/// Event Manager can turn into one (alias, bookmark), or a POSIX path as text.
+fn descriptor_path(d: &objc2_foundation::NSAppleEventDescriptor) -> Option<PathBuf> {
+    // SAFETY: standard NSAppleEventDescriptor accessors.
+    unsafe {
+        if let Some(p) = d.fileURLValue().and_then(|u| u.path()) {
+            return Some(PathBuf::from(p.to_string()));
+        }
+        let furl: Option<Retained<objc2_foundation::NSAppleEventDescriptor>> = msg_send_id![d, coerceToDescriptorType: 0x6675_726cu32];
+        if let Some(p) = furl.and_then(|f| f.fileURLValue()).and_then(|u| u.path()) {
+            return Some(PathBuf::from(p.to_string()));
+        }
+        let text = d.stringValue()?.to_string();
+        text.starts_with('/').then(|| PathBuf::from(text))
+    }
+}
+
+/// Debug aid: the whole event (types and data) in the CHALLENGER_AE_LOG file.
+fn ae_log_event(event: &objc2_foundation::NSAppleEventDescriptor) {
+    if std::env::var("CHALLENGER_AE_LOG").is_ok() {
+        // SAFETY: description of an Objective-C object.
+        let d: Retained<NSString> = unsafe { msg_send_id![event, description] };
+        ae_log(&format!("  {d}"), &[]);
+    }
 }
 
 /// Debug aid: CHALLENGER_AE_LOG=file records incoming Apple events (and what the app did with them).
@@ -407,12 +434,22 @@ pub fn set_file_viewer(on: bool) -> bool {
         if let Some(prev) = file_viewer().filter(|v| !v.eq_ignore_ascii_case(BUNDLE_ID)) {
             defaults(&["write", BUNDLE_ID, "PreviousFileViewer", "-string", &prev]);
         }
-        defaults(&["write", "-g", "NSFileViewer", "-string", BUNDLE_ID]).is_some()
+        let ok = defaults(&["write", "-g", "NSFileViewer", "-string", BUNDLE_ID]).is_some();
+        if sync_dock_viewer() {
+            restart_dock();
+        }
+        ok
     } else {
         let prev = defaults(&["read", BUNDLE_ID, "PreviousFileViewer"]).filter(|v| !v.is_empty());
         defaults(&["delete", BUNDLE_ID, "PreviousFileViewer"]);
         match prev {
-            Some(p) => defaults(&["write", "-g", "NSFileViewer", "-string", &p]).is_some(),
+            Some(p) => {
+                let ok = defaults(&["write", "-g", "NSFileViewer", "-string", &p]).is_some();
+                if sync_dock_viewer() {
+                    restart_dock();
+                }
+                ok
+            }
             None => restore_finder(),
         }
     }
@@ -420,10 +457,53 @@ pub fn set_file_viewer(on: bool) -> bool {
 
 /// Finder becomes the file viewer again (the macOS default).
 pub fn restore_finder() -> bool {
-    if file_viewer().is_none() {
-        return true;
+    let ok = file_viewer().is_none() || defaults(&["delete", "-g", "NSFileViewer"]).is_some();
+    if sync_dock_viewer() {
+        restart_dock();
     }
-    defaults(&["delete", "-g", "NSFileViewer"]).is_some()
+    ok
+}
+
+// The Dock reads NSFileViewer from its own domain (then the global one) as the
+// *path* of the viewer app and opens the item with it (LSOpenFromURLSpec). With
+// the bundle id that AppKit and other programs need it finds no app, and its
+// "Show in Finder" does nothing at all. So com.apple.dock gets Challenger's
+// path. The Dock reads the value only once per process.
+const DOCK: &str = "com.apple.dock";
+
+/// The Challenger.app the Dock should open: the copy macOS uses for the bundle
+/// id (usually /Applications), else the running one.
+fn viewer_app_path() -> Option<String> {
+    // SAFETY: NSWorkspace query, any thread.
+    let ls: Option<String> = unsafe {
+        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let url: Option<Retained<objc2_foundation::NSURL>> = msg_send_id![&ws, URLForApplicationWithBundleIdentifier: &*NSString::from_str(BUNDLE_ID)];
+        url.and_then(|u| u.path()).map(|p| p.to_string())
+    };
+    ls.filter(|p| p.ends_with(".app") && std::path::Path::new(p).is_dir())
+        .or_else(|| crate::update::installed_app().map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// Brings the Dock's entry in line with the file viewer setting; true if it
+/// changed (then the Dock has to be restarted to see it).
+pub fn sync_dock_viewer() -> bool {
+    let want = if file_viewer_is_challenger() { viewer_app_path() } else { None };
+    let have = defaults(&["read", DOCK, "NSFileViewer"]).filter(|v| !v.is_empty());
+    if want == have {
+        return false;
+    }
+    match want {
+        Some(p) => defaults(&["write", DOCK, "NSFileViewer", "-string", &p]).is_some(),
+        // Only take back what Challenger wrote.
+        None if have.as_deref().is_some_and(|h| h.ends_with("/Challenger.app")) => defaults(&["delete", DOCK, "NSFileViewer"]).is_some(),
+        None => false,
+    }
+}
+
+/// The Dock keeps the first file viewer it read: restart it (launchd starts it
+/// again at once).
+pub fn restart_dock() {
+    let _ = std::process::Command::new("/usr/bin/killall").arg("Dock").status();
 }
 
 /// Call once in main(), before the window exists.

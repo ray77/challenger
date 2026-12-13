@@ -3794,6 +3794,15 @@ impl ChallengerApp {
     /// Festplattenvollzugriff (macOS only lets the user do that, not the app).
     fn fda_window(&mut self, ctx: &egui::Context) {
         // Ask once on the first normal start, only if access is really missing.
+        // Installed app, once per launch: the Dock needs Challenger's path as file
+        // viewer (see mac::sync_dock_viewer), e.g. after an update to this version.
+        if self.screenshot.is_none() && self.frame_count == 30 && crate::update::installed_app().is_some() {
+            std::thread::spawn(|| {
+                if crate::mac::sync_dock_viewer() {
+                    crate::mac::restart_dock();
+                }
+            });
+        }
         if !self.fda_asked && self.screenshot.is_none() && self.frame_count == 30 {
             self.fda_asked = true;
             if !has_full_disk_access() {
