@@ -68,6 +68,42 @@ Every release goes to GitHub **and** to the update server (installed copies only
   thumbnails in the picture area of the file icon for large / extra large icons (only visible items are queued,
   3 worker threads, LRU texture cache). Files only in iCloud are never read (would download them).
 - `src/app/remote_ui.rs` – server UI (manager dialog, nav section, file actions, transfers); child module of `app`
+- `src/remote/image.rs` – disk images and drives read (and image files written) with fstool; with `device.rs` the
+  only files that use fstool, and only its general entry points (`block::open_image_read_only_with_password` /
+  `block::open_image`, `inspect::detect_partition_table`, `part::slice_partition`, `inspect::summary`,
+  `inspect::AnyFs`, `fs::verify::verify_volume`), never a format module outside tests.
+  `probe` opens an `Origin` (image file or device) once as a shared `Disk` (an encrypted image is unlocked once, the
+  password is not kept; each user reads at its own position through `DiskReader`) and finds the volumes: one per readable
+  partition, else the whole image. `ImageBackend` (a `Backend`) runs one volume on its own thread (fstool
+  filesystems are not `Send`), every fstool call under `catch_unwind`. A drive is a `Conn` with `Source::Image`, so
+  browsing, opening and copying out reuse the server machinery (virtual paths, transfers); in the window it is a drive
+  under "Dieser Rechner" (`RemoteKind::Image` / `Device`), never a server. `MAC_MOUNTS` (dmg, iso, sparseimage, cdr)
+  keep opening with macOS on double-click; "In Challenger einbinden" opens any `EXTENSIONS` file. Encrypted DMGs are not
+  read (macOS mounts them).
+  Writing (image files only, kinds in `WRITABLE`: affs, FAT, NTFS, ext2/3/4; never devices or encrypted images):
+  `probe_writable` opens the file read-write (fstool locks it: one writer, no readers elsewhere; `unlocked` waits 3 s
+  for a closing thread's lock). A writable volume has ONE fs thread for browsing and all transfers (`SharedFs` in the
+  `ImageSpec`); `Op`s (mkdir, put = spooled temp file + `add_file`, remove, rename = copy + delete, AnyFs has no
+  rename). Every fstool step is flushed at once (`step`); a failed step sets `torn` and the filesystem is opened again
+  without flushing (AFFS keeps blocks of a file that did not fit in memory). `fits` refuses what has no room first
+  (free space from `statfs`; AFFS has none in fstool 0.6.1, `affs_space` counts its bitmap; NTFS: unknown). After
+  each change on volumes ≤ 1 GiB `Writer::check` compares `verify_volume` errors with those at opening (formats without a
+  check: open afresh, list the folder); a failed check ends the thread. Quitting waits for the change being written
+  (`finish_writes`, from `on_exit`). Backups: `backup` copies the image (APFS clone) to
+  `~/Library/Caches/Challenger/image-backups/<name> <FNV hash of the path>/`, last 5 kept (`CHALLENGER_BACKUP_DIR`
+  in tests). Check an ADF the way AmigaDOS reads it (checksums, hash buckets, bitmap) after UI tests, and only ever
+  write to copies of the user's images.
+- `src/remote/device.rs` – drives macOS did not mount: `unmounted` (diskutil `-plist`, read with `imageinfo::plist`),
+  `open` (the node directly if the user may read it, else `/usr/libexec/authopen -stdoutpipe`, descriptor via
+  SCM_RIGHTS; macOS asks for an administrator password), `FdDevice` (whole-sector reads through a 256 KiB window).
+- `src/app/image_ui.rs` – image / drive UI: opening (probe thread), password question, "Laufwerk mit Challenger lesen …"
+  picker, drives in the navigation pane and on "Dieser Rechner", eject; "Schreiben erlauben …" (question with backup
+  checkbox, `WriteAsk`) and "Schreibschutz einschalten" eject the image's drives and open it again
+  (`reopen_image`, refused while transfers run) at the same folder (`drive_path`); "Sicherungskopien anzeigen".
+- fstool updates: read its CHANGELOG for "breaking" since the version in `Cargo.lock`, `cargo update -p fstool`,
+  `cargo test` (plus `cargo test -- --ignored attached_device`), compare the release binary size (with fstool 0.6.1:
+  19.9 MB, 13.8 MB without). New formats come with the update (feature groups `filesystems`, `containers`, `codecs`).
+  Sample images: `CHALLENGER_MAKE_IMAGES=<dir> cargo test -- --ignored make_test_images`.
 - `src/update.rs` – built-in updates: `latest.txt` (version, dmg, size, sha256, notes) in the release folder (`FEED`,
   HTTPS); download with curl to `~/Library/Caches/Challenger/update`, mount hidden, check sha256, version and that the
   app satisfies the running app's designated requirement (same certificate), swap via `.Challenger-update.app`, unmount,
@@ -93,8 +129,14 @@ Every release goes to GitHub **and** to the update server (installed copies only
   limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 …
   (`r` before a point = right-click), `CHALLENGER_SHOT_PRESS="down;shift+down;…"` presses keys every 5 frames from frame 80
   (down, up, home, end, enter), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,
+  `CHALLENGER_SHOT_IMAGE=path` opens a disk image in Challenger at frame 10 (`CHALLENGER_SHOT_IMAGE_PASS` = its password;
+  `CHALLENGER_SHOT_IMAGE_WRITE=1` opens it to write after a backup, `=ask` shows "Schreiben erlauben" at frame 120),
+  `CHALLENGER_SHOT_DEVICES` opens the "Laufwerk mit Challenger lesen" picker (list after ~200 frames; test a device with
+  `hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount <img>`, it belongs to the user, so no authopen),
+  `CHALLENGER_AUTHOPEN=<program>` replaces authopen in debug builds; `CHALLENGER_SERVER_TEST_DO` steps also run on such drives,
   `CHALLENGER_SHOT_MENU_ABOUT` chooses the app menu's "About Challenger" item, `CHALLENGER_SHOT_QUIT` quits at frame 60 like
-  "Challenger beenden" (`mac::quit` queues terminate:, called inside a frame winit would panic and abort),
+  "Challenger beenden" (`mac::quit` queues terminate:, called inside a frame winit would panic and abort; only with
+  `--screenshot`, an idle window draws no frames; `on_exit` runs),
   `CHALLENGER_SHOT_DROP="x,y;/path/a|/path/b"` drags the files over x,y from frame 40 and drops them at frame 100 (prints `DROP …`).
   A real drag out of the window cannot be simulated (AppKit follows the real mouse).
   `CHALLENGER_DESKTOP=1` turns the desktop double-click on for one run without

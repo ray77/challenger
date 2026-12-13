@@ -4,7 +4,7 @@
 
 use super::backend::{exists, remove_tree, Backend, Error};
 use super::config::{Auth, Proto, Server};
-use super::conn::{open, Conn, ConnectOpts, Reply, State};
+use super::conn::{open_server, Conn, ConnectOpts, Reply, Source, State};
 use super::{join, transfer};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -38,12 +38,12 @@ fn opts(tag: &str) -> ConnectOpts {
 
 /// Connects to an SSH test server, trusting its key the way the UI does.
 fn ssh_trusted(s: &Server, o: &mut ConnectOpts) -> Box<dyn Backend> {
-    match open(s, &pw(), o) {
+    match open_server(s, &pw(), o) {
         Err(Error::UnknownHost { fingerprint, .. }) => o.accept_key = Some(fingerprint),
         Ok(_) => panic!("unbekannter Server ohne Rückfrage akzeptiert"),
         Err(e) => panic!("{e}"),
     }
-    let b = open(s, &pw(), o).unwrap();
+    let b = open_server(s, &pw(), o).unwrap();
     o.accept_key = None;
     b
 }
@@ -110,7 +110,7 @@ fn live_sftp() {
     let s = server(Proto::Sftp, "CHALLENGER_TEST_SFTP");
     let mut o = opts("sftp");
     // Unknown key: asks; accepted key goes into Challenger's own known_hosts.
-    let fp = match open(&s, &pw(), &o) {
+    let fp = match open_server(&s, &pw(), &o) {
         Err(Error::UnknownHost { fingerprint, key_type, .. }) => {
             assert!(fingerprint.starts_with("SHA256:") && key_type == "ED25519", "{fingerprint} {key_type}");
             fingerprint
@@ -119,17 +119,17 @@ fn live_sftp() {
     };
     // A wrong fingerprint is not enough.
     o.accept_key = Some("SHA256:falsch".into());
-    assert!(matches!(open(&s, &pw(), &o).err(), Some(Error::UnknownHost { .. })));
+    assert!(matches!(open_server(&s, &pw(), &o).err(), Some(Error::UnknownHost { .. })));
     o.accept_key = Some(fp);
-    let mut b = open(&s, &pw(), &o).unwrap();
+    let mut b = open_server(&s, &pw(), &o).unwrap();
     assert_eq!(b.kind(), "SFTP");
     let kh = std::fs::read_to_string(&o.known_hosts).unwrap();
     assert!(kh.contains(&format!("[127.0.0.1]:{}", s.port)), "{kh}");
     // Known now: no question.
     o.accept_key = None;
-    open(&s, &pw(), &o).unwrap();
+    open_server(&s, &pw(), &o).unwrap();
     // Wrong password.
-    assert_eq!(open(&s, "falsch", &o).err(), Some(Error::Auth));
+    assert_eq!(open_server(&s, "falsch", &o).err(), Some(Error::Auth));
     exercise(b.as_mut());
     assert!(b.alive());
 }
@@ -145,14 +145,14 @@ fn live_sftp_changed_key_is_refused() {
     blob.extend_from_slice(&[0, 0, 0, 32]);
     blob.extend_from_slice(&[42u8; 32]);
     std::fs::write(&o.known_hosts, format!("[127.0.0.1]:{} ssh-ed25519 {}\n", s.port, super::base64_nopad(&blob))).unwrap();
-    match open(&s, &pw(), &o).err() {
+    match open_server(&s, &pw(), &o).err() {
         Some(Error::HostKeyChanged { fingerprint, .. }) => assert!(fingerprint.starts_with("SHA256:")),
         other => panic!("{other:?}"),
     }
     // Accepting the new fingerprint does not override a changed key.
     let mut o2 = o.clone();
     o2.accept_key = Some("x".into());
-    assert!(matches!(open(&s, &pw(), &o2).err(), Some(Error::HostKeyChanged { .. })));
+    assert!(matches!(open_server(&s, &pw(), &o2).err(), Some(Error::HostKeyChanged { .. })));
 }
 
 #[test]
@@ -181,8 +181,8 @@ fn live_scp_fallback() {
 fn live_ftp() {
     let s = server(Proto::Ftp, "CHALLENGER_TEST_FTP");
     let o = opts("ftp");
-    assert_eq!(open(&s, "falsch", &o).err(), Some(Error::Auth));
-    let mut b = open(&s, &pw(), &o).unwrap();
+    assert_eq!(open_server(&s, "falsch", &o).err(), Some(Error::Auth));
+    let mut b = open_server(&s, &pw(), &o).unwrap();
     assert_eq!(b.kind(), "FTP");
     exercise(b.as_mut());
     assert!(b.alive());
@@ -194,7 +194,7 @@ fn live_ftps_rejects_untrusted_certificate() {
     // The test server has a self-signed certificate: macOS does not trust it,
     // so the connection must fail instead of silently going unencrypted.
     let s = server(Proto::Ftps, "CHALLENGER_TEST_FTPS");
-    match open(&s, &pw(), &opts("ftps")).err() {
+    match open_server(&s, &pw(), &opts("ftps")).err() {
         Some(Error::Tls(msg)) => assert!(!msg.is_empty()),
         other => panic!("{other:?}"),
     }
@@ -208,7 +208,7 @@ fn live_worker_and_transfers() {
     drop(ssh_trusted(&s, &mut o));
     let mut c = Conn::start(7, s.clone(), pw(), o.clone());
     let home = match c.wait() {
-        Some(Reply::Connected { kind: "SFTP", home }) => home,
+        Some(Reply::Connected { kind: "SFTP", home, .. }) => home,
         other => panic!("{other:?}"),
     };
     assert!(matches!(c.state, State::Ready { .. }));
@@ -230,7 +230,7 @@ fn live_worker_and_transfers() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     for expected in ["Ordner", "Ordner - Kopie"] {
-        let j = transfer::start(7, s.clone(), pw(), o.clone(), transfer::Kind::Upload { items: vec![local.join("Ordner")], dest: dest.clone(), cut: false });
+        let j = transfer::start(7, Source::server(s.clone(), pw(), o.clone()), transfer::Kind::Upload { items: vec![local.join("Ordner")], dest: dest.clone(), cut: false });
         let p = wait(&j);
         assert_eq!(p.error, None);
         assert_eq!((p.files_total, p.files_done, p.done, p.total), (2, 2, 70_004, 70_004));
@@ -249,13 +249,13 @@ fn live_worker_and_transfers() {
     // Download it again and compare.
     let down = scratch("down");
     let item = transfer::RemoteItem { path: join(&dest, "Ordner"), is_dir: true, is_link: false, size: 0 };
-    let j = transfer::start(7, s.clone(), pw(), o.clone(), transfer::Kind::Download { items: vec![item.clone()], dest: down.clone(), cut: false, open_after: false });
+    let j = transfer::start(7, Source::server(s.clone(), pw(), o.clone()), transfer::Kind::Download { items: vec![item.clone()], dest: down.clone(), cut: false, open_after: false });
     let p = wait(&j);
     assert_eq!(p.error, None);
     assert_eq!(std::fs::read(down.join("Ordner/tief/zwei.bin")).unwrap(), pattern(70_000));
     assert_eq!(std::fs::read(down.join("Ordner/eins.txt")).unwrap(), b"eins");
     // Second download of the same folder: "Ordner - Kopie".
-    let p = wait(&transfer::start(7, s.clone(), pw(), o.clone(), transfer::Kind::Download { items: vec![item], dest: down.clone(), cut: true, open_after: false }));
+    let p = wait(&transfer::start(7, Source::server(s.clone(), pw(), o.clone()), transfer::Kind::Download { items: vec![item], dest: down.clone(), cut: true, open_after: false }));
     assert_eq!(p.error, None);
     assert!(down.join("Ordner - Kopie/tief/zwei.bin").exists());
     // cut = true: the server copy is gone.
@@ -271,7 +271,7 @@ fn live_worker_and_transfers() {
     // Cancelling a transfer removes the half-written file.
     let big = scratch("big");
     std::fs::write(big.join("gross.bin"), pattern(8_000_000)).unwrap();
-    let j = transfer::start(7, s.clone(), pw(), o.clone(), transfer::Kind::Upload { items: vec![big.join("gross.bin")], dest: dest.clone(), cut: false });
+    let j = transfer::start(7, Source::server(s.clone(), pw(), o.clone()), transfer::Kind::Upload { items: vec![big.join("gross.bin")], dest: dest.clone(), cut: false });
     j.cancel();
     let p = wait(&j);
     assert_eq!(p.error.as_deref(), Some(Error::Cancelled.to_string().as_str()));
@@ -323,7 +323,7 @@ fn live_scp_transfer_tree() {
     std::fs::write(local.join("Fotos/eins.jpg"), pattern(300_000)).unwrap();
     std::fs::write(local.join("Fotos/zwei.jpg"), pattern(120_000)).unwrap();
     std::fs::write(local.join("Fotos/tief/drei.txt"), b"drei").unwrap();
-    let j = transfer::start(1, s.clone(), pw(), o.clone(), transfer::Kind::Upload { items: vec![local.join("Fotos")], dest: dest.clone(), cut: false });
+    let j = transfer::start(1, Source::server(s.clone(), pw(), o.clone()), transfer::Kind::Upload { items: vec![local.join("Fotos")], dest: dest.clone(), cut: false });
     let p = loop {
         let p = j.snapshot();
         if p.finished {
@@ -357,12 +357,12 @@ fn key_server(var: &str, key: &str) -> Server {
 /// Trusts the host key (asked before the login), then logs in.
 fn key_open(s: &Server, secret: &str, o: &mut ConnectOpts) -> Result<Box<dyn Backend>, Error> {
     if o.accept_key.is_none() {
-        match open(s, secret, o) {
+        match open_server(s, secret, o) {
             Err(Error::UnknownHost { fingerprint, .. }) => o.accept_key = Some(fingerprint),
             other => return other,
         }
     }
-    open(s, secret, o)
+    open_server(s, secret, o)
 }
 
 fn key_err(r: Result<Box<dyn Backend>, Error>) -> String {
@@ -477,7 +477,7 @@ fn live_scp_key_worker_and_transfer() {
     assert!(matches!(c.state, State::Ready { .. }));
     let local = scratch("scpkey-up");
     std::fs::write(local.join("schluessel.txt"), b"per Schluessel").unwrap();
-    let j = transfer::start(7, s.clone(), pass, o, transfer::Kind::Upload { items: vec![local.join("schluessel.txt")], dest: home.clone(), cut: false });
+    let j = transfer::start(7, Source::server(s.clone(), pass, o), transfer::Kind::Upload { items: vec![local.join("schluessel.txt")], dest: home.clone(), cut: false });
     let p = loop {
         let p = j.snapshot();
         if p.finished {

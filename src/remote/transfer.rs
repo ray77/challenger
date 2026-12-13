@@ -2,8 +2,7 @@
 //! responsive. Progress and cancelling follow `compress::Job`.
 
 use super::backend::{Backend, Error};
-use super::conn::{open, ConnectOpts};
-use super::config::Server;
+use super::conn::{open, Source};
 use crate::i18n::tf;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -60,7 +59,7 @@ impl Job {
     }
 }
 
-pub fn start(conn: u32, server: Server, password: String, opts: ConnectOpts, kind: Kind) -> Job {
+pub fn start(conn: u32, source: Source, kind: Kind) -> Job {
     let state = Arc::new(Mutex::new(Progress::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let upload = matches!(kind, Kind::Upload { .. });
@@ -69,7 +68,7 @@ pub fn start(conn: u32, server: Server, password: String, opts: ConnectOpts, kin
     std::thread::Builder::new()
         .name("transfer".into())
         .spawn(move || {
-            let r = open(&server, &password, &opts).and_then(|mut b| run(b.as_mut(), kind, &st, &c));
+            let r = open(&source).and_then(|mut b| run(b.as_mut(), kind, &st, &c));
             let mut p = st.lock().unwrap();
             if let Err(e) = r {
                 p.error = Some(e.to_string());

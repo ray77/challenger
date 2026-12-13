@@ -70,13 +70,27 @@ pub enum Val {
 }
 
 impl Val {
-    fn get(&self, key: &str) -> Option<&Val> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Val> {
         match self {
             Val::Map(m) => m.get(key),
             _ => None,
         }
     }
-    fn num(&self) -> Option<f64> {
+    /// The string under `key`, "" if there is none.
+    pub(crate) fn str(&self, key: &str) -> &str {
+        match self.get(key) {
+            Some(Val::Str(s)) => s,
+            _ => "",
+        }
+    }
+    /// The items of a list, none for anything else.
+    pub(crate) fn list(&self) -> &[Val] {
+        match self {
+            Val::List(l) => l,
+            _ => &[],
+        }
+    }
+    pub(crate) fn num(&self) -> Option<f64> {
         match self {
             Val::Num(n) => Some(*n),
             Val::Bool(b) => Some(*b as u8 as f64),
@@ -196,6 +210,18 @@ fn open(path: &Path, max_px: usize, details: bool) -> Option<(Preview, Option<Im
         };
         Some((Preview { w, h, rgba, alpha }, props.map(|p| describe(&p, frames))))
     }
+}
+
+/// A property list (XML or binary; also diskutil's `-plist` output) as `Val`.
+pub fn plist(data: &[u8]) -> Option<Val> {
+    let data = core_foundation::data::CFData::from_buffer(data);
+    let (p, _) = core_foundation::propertylist::create_with_data(data, 0).ok()?;
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: from a "Create" function: this is the one reference, released on drop.
+    let v = unsafe { CFType::wrap_under_create_rule(p as CFTypeRef) };
+    Some(to_val(&v))
 }
 
 /// CoreFoundation property value → `Val`.

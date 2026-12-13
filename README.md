@@ -60,6 +60,19 @@ don't need this again.
   folders: open, copy / paste in both directions, drag in from Finder, new folder, rename, delete. Unknown SSH host keys are
   shown for confirmation; changed keys are refused
 
+**Disk images and Linux drives** (built in with [fstool](https://github.com/KarpelesLab/fstool), no macFUSE)
+- Open disk images macOS cannot mount – `.img`, `.qcow2`, `.vmdk`, `.vhdx`, `.vhd`, LUKS-encrypted images and more – with
+  ext4, btrfs, XFS, NTFS, exFAT, FAT, HFS+, APFS, ISO 9660, UDF, SquashFS and other filesystems: double-click (or
+  "Open in Challenger") shows each readable partition as a drive under "This Computer", like a mounted DMG; eject
+  closes it. Browse, open, copy out and drag out files as from any drive. Drives are read-only at first
+- Write to Amiga floppies (`.adf`) and to images with FAT, NTFS or ext2/3/4: "Allow Writing …" in the drive's context
+  menu opens the image again for writing. Then drop or paste files into it, create folders, rename and delete. Before
+  that Challenger puts a backup of the image in its cache (the last 5 per image, "Show Backups"); each change is
+  written to the image right away, and small images are checked after every change (FAT, ext). The image must not be
+  open in another program (e.g. an emulator) meanwhile
+- Read drives macOS leaves unmounted, e.g. an ext4 USB disk from Linux: "Read drive with Challenger …" under "This
+  Computer" lists them; macOS asks for an administrator password (Apple's `authopen`), Challenger never runs as root
+
 **macOS**
 - Optional: double-clicking a folder on the desktop opens it in Challenger instead of Finder (needs Accessibility; hold Option for Finder), and "Show in Finder" in other programs and in the Dock can open Challenger (macOS integration dialog; not for Challenger's own Dock icon, macOS sends nothing there)
 - Optional: start at login without a window, as after clicking the close button; the Dock icon opens it (macOS integration dialog, installed app only)

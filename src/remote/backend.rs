@@ -74,6 +74,10 @@ pub trait Backend: Send {
     fn upload(&mut self, input: &mut dyn Read, size: u64, remote: &str, progress: Progress) -> Result<()>;
     /// Cheap check that the connection still works.
     fn alive(&mut self) -> bool;
+    /// Bytes in all and free, where known (image volumes).
+    fn space(&mut self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Copies in 64 KB pieces and reports progress.

@@ -1,9 +1,13 @@
-//! One open server connection: a worker thread owns the protocol session and
+//! One open connection: a worker thread owns the protocol session and
 //! answers requests (list, new folder, rename, delete) through channels.
 //! A lost connection is re-established once before a request fails.
+//!
+//! A connection reads from a server or from a volume of a disk image
+//! (`Source`); an image is shown as a drive, not as a server.
 
 use super::backend::{remove_tree, Backend, Error, RemoteEntry, Result};
 use super::config::{Proto, Server};
+use super::image::{ImageBackend, ImageSpec, Volume};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -21,8 +25,37 @@ pub struct ConnectOpts {
     pub agent_sock: Option<PathBuf>,
 }
 
-/// Opens a new protocol session (also used by transfer jobs).
-pub fn open(s: &Server, password: &str, o: &ConnectOpts) -> Result<Box<dyn Backend>> {
+/// What a connection reads from.
+#[derive(Clone)]
+pub enum Source {
+    Server {
+        server: Server,
+        /// Kept in memory only, for transfer connections and reconnects.
+        password: String,
+        opts: ConnectOpts,
+    },
+    /// A volume of a disk image, read-only, shown as a drive.
+    Image { spec: ImageSpec, volume: Volume },
+}
+
+impl Source {
+    pub fn server(server: Server, password: String, opts: ConnectOpts) -> Source {
+        Source::Server { server, password, opts }
+    }
+}
+
+/// Opens a new session (also used by transfer jobs).
+pub fn open(src: &Source) -> Result<Box<dyn Backend>> {
+    match src {
+        Source::Server { server, password, opts } => open_server(server, password, opts),
+        Source::Image { spec, .. } => match ImageBackend::open(spec) {
+            Ok(b) => Ok(Box::new(b)),
+            Err(e) => Err(Error::Other(e.to_string())),
+        },
+    }
+}
+
+pub fn open_server(s: &Server, password: &str, o: &ConnectOpts) -> Result<Box<dyn Backend>> {
     match s.proto {
         Proto::Sftp => {
             let opt = super::ssh::Options {
@@ -48,10 +81,13 @@ pub enum Req {
 
 #[derive(Debug)]
 pub enum Reply {
-    Connected { kind: &'static str, home: String },
+    Connected { kind: &'static str, home: String, space: Option<(u64, u64)> },
     Failed(Error),
     Listed { token: u64, dir: String, result: Result<Vec<RemoteEntry>> },
     Done { token: u64, result: Result<()> },
+    /// Bytes in all and free of a drive, after a listing (changes on a
+    /// writable image).
+    Space(Option<(u64, u64)>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,11 +99,10 @@ pub enum State {
 
 pub struct Conn {
     pub id: u32,
-    pub server: Server,
-    /// Kept in memory only, for transfer connections and reconnects.
-    pub password: String,
-    pub opts: ConnectOpts,
+    pub source: Source,
     pub state: State,
+    /// Bytes in all and free (image drives).
+    pub space: Option<(u64, u64)>,
     tx: Option<Sender<Req>>,
     rx: Receiver<Reply>,
     next_token: u64,
@@ -75,14 +110,67 @@ pub struct Conn {
 
 impl Conn {
     pub fn start(id: u32, server: Server, password: String, opts: ConnectOpts) -> Conn {
+        Conn::open(id, Source::server(server, password, opts))
+    }
+
+    pub fn open(id: u32, source: Source) -> Conn {
         let (tx, req_rx) = channel::<Req>();
         let (reply_tx, rx) = channel::<Reply>();
-        let (s, p, o) = (server.clone(), password.clone(), opts.clone());
+        let src = source.clone();
         std::thread::Builder::new()
-            .name(format!("server-{id}"))
-            .spawn(move || worker(s, p, o, req_rx, reply_tx))
+            .name(format!("conn-{id}"))
+            .spawn(move || worker(src, req_rx, reply_tx))
             .expect("thread");
-        Conn { id, server, password, opts, state: State::Connecting, tx: Some(tx), rx, next_token: 1 }
+        Conn { id, source, state: State::Connecting, space: None, tx: Some(tx), rx, next_token: 1 }
+    }
+
+    pub fn server(&self) -> Option<&Server> {
+        match &self.source {
+            Source::Server { server, .. } => Some(server),
+            Source::Image { .. } => None,
+        }
+    }
+
+    /// An image volume: shown as a drive under "Dieser Rechner".
+    pub fn is_drive(&self) -> bool {
+        matches!(self.source, Source::Image { .. })
+    }
+
+    /// Nothing can be changed: image volumes, unless the image was opened to
+    /// write and the volume's filesystem is one Challenger writes.
+    pub fn read_only(&self) -> bool {
+        match &self.source {
+            Source::Image { spec, volume } => !(spec.writable() && super::image::writable_kind(&volume.kind)),
+            Source::Server { .. } => false,
+        }
+    }
+
+    /// Name in the navigation pane, tabs and messages.
+    pub fn title(&self) -> String {
+        match &self.source {
+            Source::Server { server, .. } => server.title(),
+            Source::Image { spec, volume } => match (&volume.label, volume.partition) {
+                (Some(l), _) => l.clone(),
+                (None, Some(i)) => format!("{} ({})", spec.origin.name(), i + 1),
+                (None, None) => spec.origin.name(),
+            },
+        }
+    }
+
+    /// "sftp://user@host" before a path ("Adresse kopieren"); empty for drives.
+    pub fn url(&self) -> String {
+        match &self.source {
+            Source::Server { server, .. } => server.url(),
+            Source::Image { .. } => String::new(),
+        }
+    }
+
+    /// The start folder set for the server ("" = its home).
+    pub fn start_dir(&self) -> &str {
+        match &self.source {
+            Source::Server { server, .. } => server.start_dir.trim(),
+            Source::Image { .. } => "",
+        }
     }
 
     fn send(&mut self, make: impl FnOnce(u64) -> Req) -> u64 {
@@ -115,7 +203,10 @@ impl Conn {
         let mut out = vec![];
         while let Ok(r) = self.rx.try_recv() {
             match &r {
-                Reply::Connected { kind, home } => self.state = State::Ready { kind, home: home.clone() },
+                Reply::Connected { kind, home, space } => {
+                    self.state = State::Ready { kind, home: home.clone() };
+                    self.space = *space;
+                }
                 Reply::Failed(e) => self.state = State::Failed(e.clone()),
                 _ => {}
             }
@@ -129,7 +220,10 @@ impl Conn {
     pub fn wait(&mut self) -> Option<Reply> {
         let r = self.rx.recv().ok()?;
         match &r {
-            Reply::Connected { kind, home } => self.state = State::Ready { kind, home: home.clone() },
+            Reply::Connected { kind, home, space } => {
+                self.state = State::Ready { kind, home: home.clone() };
+                self.space = *space;
+            }
             Reply::Failed(e) => self.state = State::Failed(e.clone()),
             _ => {}
         }
@@ -176,9 +270,9 @@ fn failed(r: &Reply) -> Option<&Error> {
     }
 }
 
-fn worker(server: Server, password: String, opts: ConnectOpts, rx: Receiver<Req>, tx: Sender<Reply>) {
+fn worker(source: Source, rx: Receiver<Req>, tx: Sender<Reply>) {
     let wake = crate::mac::wake_ui;
-    let mut b = match open(&server, &password, &opts) {
+    let mut b = match open(&source) {
         Ok(b) => b,
         Err(e) => {
             let _ = tx.send(Reply::Failed(e));
@@ -187,13 +281,13 @@ fn worker(server: Server, password: String, opts: ConnectOpts, rx: Receiver<Req>
         }
     };
     let home = b.home().unwrap_or_else(|_| "/".into());
-    let _ = tx.send(Reply::Connected { kind: b.kind(), home });
+    let _ = tx.send(Reply::Connected { kind: b.kind(), home, space: b.space() });
     wake();
     for req in rx {
         let mut reply = handle(b.as_mut(), &req);
         // Connection gone (server timeout, network change): reconnect once and retry.
         if failed(&reply).is_some_and(|e| !matches!(e, Error::Auth | Error::Cancelled)) && !b.alive() {
-            match open(&server, &password, &opts) {
+            match open(&source) {
                 Ok(nb) => {
                     b = nb;
                     reply = handle(b.as_mut(), &req);
@@ -206,7 +300,11 @@ fn worker(server: Server, password: String, opts: ConnectOpts, rx: Receiver<Req>
                 }
             }
         }
+        let listed = matches!(reply, Reply::Listed { .. });
         if tx.send(reply).is_err() {
+            break;
+        }
+        if listed && matches!(source, Source::Image { .. }) && tx.send(Reply::Space(b.space())).is_err() {
             break;
         }
         wake();

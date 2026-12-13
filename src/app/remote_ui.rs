@@ -9,7 +9,7 @@ use crate::remote::{
     self,
     backend::{Error as RemoteError, RemoteEntry},
     config::{self, Auth, Proto, Server},
-    conn::{Conn, ConnectOpts, Reply, State},
+    conn::{Conn, ConnectOpts, Reply, Source, State},
     keychain, keys,
     transfer::{self, Kind as TransferKind, RemoteItem},
 };
@@ -86,15 +86,23 @@ fn remote_entry(conn: u32, dir: &str, e: RemoteEntry) -> Entry {
 
 /// Where a server file is put for opening: a folder per server and server folder,
 /// so equal names from different folders don't overwrite each other.
-fn open_cache_dir(s: &Server, remote_path: &str) -> PathBuf {
+fn open_cache_dir(c: &Conn, remote_path: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let clean = |v: &str| v.chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect::<String>();
+    let key = match &c.source {
+        Source::Server { server: s, .. } => format!("{}_{}_{}", s.user, s.host.trim(), s.port),
+        Source::Image { spec, .. } => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (spec.origin.path(), spec.partition).hash(&mut h);
+            format!("image_{}_{:08x}", spec.origin.name(), h.finish() as u32)
+        }
+    };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     remote::parent(remote_path).unwrap_or_default().hash(&mut h);
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("Challenger/remote")
-        .join(clean(&format!("{}_{}_{}", s.user, s.host.trim(), s.port)))
+        .join(clean(&key))
         .join(format!("{:016x}", h.finish()))
 }
 
@@ -117,16 +125,21 @@ impl ChallengerApp {
         self.conns.iter_mut().find(|c| c.id == id)
     }
 
-    fn remote_loc(&self, id: u32, path: String) -> Option<Loc> {
+    pub(super) fn remote_loc(&self, id: u32, path: String) -> Option<Loc> {
         let c = self.conn(id)?;
-        Some(Loc::Remote { conn: id, server: c.server.title(), path })
+        let kind = match &c.source {
+            Source::Server { .. } => RemoteKind::Server,
+            Source::Image { spec, .. } if spec.origin.is_file() => RemoteKind::Image,
+            Source::Image { .. } => RemoteKind::Device,
+        };
+        Some(Loc::Remote { conn: id, server: c.title(), path, kind })
     }
 
     /// The folder a connection opens with: its start folder or the server's home.
     fn conn_start(&self, id: u32) -> Option<String> {
         let c = self.conn(id)?;
         let State::Ready { home, .. } = &c.state else { return None };
-        let start = c.server.start_dir.trim();
+        let start = c.start_dir();
         Some(if start.is_empty() {
             home.clone()
         } else if start.starts_with('/') {
@@ -139,7 +152,7 @@ impl ChallengerApp {
     /// "sftp://user@host/path" for "Pfad kopieren".
     pub(super) fn remote_url(&self, conn: u32, path: &str) -> String {
         match self.conn(conn) {
-            Some(c) => format!("{}{}", c.server.url(), path),
+            Some(c) => format!("{}{}", c.url(), path),
             None => path.to_string(),
         }
     }
@@ -185,10 +198,11 @@ impl ChallengerApp {
         }
         match self.conns.iter_mut().find(|c| c.id == conn) {
             Some(c) if matches!(c.state, State::Ready { .. }) => tab.loading = Some(c.list(&path)),
-            _ => {
+            other => {
+                let drive = other.is_some_and(|c| c.is_drive());
                 tab.entries.clear();
                 tab.loading = None;
-                tab.error = Some(t("Die Verbindung zum Server besteht nicht mehr.").into());
+                tab.error = Some(if drive { t("Das Laufwerk ist nicht mehr lesbar.") } else { t("Die Verbindung zum Server besteht nicht mehr.") }.into());
             }
         }
     }
@@ -207,23 +221,38 @@ impl ChallengerApp {
                 Reply::Failed(e) => self.on_connect_failed(id, e),
                 Reply::Listed { token, dir, result } => self.on_listed(id, token, &dir, result),
                 Reply::Done { token, result } => self.on_done(id, token, result),
+                Reply::Space(space) => {
+                    if let Some(c) = self.conns.iter_mut().find(|c| c.id == id) {
+                        c.space = space;
+                    }
+                }
             }
         }
     }
 
     fn on_connected(&mut self, id: u32, home: String) {
-        let Some(server) = self.conn(id).map(|c| c.server.clone()) else { return };
+        let Some((drive, server)) = self.conn(id).map(|c| (c.is_drive(), c.server().cloned())) else { return };
+        // A drive opens in the tab only if it was asked for (an image with
+        // several partitions shows the first one).
+        if drive && self.drive_to_show.take_if(|d| *d == id).is_none() {
+            return;
+        }
         let mut open_path = None;
-        if let Some(m) = self.server_mgr.take_if(|m| m.connecting == Some(id)) {
-            if m.save_pw && !m.password.is_empty() {
-                if let Err(e) = keychain::set(&server, &m.password) {
-                    self.error = Some(keychain_error(&server, &e));
+        if let Some(server) = server {
+            if let Some(m) = self.server_mgr.take_if(|m| m.connecting == Some(id)) {
+                if m.save_pw && !m.password.is_empty() {
+                    if let Err(e) = keychain::set(&server, &m.password) {
+                        self.error = Some(keychain_error(&server, &e));
+                    }
+                } else if !m.save_pw {
+                    keychain::delete(&server);
                 }
-            } else if !m.save_pw {
-                keychain::delete(&server);
+                open_path = m.open_path.filter(|p| !p.is_empty());
+                self.remember_server(&server);
             }
-            open_path = m.open_path.filter(|p| !p.is_empty());
-            self.remember_server(&server);
+        }
+        if drive {
+            open_path = self.drive_path.take();
         }
         let path = open_path.or_else(|| self.conn_start(id)).unwrap_or(home);
         if let Some(loc) = self.remote_loc(id, path) {
@@ -232,7 +261,8 @@ impl ChallengerApp {
     }
 
     fn on_connect_failed(&mut self, id: u32, e: RemoteError) {
-        let title = self.conn(id).map(|c| c.server.title()).unwrap_or_default();
+        let title = self.conn(id).map(|c| c.title()).unwrap_or_default();
+        let drive = self.conn(id).is_some_and(|c| c.is_drive());
         self.conns.retain(|c| c.id != id);
         if let Some(m) = self.server_mgr.as_mut().filter(|m| m.connecting == Some(id)) {
             m.connecting = None;
@@ -246,6 +276,8 @@ impl ChallengerApp {
                 }
                 other => m.error = Some(other.to_string()),
             }
+        } else if drive {
+            self.error = Some(tf("\"{}\" konnte nicht geöffnet werden: {}", &[&title, &e]));
         } else if !matches!(e, RemoteError::Cancelled) {
             self.error = Some(tf("Verbindung zu \"{}\" fehlgeschlagen.\n{}", &[&title, &e]));
         }
@@ -339,7 +371,7 @@ impl ChallengerApp {
             return true;
         }
         let Some(c) = self.conn(conn) else { return true };
-        let dest = open_cache_dir(&c.server, &rpath);
+        let dest = open_cache_dir(c, &rpath);
         if let Err(err) = std::fs::create_dir_all(&dest) {
             self.error = Some(tf("\"{}\" konnte nicht geöffnet werden: {}", &[&e.name, &err]));
             return true;
@@ -363,7 +395,7 @@ impl ChallengerApp {
             self.error = Some(t("Die Verbindung zum Server besteht nicht mehr.").into());
             return;
         };
-        let job = transfer::start(conn, c.server.clone(), c.password.clone(), c.opts.clone(), kind);
+        let job = transfer::start(conn, c.source.clone(), kind);
         self.transfers.push(job);
     }
 
@@ -469,7 +501,7 @@ impl ChallengerApp {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_upload")));
         p.rect_filled(content.shrink(6.0), CornerRadius::same(8), ACCENT.gamma_multiply(0.18));
         p.rect_stroke(content.shrink(6.0), CornerRadius::same(8), Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
-        let server = self.conn(conn).map(|c| c.server.title()).unwrap_or_default();
+        let server = self.conn(conn).map(|c| c.title()).unwrap_or_default();
         p.text(content.center(), Align2::CENTER_CENTER, tf("Zum Hochladen auf \"{}\" loslassen", &[&server]), FontId::proportional(16.0), c_text());
     }
 
@@ -524,7 +556,8 @@ impl ChallengerApp {
         let rows: Vec<(u32, String, bool, String)> = self
             .conns
             .iter()
-            .map(|c| (c.id, c.server.title(), matches!(c.state, State::Ready { .. }), c.server.url()))
+            .filter(|c| !c.is_drive())
+            .map(|c| (c.id, c.title(), matches!(c.state, State::Ready { .. }), c.url()))
             .collect();
         for (id, title, ready, url) in rows {
             let selected = matches!(cur, Loc::Remote { conn, .. } if *conn == id);
@@ -574,6 +607,8 @@ impl ChallengerApp {
     // ------------------------------------------------------------ context menu
 
     pub(super) fn remote_item_menu(&mut self, resp: &egui::Response, path: &Path, is_dir: bool) {
+        // Image drives: read-only, no address.
+        let ro = self.read_only_here();
         resp.context_menu(|ui| {
             ui.set_min_width(220.0);
             if ui.button(egui::RichText::new(t("Öffnen")).strong()).clicked() {
@@ -587,7 +622,7 @@ impl ChallengerApp {
                 }
             }
             ui.separator();
-            if ui.add(egui::Button::new(t("Ausschneiden")).shortcut_text("⌘-X")).clicked() {
+            if ui.add_enabled(!ro, egui::Button::new(t("Ausschneiden")).shortcut_text("⌘-X")).clicked() {
                 self.pending.push(Action::Cut);
                 ui.close();
             }
@@ -595,18 +630,21 @@ impl ChallengerApp {
                 self.pending.push(Action::Copy);
                 ui.close();
             }
-            if ui.button(t("Adresse kopieren")).clicked() {
+            if ui.button(if ro { t("Pfad kopieren") } else { t("Adresse kopieren") }).clicked() {
                 if let Some((conn, p)) = remote::split_vpath(path) {
                     ui.ctx().copy_text(self.remote_url(conn, &p));
                 }
                 ui.close();
             }
-            if is_dir && ui.add_enabled(self.can_paste(), egui::Button::new(t("Einfügen")).shortcut_text("⌘-V")).clicked() {
+            if is_dir && ui.add_enabled(!ro && self.can_paste(), egui::Button::new(t("Einfügen")).shortcut_text("⌘-V")).clicked() {
                 if let Some((conn, p)) = remote::split_vpath(path) {
                     self.clip_from_pasteboard();
                     self.remote_paste(conn, p);
                 }
                 ui.close();
+            }
+            if ro {
+                return;
             }
             ui.separator();
             ui.menu_button(t("Neu"), |ui| {
@@ -674,7 +712,7 @@ impl ChallengerApp {
                     if n > 0 {
                         ui.separator();
                     }
-                    let server = self.conn(j.conn).map(|c| c.server.title()).unwrap_or_default();
+                    let server = self.conn(j.conn).map(|c| c.title()).unwrap_or_default();
                     let what = if j.upload { tf("Hochladen auf \"{}\"", &[&server]) } else { tf("Herunterladen von \"{}\"", &[&server]) };
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
@@ -773,7 +811,7 @@ impl ChallengerApp {
     pub(super) fn open_server_url(&mut self, url: &str) -> bool {
         let Some((server, path)) = config::from_url(url) else { return false };
         // Already connected: just go there.
-        if let Some(id) = self.conns.iter().find(|c| config::same(&c.server, &server) && matches!(c.state, State::Ready { .. })).map(|c| c.id) {
+        if let Some(id) = self.conns.iter().find(|c| c.server().is_some_and(|s| config::same(s, &server)) && matches!(c.state, State::Ready { .. })).map(|c| c.id) {
             let path = if path.is_empty() { self.conn_start(id).unwrap_or_else(|| "/".into()) } else { path };
             if let Some(loc) = self.remote_loc(id, path) {
                 self.pending.push(Action::Navigate(loc));
@@ -912,7 +950,7 @@ impl ChallengerApp {
         let Some(m) = self.server_mgr.as_ref() else { return };
         let form = m.form.clone();
         // Already connected to it: show that connection.
-        if let Some(id) = self.conns.iter().find(|c| config::same(&c.server, &form) && matches!(c.state, State::Ready { .. })).map(|c| c.id) {
+        if let Some(id) = self.conns.iter().find(|c| c.server().is_some_and(|s| config::same(s, &form)) && matches!(c.state, State::Ready { .. })).map(|c| c.id) {
             let path = m.open_path.clone().or_else(|| self.conn_start(id)).unwrap_or_else(|| "/".into());
             self.server_mgr = None;
             if let Some(loc) = self.remote_loc(id, path) {
@@ -1215,9 +1253,14 @@ impl ChallengerApp {
         static DONE: AtomicBool = AtomicBool::new(false);
         static STEP: AtomicUsize = AtomicUsize::new(0);
         static IDLE: AtomicU32 = AtomicU32::new(0);
-        let Ok(url) = std::env::var("CHALLENGER_SERVER_TEST") else { return };
+        // The steps (CHALLENGER_SERVER_TEST_DO) also run on a drive opened with
+        // CHALLENGER_SHOT_IMAGE or picked after CHALLENGER_SHOT_DEVICES.
+        let url = std::env::var("CHALLENGER_SERVER_TEST").ok();
+        if url.is_none() && std::env::var_os("CHALLENGER_SHOT_IMAGE").is_none() && std::env::var_os("CHALLENGER_SHOT_DEVICES").is_none() {
+            return;
+        }
         let connect = std::env::var("CHALLENGER_SERVER_TEST_CONNECT").ok();
-        if !DONE.swap(true, Relaxed) {
+        if let Some(url) = url.filter(|_| !DONE.swap(true, Relaxed)) {
             self.open_server_url(&url);
             if let Some(m) = self.server_mgr.as_mut() {
                 m.password = std::env::var("CHALLENGER_SERVER_TEST_PASS").unwrap_or_default();

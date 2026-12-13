@@ -12,6 +12,7 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod image_ui;
 mod picture;
 mod remote_ui;
 mod update_ui;
@@ -73,8 +74,19 @@ pub enum Loc {
     Home,
     ThisPc,
     Dir(PathBuf),
-    /// A folder on a server: connection, its display name, POSIX path.
-    Remote { conn: u32, server: String, path: String },
+    /// A folder on a server or on a drive read by Challenger (image or
+    /// device): connection, its display name, POSIX path.
+    Remote { conn: u32, server: String, path: String, kind: RemoteKind },
+}
+
+/// What a `Loc::Remote` is on: a server, or a drive under "Dieser Rechner".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RemoteKind {
+    Server,
+    /// A disk image file opened in Challenger.
+    Image,
+    /// A drive macOS did not mount, read by Challenger.
+    Device,
 }
 
 impl Loc {
@@ -393,6 +405,8 @@ enum Action {
     NavigateNewTab(Loc),
     /// Show these items selected in their folder ("Show in Finder"); bool = may reuse the current tab.
     Reveal(Vec<PathBuf>, bool),
+    /// Opens a disk image as a drive in Challenger ("In Challenger einbinden").
+    MountImage(PathBuf),
     Open(PathBuf),
     /// Open with the default program, even archives (which "Open" unpacks).
     OpenWithApp(PathBuf),
@@ -533,6 +547,17 @@ pub struct ChallengerApp {
     shot_requested: bool,
     /// Open server connections ("Server" in the navigation pane).
     conns: Vec<crate::remote::conn::Conn>,
+    /// Image drive to show in the tab once it is open (see `on_connected`).
+    drive_to_show: Option<u32>,
+    /// The folder to show on that drive (opened again to write or read).
+    drive_path: Option<String>,
+    /// "Schreiben erlauben" question (`image_ui`).
+    write_ask: Option<image_ui::WriteAsk>,
+    /// Images being probed / asking for a password (`image_ui`).
+    mounting: Vec<image_ui::Mounting>,
+    image_pw: Option<image_ui::ImagePassword>,
+    /// "Laufwerk mit Challenger lesen …" (`image_ui`).
+    device_picker: Option<image_ui::DevicePicker>,
     next_conn: u32,
     /// Saved servers (server.txt; passwords in the keychain).
     servers: Vec<crate::remote::config::Server>,
@@ -636,6 +661,12 @@ impl ChallengerApp {
             prefer_cache: false,
             shot_requested: false,
             conns: vec![],
+            drive_to_show: None,
+            drive_path: None,
+            write_ask: None,
+            mounting: vec![],
+            image_pw: None,
+            device_picker: None,
             next_conn: 1,
             servers: crate::remote::config::load(&remote_ui::servers_file()),
             server_mgr: None,
@@ -940,7 +971,7 @@ impl ChallengerApp {
         // Below the items: the open folder itself.
         match &self.tab().loc {
             Loc::Dir(d) => self.drop_zones.push((central, DropDest::Dir(d.clone()))),
-            Loc::Remote { .. } => self.drop_zones.push((central, DropDest::Remote)),
+            Loc::Remote { .. } if !self.read_only_here() => self.drop_zones.push((central, DropDest::Remote)),
             _ => {}
         }
         let pos = self.shot_drop().map(|(p, _)| p).or_else(|| crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y)));
@@ -1086,6 +1117,10 @@ impl ChallengerApp {
         } else if crate::extract::format_of(&path).is_some() {
             // ZIP, 7z, RAR: unpacked right here into a folder of the same name.
             self.start_extract(vec![path]);
+        } else if crate::remote::image::opens_in_challenger(&path.file_name().unwrap_or_default().to_string_lossy()) {
+            // Disk images macOS cannot mount (ext4, qcow2 …): a drive in
+            // Challenger; one Challenger cannot read opens with its app.
+            self.mount_image(path, None, true);
         } else {
             self.open_with_app(path);
         }
@@ -1137,6 +1172,10 @@ impl ChallengerApp {
     }
 
     fn handle(&mut self, act: Action) {
+        // Image drives are read-only (shortcuts and menus land here too).
+        if matches!(act, Action::NewFolder | Action::NewTextFile | Action::Rename | Action::Delete(_) | Action::Paste | Action::Cut) && self.read_only_here() {
+            return;
+        }
         match act {
             Action::Navigate(l) => self.navigate(l),
             Action::NavigateNewTab(l) => {
@@ -1149,6 +1188,7 @@ impl ChallengerApp {
             Action::OpenWithApp(p) => self.open_with_app(p),
             Action::Extract(v) => self.start_extract(v),
             Action::Reveal(items, here) => self.reveal(items, here),
+            Action::MountImage(p) => self.mount_image(p, None, false),
             Action::Back => {
                 let tab = self.tab_mut();
                 if let Some(l) = tab.back.pop() {
@@ -1181,8 +1221,8 @@ impl ChallengerApp {
                     },
                     Loc::ThisPc => Some(Loc::Home),
                     Loc::Home => None,
-                    Loc::Remote { conn, server, path } => {
-                        crate::remote::parent(path).map(|p| Loc::Remote { conn: *conn, server: server.clone(), path: p })
+                    Loc::Remote { conn, server, path, kind } => {
+                        crate::remote::parent(path).map(|p| Loc::Remote { conn: *conn, server: server.clone(), path: p, kind: *kind })
                     }
                 };
                 if let Some(l) = up {
@@ -1913,8 +1953,10 @@ impl ChallengerApp {
         let local = self.tab().loc.path().is_some();
         let remote = self.remote_here().is_some();
         let in_dir = local || remote;
+        // Image drives are read-only.
+        let writable = local || (remote && !self.read_only_here());
         let has_sel = !self.tab().selected.is_empty();
-        let can_paste = in_dir && self.can_paste();
+        let can_paste = writable && self.can_paste();
         let pin_target = self.selected_paths().into_iter().find(|p| p.is_dir()).or_else(|| self.tab().loc.path().map(|p| p.to_path_buf()));
         ribbon_group(ui, t("Zwischenablage"), |ui| {
             let pinned = pin_target.as_ref().map(|p| self.pinned.contains(p)).unwrap_or(false);
@@ -1933,7 +1975,7 @@ impl ChallengerApp {
                 self.pending.push(Action::Paste);
             }
             ui.vertical(|ui| {
-                if small_btn(ui, t("Ausschneiden"), has_sel && in_dir, |p, r| icons::cut(p, r, c_text())).clicked() {
+                if small_btn(ui, t("Ausschneiden"), has_sel && writable, |p, r| icons::cut(p, r, c_text())).clicked() {
                     self.pending.push(Action::Cut);
                 }
                 if small_btn(ui, t("Pfad kopieren"), in_dir, |p, r| icons::rename(p, r, c_text())).clicked() {
@@ -1943,7 +1985,7 @@ impl ChallengerApp {
         });
         ribbon_group(ui, t("Organisieren"), |ui| {
             for (label, cut) in [(t("Verschieben\nnach"), true), (t("Kopieren\nnach"), false)] {
-                let resp = big_btn(ui, label, has_sel && (in_dir || !cut), true, |p, r| {
+                let resp = big_btn(ui, label, has_sel && (writable || !cut), true, |p, r| {
                     // Move: the same item ends up elsewhere (A → A);
                     // copy: a second item appears (A → B).
                     icons::folder(p, r);
@@ -1969,7 +2011,7 @@ impl ChallengerApp {
                     }
                 });
             }
-            let del = big_btn(ui, t("Löschen"), has_sel && in_dir, true, |p, r| icons::trash(p, r, Color32::from_rgb(220, 60, 50)));
+            let del = big_btn(ui, t("Löschen"), has_sel && writable, true, |p, r| icons::trash(p, r, Color32::from_rgb(220, 60, 50)));
             egui::Popup::menu(&del).show(|ui| {
                 ui.set_min_width(220.0);
                 if !remote && menu_item(ui, t("In den Papierkorb verschieben"), t("⌘-Rückschritt"), |p, r| icons::trash(p, r, c_text())) {
@@ -1979,12 +2021,12 @@ impl ChallengerApp {
                     self.pending.push(Action::Delete(true));
                 }
             });
-            if big_btn(ui, t("Umbenennen"), has_sel && in_dir, false, |p, r| icons::rename(p, r, c_text())).clicked() {
+            if big_btn(ui, t("Umbenennen"), has_sel && writable, false, |p, r| icons::rename(p, r, c_text())).clicked() {
                 self.pending.push(Action::Rename);
             }
         });
         ribbon_group(ui, t("Neu"), |ui| {
-            if big_btn(ui, t("Neuer\nOrdner"), in_dir, false, |p, r| {
+            if big_btn(ui, t("Neuer\nOrdner"), writable, false, |p, r| {
                 icons::folder(p, r);
                 // Green "+" badge: something new is created.
                 let c = pos2(r.max.x - r.width() * 0.14, r.max.y - r.height() * 0.18);
@@ -1999,7 +2041,7 @@ impl ChallengerApp {
                 self.pending.push(Action::NewFolder);
             }
             ui.vertical(|ui| {
-                let resp = small_btn(ui, t("Neues Element"), in_dir, |p, r| icons::plus(p, r, ACCENT));
+                let resp = small_btn(ui, t("Neues Element"), writable, |p, r| icons::plus(p, r, ACCENT));
                 egui::Popup::menu(&resp).show(|ui| {
                     if menu_item(ui, t("Ordner"), "", |p, r| icons::folder(p, r)) {
                         self.pending.push(Action::NewFolder);
@@ -2434,6 +2476,17 @@ impl ChallengerApp {
             if resp.clicked() {
                 self.pending.push(Action::Navigate(Loc::ThisPc));
             }
+            resp.context_menu(|ui| {
+                if ui.button(t("Öffnen")).clicked() {
+                    self.pending.push(Action::Navigate(Loc::ThisPc));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(t("Laufwerk mit Challenger lesen …")).clicked() {
+                    self.open_device_picker();
+                    ui.close();
+                }
+            });
             if open {
                 for (name, p) in known_folders() {
                     let selected = cur == Loc::Dir(p.clone());
@@ -2451,6 +2504,7 @@ impl ChallengerApp {
                 for (name, p) in drives {
                     self.tree_node_icon(ui, &p, &name, 1, &cur, true);
                 }
+                self.nav_image_drives(ui, &cur);
             }
             ui.add_space(10.0);
             self.nav_servers(ui, &cur);
@@ -2618,7 +2672,7 @@ impl ChallengerApp {
             let tab = self.tab();
             let count = match tab.loc {
                 Loc::Home => self.pinned.len() + self.home_recent().len(),
-                Loc::ThisPc => known_folders().len() + self.drives.len(),
+                Loc::ThisPc => known_folders().len() + self.drives.len() + self.image_drives().len(),
                 _ => self.visible().len(),
             };
             let mut text = format!("{} {}", count, if count == 1 { t("Element") } else { t("Elemente") });
@@ -2632,7 +2686,11 @@ impl ChallengerApp {
             }
             if let Some((conn, _)) = self.remote_here() {
                 if let Some(c) = self.conns.iter().find(|c| c.id == conn) {
-                    text.push_str(&tf("    Verbunden über {}", &[&c.kind()]));
+                    match &c.source {
+                        crate::remote::conn::Source::Image { volume, .. } if c.read_only() => text.push_str(&tf("    {}, nur lesen", &[&volume.kind])),
+                        crate::remote::conn::Source::Image { volume, .. } => text.push_str(&tf("    {}, beschreibbar", &[&volume.kind])),
+                        _ => text.push_str(&tf("    Verbunden über {}", &[&c.kind()])),
+                    }
                 }
             }
             if let Some(c) = &self.clip {
@@ -2780,6 +2838,10 @@ impl ChallengerApp {
                 self.pending.push(Action::Open(path.to_path_buf()));
                 ui.close();
             }
+            if !is_dir && crate::remote::image::is_image_name(&path.file_name().unwrap_or_default().to_string_lossy()) && ui.button(t("In Challenger einbinden")).clicked() {
+                self.pending.push(Action::MountImage(path.to_path_buf()));
+                ui.close();
+            }
             if is_dir && path.extension().map(|e| e.eq_ignore_ascii_case("app")).unwrap_or(false) && ui.button(t("Paketinhalt anzeigen")).clicked() {
                 self.pending.push(Action::Navigate(Loc::Dir(path.to_path_buf())));
                 ui.close();
@@ -2865,7 +2927,8 @@ impl ChallengerApp {
             self.tab_mut().selected.clear();
             self.commit_rename();
         }
-        let can_paste = self.can_paste();
+        let read_only = self.read_only_here();
+        let can_paste = !read_only && self.can_paste();
         let remote = self.remote_here().is_some();
         resp.context_menu(|ui| {
             ui.set_min_width(220.0);
@@ -2900,18 +2963,20 @@ impl ChallengerApp {
                 self.pending.push(Action::Paste);
                 ui.close();
             }
-            ui.menu_button(t("Neu"), |ui| {
-                if ui.button(t("Ordner")).clicked() {
-                    self.pending.push(Action::NewFolder);
-                    ui.close();
-                }
-                if !remote && ui.button(t("Textdokument")).clicked() {
-                    self.pending.push(Action::NewTextFile);
-                    ui.close();
-                }
+            ui.add_enabled_ui(!read_only, |ui| {
+                ui.menu_button(t("Neu"), |ui| {
+                    if ui.button(t("Ordner")).clicked() {
+                        self.pending.push(Action::NewFolder);
+                        ui.close();
+                    }
+                    if !remote && ui.button(t("Textdokument")).clicked() {
+                        self.pending.push(Action::NewTextFile);
+                        ui.close();
+                    }
+                });
             });
             if remote {
-                if ui.button(t("Adresse kopieren")).clicked() {
+                if ui.button(if read_only { t("Pfad kopieren") } else { t("Adresse kopieren") }).clicked() {
                     self.pending.push(Action::CopyPath);
                     ui.close();
                 }
@@ -3659,37 +3724,74 @@ impl ChallengerApp {
             }
             ui.add_space(14.0);
             section_title(ui, t("Geräte und Laufwerke"));
-            let drives: Vec<(String, PathBuf, Option<(u64, u64)>)> =
-                self.drives.iter().map(|d| (d.name.clone(), d.path.clone(), d.space)).collect();
+            // Drives of the Mac, then disk images opened in Challenger.
+            let mut drives: Vec<(String, PathBuf, Option<(u64, u64)>, Option<image_ui::DriveRow>)> =
+                self.drives.iter().map(|d| (d.name.clone(), d.path.clone(), d.space, None)).collect();
+            drives.extend(self.image_drives().into_iter().map(|d| (d.title.clone(), d.image.clone(), d.space, Some(d))));
             let tile = vec2(330.0, 72.0);
             let per_row = ((width - 20.0) / (tile.x + 8.0)).floor().max(1.0) as usize;
             let rows = drives.len().div_ceil(per_row);
             let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (tile.y + 6.0)), Sense::hover());
-            for (k, (name, p, space)) in drives.iter().enumerate() {
+            for (k, (name, p, space, image)) in drives.iter().enumerate() {
                 let r = Rect::from_min_size(area.min + vec2(16.0 + (k % per_row) as f32 * (tile.x + 8.0), (k / per_row) as f32 * (tile.y + 6.0)), tile);
                 let resp = ui.interact(r, ui.id().with(("drv", k)), Sense::click());
-                self.drop_zone(ui, r, DropDest::Dir(p.clone()));
+                if image.is_none() {
+                    self.drop_zone(ui, r, DropDest::Dir(p.clone()));
+                }
                 if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(6), c_hover());
                 }
-                icons::drive(ui.painter(), Rect::from_center_size(pos2(r.min.x + 30.0, r.center().y), vec2(40.0, 40.0)));
+                let icon = Rect::from_center_size(pos2(r.min.x + 30.0, r.center().y), vec2(40.0, 40.0));
+                if image.as_ref().is_some_and(|d| d.file) {
+                    icons::disk_image(ui.painter(), icon);
+                } else {
+                    icons::drive(ui.painter(), icon);
+                }
                 ui.painter().text(pos2(r.min.x + 62.0, r.min.y + 16.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), c_text());
                 let bar = Rect::from_min_size(pos2(r.min.x + 62.0, r.min.y + 30.0), vec2(r.width() - 80.0, 14.0));
                 draw_usage_bar(ui.painter(), bar, *space);
-                let info = match space {
-                    Some((total, free)) => tf("{} frei von {}", &[&fsops::size_gb(*free), &fsops::size_gb(*total)]),
-                    None => p.display().to_string(),
+                let info = match (space, image) {
+                    (Some((total, free)), Some(d)) if !d.writable => tf("{} frei von {} · {}, nur lesen", &[&fsops::size_gb(*free), &fsops::size_gb(*total), &d.kind]),
+                    (Some((total, free)), Some(d)) => tf("{} frei von {} · {}, beschreibbar", &[&fsops::size_gb(*free), &fsops::size_gb(*total), &d.kind]),
+                    (Some((total, free)), None) => tf("{} frei von {}", &[&fsops::size_gb(*free), &fsops::size_gb(*total)]),
+                    (None, Some(d)) if !d.ready => t("Wird geöffnet …").to_string(),
+                    (None, _) => p.display().to_string(),
                 };
                 ui.painter().with_clip_rect(r).text(pos2(r.min.x + 62.0, r.min.y + 58.0), Align2::LEFT_CENTER, info, FontId::proportional(12.0), c_muted());
                 if let Some((total, free)) = space {
                     let resp2 = resp.clone();
                     resp2.on_hover_text(tf("{}\nBelegt: {}\nFrei: {}\nGesamt: {}", &[&p.display(), &fsops::size_gb(total.saturating_sub(*free)), &fsops::size_gb(*free), &fsops::size_gb(*total)]));
                 }
-                if resp.double_clicked() || resp.clicked() {
-                    self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
+                match image {
+                    Some(d) => {
+                        if (resp.double_clicked() || resp.clicked()) && d.ready {
+                            if let Some(loc) = self.remote_loc(d.id, "/".into()) {
+                                self.pending.push(Action::Navigate(loc));
+                            }
+                        }
+                        self.image_drive_menu(&resp, d);
+                    }
+                    None => {
+                        if resp.double_clicked() || resp.clicked() {
+                            self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
+                        }
+                        self.dir_context_menu(&resp, p);
+                    }
                 }
-                self.dir_context_menu(&resp, p);
             }
+            // Drives macOS does not mount itself (ext4 from Linux …).
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                let link = ui.add(egui::Label::new(egui::RichText::new(t("Laufwerk mit Challenger lesen …")).color(ACCENT)).sense(Sense::click()));
+                if link.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if link.clicked() {
+                    self.open_device_picker();
+                }
+                link.on_hover_text(t("Laufwerke, die macOS nicht selbst öffnet, zum Beispiel ext4 von Linux. Challenger liest sie nur; macOS fragt dafür nach dem Passwort eines Administrators."));
+            });
         });
     }
 
@@ -4506,6 +4608,9 @@ impl ChallengerApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.compress_dialogs(ctx);
         self.extract_dialogs(ctx);
+        self.image_password_dialog(ctx);
+        self.device_picker_dialog(ctx);
+        self.write_dialog(ctx);
         self.batch_rename_dialog(ctx);
         self.sysint_window(ctx);
         self.fda_window(ctx);
@@ -4826,6 +4931,26 @@ impl ChallengerApp {
             if let Ok(p) = std::env::var("CHALLENGER_SHOT_OPEN") {
                 self.pending.push(Action::Open(PathBuf::from(p)));
             }
+        }
+        // Test aid: CHALLENGER_SHOT_IMAGE=path opens a disk image like "In Challenger
+        // einbinden" (CHALLENGER_SHOT_IMAGE_PASS = password, else it asks).
+        if self.frame == 10 {
+            if let Ok(p) = std::env::var("CHALLENGER_SHOT_IMAGE") {
+                match std::env::var("CHALLENGER_SHOT_IMAGE_WRITE").as_deref() {
+                    Ok("1") => self.mount_image_writable(PathBuf::from(p)),
+                    _ => self.mount_image(PathBuf::from(p), std::env::var("CHALLENGER_SHOT_IMAGE_PASS").ok(), false),
+                }
+            }
+        }
+        // Test aid: CHALLENGER_SHOT_IMAGE_WRITE=ask shows "Schreiben erlauben" for that image at frame 120.
+        if self.frame == 120 && std::env::var("CHALLENGER_SHOT_IMAGE_WRITE").as_deref() == Ok("ask") {
+            if let Some(d) = self.image_drives().into_iter().next() {
+                self.ask_write(&d);
+            }
+        }
+        // Test aid: CHALLENGER_SHOT_DEVICES (any value) opens "Laufwerk mit Challenger lesen".
+        if self.frame == 10 && std::env::var_os("CHALLENGER_SHOT_DEVICES").is_some() {
+            self.open_device_picker();
         }
         // Test aid: CHALLENGER_SHOT_REVEAL=path acts like "Show in Finder" for it.
         if self.frame == 10 {
@@ -5335,6 +5460,11 @@ impl ChallengerApp {
 }
 
 impl eframe::App for ChallengerApp {
+    /// A disk image being written to is finished first (see `image::finish_writes`).
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::remote::image::finish_writes(std::time::Duration::from_secs(20));
+    }
+
     /// Test aid (screenshot mode): CHALLENGER_SHOT_CLICK="x,y;x,y" clicks these
     /// points (in window points) at frames 30, 50, 70 …
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -5538,6 +5668,7 @@ impl eframe::App for ChallengerApp {
         self.frame_count = self.frame_count.saturating_add(1);
         self.note_recent_dir();
         self.poll_remote();
+        self.poll_mounting();
         if crate::mac::take_connect_request() {
             self.open_server_manager();
         }
@@ -5878,9 +6009,13 @@ fn breadcrumb(loc: &Loc) -> Vec<(String, Loc)> {
             }
             v
         }
-        Loc::Remote { conn, server, path } => {
-            let at = |p: String| Loc::Remote { conn: *conn, server: server.clone(), path: p };
-            let mut v = vec![(server.clone(), at("/".into()))];
+        Loc::Remote { conn, server, path, kind } => {
+            let at = |p: String| Loc::Remote { conn: *conn, server: server.clone(), path: p, kind: *kind };
+            let mut v = vec![];
+            if *kind != RemoteKind::Server {
+                v.push((t("Dieser Rechner").to_string(), Loc::ThisPc));
+            }
+            v.push((server.clone(), at("/".into())));
             let mut acc = String::new();
             for part in path.split('/').filter(|s| !s.is_empty()) {
                 acc.push('/');
@@ -5896,8 +6031,10 @@ fn paint_loc_icon(p: &egui::Painter, r: Rect, loc: &Loc) {
     match loc {
         Loc::Home => icons::star_filled(p, r, Color32::from_rgb(30, 144, 230)),
         Loc::ThisPc => icons::pc(p, r),
-        // Always the server symbol: long paths push the server name out of the bar.
-        Loc::Remote { .. } => icons::server(p, r),
+        // Always the server / drive symbol: long paths push the name out of the bar.
+        Loc::Remote { kind: RemoteKind::Server, .. } => icons::server(p, r),
+        Loc::Remote { kind: RemoteKind::Image, .. } => icons::disk_image(p, r),
+        Loc::Remote { kind: RemoteKind::Device, .. } => icons::drive(p, r),
         Loc::Dir(path) => {
             if path.parent().is_none() {
                 icons::drive(p, r)

@@ -9,6 +9,8 @@ pub mod backend;
 pub mod config;
 pub mod conn;
 pub mod ftp;
+pub mod device;
+pub mod image;
 pub mod keychain;
 pub mod keys;
 pub mod lsparse;

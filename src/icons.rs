@@ -202,6 +202,26 @@ pub fn drive(p: &Painter, r: Rect) {
     );
 }
 
+/// Disk image opened in Challenger: a drive with a disc in front of it.
+pub fn disk_image(p: &Painter, r: Rect) {
+    let w = s(r);
+    let c = r.center();
+    let body = Rect::from_center_size(pos2(c.x - w * 0.06, c.y - w * 0.04), vec2(w * 0.86, w * 0.4));
+    p.rect_filled(body, CornerRadius::same(3), Color32::from_rgb(200, 205, 212));
+    p.rect_stroke(body, CornerRadius::same(3), Stroke::new(1.0_f32, Color32::from_rgb(120, 125, 130)), StrokeKind::Inside);
+    p.line_segment(
+        [pos2(body.min.x + w * 0.1, body.center().y), pos2(body.center().x - w * 0.05, body.center().y)],
+        Stroke::new(1.2_f32, Color32::from_rgb(110, 110, 110)),
+    );
+    let disc = pos2(c.x + w * 0.24, c.y + w * 0.2);
+    let rad = w * 0.25;
+    p.circle_filled(disc, rad, Color32::from_rgb(120, 175, 230));
+    p.circle_stroke(disc, rad, Stroke::new(1.0_f32, Color32::from_rgb(40, 100, 170)));
+    p.circle_stroke(disc, rad * 0.62, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)));
+    p.circle_filled(disc, rad * 0.2, Color32::from_rgb(245, 247, 250));
+    p.circle_stroke(disc, rad * 0.2, Stroke::new(1.0_f32, Color32::from_rgb(40, 100, 170)));
+}
+
 /// Server ("Mit Server verbinden"): two rack units with status lights.
 pub fn server(p: &Painter, r: Rect) {
     let w = s(r);
