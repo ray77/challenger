@@ -10,6 +10,16 @@ with Quick access, and Details / List / Icons / Tiles / Content views.
 |------|-------|
 | ![Challenger in dark mode](docs/screenshot-dark.png) | ![Challenger in light mode](docs/screenshot-light.png) |
 
+## Install
+
+Download `Challenger-<version>.dmg` from the [latest release](https://github.com/ray77/challenger/releases/latest), open it and
+drag **Challenger** onto **Programme** (Applications).
+
+The app is not notarized by Apple, so macOS blocks it on first launch: click **Done**, open
+**System Settings → Privacy & Security**, click **Open Anyway** next to the message about Challenger and confirm.
+Up to macOS 14, right-clicking the app and choosing **Open** is enough. Updates installed by Challenger itself
+don't need this again.
+
 ## Features
 
 **Browsing**
