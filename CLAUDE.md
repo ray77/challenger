@@ -48,6 +48,18 @@ Every release goes to GitHub **and** to the update server (installed copies only
   transparent in frame 0 (eframe shows it after the first frame), hidden in frame 1, repaints until frame 31 so the frame-30
   jobs run; quits if Challenger is already open
 - `src/desktop.rs` – event tap + Accessibility: double-click on a desktop folder opens Challenger (setting `desktop_folders`, one process holds `desktop.lock`)
+- `src/admin.rs` – deleting items Challenger may not delete (they belong to the system / another user) with an
+  administrator password: `osascript` with `do shell script … with administrator privileges` (macOS's own password
+  dialog), one `/bin/mv -n` into the volume's trash or `/bin/rm -rf` per item; paths only as arguments, shell-quoted by
+  `quoted form of`; `refused` keeps root away from "/", its direct folders, volume roots and home folders; `put_back`
+  moves items back from the trash the same way. The
+  question is in `src/app/admin_ui.rs` (after the delete question, drop on the trash and drag to the Dock trash; keys
+  count only from its second frame). Never click "Mit Passwort löschen …" in tests: `CHALLENGER_SHOT_ADMIN=path[|permanent]`
+  shows the question only.
+- Undo (⌘-Z, `ChallengerApp::undo` = `UndoStep`s): renames, and moves to the trash (`fsops::move_to_trash` returns the
+  item's place in the trash; `put_back` never overwrites; items moved there as root go back via `admin::put_back`, macOS
+  asks for the password again). Test on a volume of your own, not the real trash: `hdiutil create -fs APFS` + attach,
+  `CHALLENGER_SHOT_PRESS="down;delete;enter" CHALLENGER_SHOT_UNDO=130` (frame of the ⌘-Z, default 90).
 - `src/fsops.rs` – file operations, type names by extension (`FORMATS`, German; English pairs in i18n, test checks them
   against the format list); `src/compress.rs` – ZIP / 7-Zip
 - `src/extract.rs` – unpacking ZIP / 7z / RAR built in (`zip`, `sevenz-rust`, `unrar` = UnRAR source compiled in), background
@@ -128,7 +140,7 @@ Every release goes to GitHub **and** to the update server (installed copies only
   `CHALLENGER_SHOT_PANE=details|preview` opens a pane, `CHALLENGER_SHOT_VIEW=xl|large|medium|tiles|content` sets the view, `CHALLENGER_SHOT_SIZE=WxH` sets the window size (the screen may
   limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 …
   (`r` before a point = right-click), `CHALLENGER_SHOT_PRESS="down;shift+down;…"` presses keys every 5 frames from frame 80
-  (down, up, home, end, enter), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,
+  (down, up, home, end, enter, delete), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,
   `CHALLENGER_SHOT_IMAGE=path` opens a disk image in Challenger at frame 10 (`CHALLENGER_SHOT_IMAGE_PASS` = its password;
   `CHALLENGER_SHOT_IMAGE_WRITE=1` opens it to write after a backup, `=ask` shows "Schreiben erlauben" at frame 120),
   `CHALLENGER_SHOT_DEVICES` opens the "Laufwerk mit Challenger lesen" picker (list after ~200 frames; test a device with

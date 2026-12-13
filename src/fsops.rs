@@ -360,6 +360,11 @@ pub fn unique_new(dir: &Path, base: &str, ext: &str) -> PathBuf {
 
 pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
+    // A link stays a link (app bundles: Frameworks/…/Versions/Current → A);
+    // following it would copy a folder twice or fail on a link to a folder.
+    if meta.file_type().is_symlink() {
+        return std::os::unix::fs::symlink(fs::read_link(src)?, dst);
+    }
     if meta.is_dir() {
         if dst.starts_with(src) {
             return Err(io::Error::other(t("Ein Ordner kann nicht in sich selbst kopiert werden.")));
@@ -381,10 +386,19 @@ pub fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
     }
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            copy_recursive(src, dst)?;
+        // Another volume: copy, then delete the original. Any other error
+        // (e.g. no permission) is the real answer – copying would not help.
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            let existed = fs::symlink_metadata(dst).is_ok();
+            if let Err(e) = copy_recursive(src, dst) {
+                if !existed {
+                    let _ = remove_permanently(dst);
+                }
+                return Err(e);
+            }
             remove_permanently(src)
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -397,14 +411,22 @@ pub fn remove_permanently(p: &Path) -> io::Result<()> {
     }
 }
 
-/// Moves an item to the trash (~/.Trash).
-pub fn move_to_trash(p: &Path) -> io::Result<()> {
-    let home = dirs::home_dir().ok_or_else(|| io::Error::other(t("Kein Benutzerordner")))?;
-    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let trash = home.join(".Trash");
-    fs::create_dir_all(&trash)?;
-    let target = unique_new(&trash, &name, "");
-    move_path(p, &target)
+/// Moves an item to the trash of its volume, like Finder (no copying
+/// across volumes). Items Challenger may not move give `PermissionDenied`
+/// (see `mac::recycle_with_finder`).
+/// Moves an item to the trash of its volume; returns where it is now (undo).
+pub fn move_to_trash(p: &Path) -> io::Result<PathBuf> {
+    crate::mac::trash_item(p)
+}
+
+/// Undo of `move_to_trash`: moves `trashed` back to `orig`, never over an
+/// item that is there again (AlreadyExists) or from an emptied trash (NotFound).
+pub fn put_back(orig: &Path, trashed: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(orig).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::symlink_metadata(trashed)?;
+    move_path(trashed, orig)
 }
 
 pub fn trash_dir() -> Option<PathBuf> {
@@ -671,5 +693,109 @@ mod nas_bench {
         let t = std::time::Instant::now();
         let n = std::fs::read_dir(&p).unwrap().flatten().map(|e| super::entry_from_ext(e.path(), true)).count();
         println!("old (as local): {n} entries in {:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::PathBuf;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("challenger-move-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Undo puts an item back, but never over a new item of that name and
+    /// not from an emptied trash.
+    #[test]
+    fn put_back() {
+        let d = temp("putback");
+        let (orig, trashed) = (d.join("a.txt"), d.join("trash a.txt"));
+        fs::write(&trashed, b"old").unwrap();
+        super::put_back(&orig, &trashed).unwrap();
+        assert_eq!(fs::read(&orig).unwrap(), b"old");
+        assert!(!trashed.exists());
+        fs::write(&trashed, b"other").unwrap();
+        assert_eq!(super::put_back(&orig, &trashed).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&orig).unwrap(), b"old");
+        fs::remove_file(&trashed).unwrap();
+        assert_eq!(super::put_back(&d.join("b"), &trashed).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A framework inside an app bundle: Versions/Current → A plus links to
+    /// folders and files. Links are copied as links (following them failed:
+    /// "neither a regular file nor a symlink to a regular file").
+    #[test]
+    fn copy_keeps_links() {
+        let d = temp("links");
+        let fw = d.join("Steam.app/Contents/Frameworks/Qt.framework");
+        fs::create_dir_all(fw.join("Versions/A/Resources")).unwrap();
+        fs::write(fw.join("Versions/A/Qt"), b"binary").unwrap();
+        fs::write(fw.join("Versions/A/Resources/Info.plist"), b"plist").unwrap();
+        symlink("A", fw.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/Resources", fw.join("Resources")).unwrap();
+        symlink("Versions/Current/Qt", fw.join("Qt")).unwrap();
+        symlink("/nonexistent/target", fw.join("Dangling")).unwrap();
+
+        let dst = d.join("copy.app");
+        super::copy_recursive(&d.join("Steam.app"), &dst).unwrap();
+        let cfw = dst.join("Contents/Frameworks/Qt.framework");
+        for (link, target) in [("Versions/Current", "A"), ("Resources", "Versions/Current/Resources"), ("Qt", "Versions/Current/Qt"), ("Dangling", "/nonexistent/target")] {
+            let m = fs::symlink_metadata(cfw.join(link)).unwrap();
+            assert!(m.file_type().is_symlink(), "{link} is not a link");
+            assert_eq!(fs::read_link(cfw.join(link)).unwrap(), PathBuf::from(target));
+        }
+        assert_eq!(fs::read(cfw.join("Resources/Info.plist")).unwrap(), b"plist");
+        assert_eq!(fs::read(cfw.join("Qt")).unwrap(), b"binary");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// No permission is the answer, not a copy (the old fallback copied
+    /// whatever `rename` refused and left the copy behind).
+    #[test]
+    fn move_without_permission_does_not_copy() {
+        let d = temp("perm");
+        let locked = d.join("locked");
+        fs::create_dir_all(locked.join("App.app/Contents")).unwrap();
+        fs::write(locked.join("App.app/Contents/x"), b"x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let dst = d.join("App.app");
+        let err = super::move_path(&locked.join("App.app"), &dst).unwrap_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(fs::symlink_metadata(&dst).is_err(), "a copy was left behind");
+        assert!(locked.join("App.app/Contents/x").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The trash of the item's own volume, done by NSFileManager; no
+    /// permission comes back as PermissionDenied (→ Finder asks).
+    /// Needs a mounted test volume: CHALLENGER_TEST_VOLUME=/Volumes/x cargo test -- --ignored trash_on_volume
+    #[test]
+    #[ignore]
+    fn trash_on_volume() {
+        let Ok(vol) = std::env::var("CHALLENGER_TEST_VOLUME") else { return };
+        let vol = PathBuf::from(vol);
+        let f = vol.join("trash-me.txt");
+        fs::write(&f, b"bye").unwrap();
+        super::move_to_trash(&f).unwrap();
+        assert!(!f.exists());
+        let uid = unsafe { libc::getuid() };
+        let trash = vol.join(format!(".Trashes/{uid}"));
+        let found: Vec<_> = fs::read_dir(&trash).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(found.iter().any(|n| n.starts_with("trash-me")), "{found:?}");
+
+        let locked = vol.join("locked");
+        fs::create_dir_all(locked.join("App.app")).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let err = super::move_to_trash(&locked.join("App.app")).unwrap_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(locked.join("App.app").exists());
     }
 }

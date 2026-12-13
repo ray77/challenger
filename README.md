@@ -38,7 +38,9 @@ don't need this again.
 - Fast listing of network shares (NAS) through a change-aware cache
 
 **Files**
-- Copy, cut, paste, rename, delete to trash or permanently (Option-⌘-Delete), new folder / text file
+- Copy, cut, paste, rename, delete to trash or permanently (Option-⌘-Delete), new folder / text file; items go to the
+  trash of their own drive; items that belong to the system (e.g. an app from the App Store) can be deleted with an
+  administrator password, which macOS asks for itself; ⌘-Z puts items moved to the trash back
 - Copied files go on the system clipboard: paste them in Finder or on the Desktop, and paste files copied in Finder here
 - Drag & drop like Finder: drag items to Finder, the Desktop, other apps or the Trash in the Dock; drop on a folder in the
   list, the navigation pane or the open folder (same volume = move, other volume = copy, ⌥ copies, ⌘ moves), also files

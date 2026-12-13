@@ -12,6 +12,7 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod admin_ui;
 mod image_ui;
 mod picture;
 mod remote_ui;
@@ -484,8 +485,8 @@ pub struct ChallengerApp {
     striped: bool,
     /// Full Disk Access was asked for once (never asked again automatically).
     fda_asked: bool,
-    /// Renames that can be undone (Cmd+Z / Ctrl+Z), newest last: (old, new).
-    undo: Vec<Vec<(PathBuf, PathBuf)>>,
+    /// What Cmd+Z / Ctrl+Z undoes, newest last.
+    undo: Vec<UndoStep>,
     /// Item whose long press already started renaming (until the button is released).
     long_press_done: Option<PathBuf>,
     long_press_target: Option<PathBuf>,
@@ -519,6 +520,10 @@ pub struct ChallengerApp {
     rename: Option<Rename>,
     confirm: Option<Confirm>,
     error: Option<String>,
+    /// The error shown in the last frame: Enter / Escape only close an error
+    /// that was already on screen (else the Enter that confirmed a dialog
+    /// closes the error it caused in the same frame, unseen).
+    error_shown: Option<String>,
     props: Option<(Entry, Vec<PathBuf>, SizeJob)>,
     recent: Vec<PathBuf>,
     /// Folders shown last (newest first), for the Dock menu; kept across starts.
@@ -558,6 +563,8 @@ pub struct ChallengerApp {
     image_pw: Option<image_ui::ImagePassword>,
     /// "Laufwerk mit Challenger lesen …" (`image_ui`).
     device_picker: Option<image_ui::DevicePicker>,
+    /// Deleting with an administrator's password (`admin_ui`).
+    admin_ask: Option<admin_ui::AdminAsk>,
     next_conn: u32,
     /// Saved servers (server.txt; passwords in the keychain).
     servers: Vec<crate::remote::config::Server>,
@@ -639,6 +646,7 @@ impl ChallengerApp {
             rename: None,
             confirm: None,
             error: None,
+            error_shown: None,
             props: None,
             recent: vec![],
             recent_dirs: load_recent_dirs(),
@@ -667,6 +675,7 @@ impl ChallengerApp {
             mounting: vec![],
             image_pw: None,
             device_picker: None,
+            admin_ask: None,
             next_conn: 1,
             servers: crate::remote::config::load(&remote_ui::servers_file()),
             server_mgr: None,
@@ -1024,6 +1033,8 @@ impl ChallengerApp {
             eprintln!("DROP {op:?} -> {dest:?}: {srcs:?}");
         }
         let mut errors = vec![];
+        let mut denied = vec![];
+        let mut moved = vec![];
         let mut new_sel = HashSet::new();
         let mut target = None;
         match (dest, op) {
@@ -1031,13 +1042,7 @@ impl ChallengerApp {
                 self.upload_dropped(srcs);
                 return;
             }
-            (_, DropOp::Trash) => {
-                for p in &srcs {
-                    if let Err(e) = fsops::move_to_trash(p) {
-                        errors.push(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy()));
-                    }
-                }
-            }
+            (_, DropOp::Trash) => (errors, denied, moved) = trash_paths(&srcs),
             (DropDest::Dir(d), op) => {
                 (new_sel, errors) = copy_or_move(&srcs, &d, op == DropOp::Move);
                 target = Some(d);
@@ -1050,9 +1055,7 @@ impl ChallengerApp {
         if target.is_some() && self.tab().loc.path() == target.as_deref() {
             self.tab_mut().selected = new_sel;
         }
-        if !errors.is_empty() {
-            self.error = Some(errors.join("\n"));
-        }
+        self.deleted(errors, denied, moved, crate::admin::Removal::Trash);
     }
 
     /// The drag of our items is over: things may have moved (Finder, Trash) – reload.
@@ -1064,11 +1067,9 @@ impl ChallengerApp {
         }
         // Dropped on the Trash in the Dock: moved there unless the Dock already did.
         if op == crate::mac::DRAG_DELETE {
-            for p in paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()) {
-                if let Err(e) = fsops::move_to_trash(p) {
-                    self.error = Some(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy()));
-                }
-            }
+            let left: Vec<PathBuf> = paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+            let (errors, denied, moved) = trash_paths(&left);
+            self.deleted(errors, denied, moved, crate::admin::Removal::Trash);
         }
         self.tree_cache.clear();
         let a = self.active;
@@ -1648,7 +1649,7 @@ impl ChallengerApp {
         }
         match std::fs::rename(&r.path, &target) {
             Ok(()) => {
-                self.undo.push(vec![(r.path.clone(), target.clone())]);
+                self.undo.push(UndoStep::Rename(vec![(r.path.clone(), target.clone())]));
                 let a = self.active;
                 self.reload(a);
                 let tab = self.tab_mut();
@@ -1863,7 +1864,11 @@ impl ChallengerApp {
             }
             language_menu(ui);
             ui.separator();
-            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(t("Umbenennen rückgängig")).shortcut_text("⌘-Z")).clicked() {
+            let undo_label = match self.undo.last() {
+                Some(UndoStep::Trash(_)) => t("Löschen rückgängig"),
+                _ => t("Umbenennen rückgängig"),
+            };
+            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(undo_label).shortcut_text("⌘-Z")).clicked() {
                 self.pending.push(Action::Undo);
             }
             if ui.button(t("Festplattenvollzugriff …")).clicked() {
@@ -4235,7 +4240,7 @@ impl ChallengerApp {
         }
         let done = self.apply_renames(&plan);
         if !done.is_empty() {
-            self.undo.push(plan.into_iter().filter(|(_, to)| done.contains(to)).collect());
+            self.undo.push(UndoStep::Rename(plan.into_iter().filter(|(_, to)| done.contains(to)).collect()));
         }
         let tab = self.tab_mut();
         tab.selected = done;
@@ -4278,13 +4283,52 @@ impl ChallengerApp {
         done
     }
 
-    /// Cmd+Z / Ctrl+Z: undo the last rename (single or several items).
+    /// Cmd+Z / Ctrl+Z: undo the last rename (single or several items) or
+    /// move to the trash.
     fn undo_last(&mut self) {
-        let Some(step) = self.undo.pop() else { return };
-        let back: Vec<(PathBuf, PathBuf)> = step.into_iter().map(|(old, new)| (new, old)).collect();
-        let done = self.apply_renames(&back);
-        let tab = self.tab_mut();
-        tab.selected = done;
+        match self.undo.pop() {
+            Some(UndoStep::Rename(step)) => {
+                let back: Vec<(PathBuf, PathBuf)> = step.into_iter().map(|(old, new)| (new, old)).collect();
+                let done = self.apply_renames(&back);
+                let tab = self.tab_mut();
+                tab.selected = done;
+            }
+            Some(UndoStep::Trash(items)) => self.put_back(items),
+            None => {}
+        }
+    }
+
+    /// Moves items from the trash back to where they were. Items Challenger
+    /// may not move (moved there with an administrator's password) go back
+    /// the same way (`admin_ui`).
+    fn put_back(&mut self, items: Vec<(PathBuf, PathBuf)>) {
+        let (mut errors, mut denied, mut done) = (vec![], vec![], vec![]);
+        for (orig, trashed) in items {
+            match fsops::put_back(&orig, &trashed) {
+                Ok(()) => done.push(orig),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied.push((orig, trashed)),
+                Err(e) => errors.push(put_back_error(&orig, &e)),
+            }
+        }
+        self.tree_cache.clear();
+        let a = self.active;
+        self.reload(a);
+        self.select_put_back(&done);
+        if !errors.is_empty() {
+            self.error = Some(errors.join("\n"));
+        }
+        if !denied.is_empty() {
+            self.put_back_as_admin(denied);
+        }
+    }
+
+    /// Selects the items that came back, if they are in the open folder.
+    fn select_put_back(&mut self, done: &[PathBuf]) {
+        let here = self.tab().loc.path().map(Path::to_path_buf);
+        let sel: HashSet<PathBuf> = done.iter().filter(|p| p.parent() == here.as_deref()).cloned().collect();
+        if !sel.is_empty() {
+            self.tab_mut().selected = sel;
+        }
     }
 
     fn compress_dialogs(&mut self, ctx: &egui::Context) {
@@ -4610,6 +4654,7 @@ impl ChallengerApp {
         self.extract_dialogs(ctx);
         self.image_password_dialog(ctx);
         self.device_picker_dialog(ctx);
+        self.admin_dialog(ctx);
         self.write_dialog(ctx);
         self.batch_rename_dialog(ctx);
         self.sysint_window(ctx);
@@ -4667,35 +4712,44 @@ impl ChallengerApp {
             if let Some(yes) = close {
                 let c = self.confirm.take().unwrap();
                 if yes && !self.remote_delete(&c.paths) {
-                    let mut errors = vec![];
-                    for p in &c.paths {
-                        let r = if c.permanent { fsops::remove_permanently(p) } else { fsops::move_to_trash(p) };
-                        if let Err(e) = r {
-                            errors.push(format!("{}: {e}", p.display()));
+                    let (mut errors, mut denied, mut moved) = (vec![], vec![], vec![]);
+                    if c.permanent {
+                        for p in &c.paths {
+                            match fsops::remove_permanently(p) {
+                                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied.push(p.clone()),
+                                Err(e) => errors.push(delete_error(p, &e)),
+                                Ok(()) => {}
+                            }
                         }
+                    } else {
+                        (errors, denied, moved) = trash_paths(&c.paths);
                     }
                     let a = self.active;
                     self.reload(a);
-                    if !errors.is_empty() {
-                        self.error = Some(errors.join("\n"));
-                    }
+                    self.deleted(errors, denied, moved, if c.permanent { crate::admin::Removal::Permanently } else { crate::admin::Removal::Trash });
                 }
             }
         }
         if let Some(err) = self.error.clone() {
             let mut ok = false;
+            let keys = self.error_shown.as_ref() == Some(&err);
             modal(ctx, "Challenger", |ui| {
-                ui.label(egui::RichText::new(err).size(13.0));
+                ui.label(egui::RichText::new(&err).size(13.0));
                 ui.add_space(12.0);
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new("OK").min_size(vec2(80.0, 28.0))).clicked() || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
+                    if ui.add(egui::Button::new("OK").min_size(vec2(80.0, 28.0))).clicked() || (keys && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape))) {
                         ok = true;
                     }
                 });
             });
             if ok {
                 self.error = None;
+                self.error_shown = None;
+            } else {
+                self.error_shown = Some(err);
             }
+        } else {
+            self.error_shown = None;
         }
         if let Some((e, paths, job)) = &self.props {
             let mut close = false;
@@ -4946,6 +5000,17 @@ impl ChallengerApp {
         if self.frame == 120 && std::env::var("CHALLENGER_SHOT_IMAGE_WRITE").as_deref() == Ok("ask") {
             if let Some(d) = self.image_drives().into_iter().next() {
                 self.ask_write(&d);
+            }
+        }
+        // Test aid: CHALLENGER_SHOT_ADMIN=path[|permanent] asks as if deleting it had been refused
+        // (never click "Mit Passwort löschen …" in a test: macOS would ask for the password).
+        if self.frame == 10 {
+            if let Ok(v) = std::env::var("CHALLENGER_SHOT_ADMIN") {
+                let (p, how) = match v.strip_suffix("|permanent") {
+                    Some(p) => (p.to_string(), crate::admin::Removal::Permanently),
+                    None => (v, crate::admin::Removal::Trash),
+                };
+                self.deleted(vec![], p.split(';').map(PathBuf::from).collect(), vec![], how);
             }
         }
         // Test aid: CHALLENGER_SHOT_DEVICES (any value) opens "Laufwerk mit Challenger lesen".
@@ -5482,8 +5547,8 @@ impl eframe::App for ChallengerApp {
         if self.screenshot.is_none() {
             return;
         }
-        // CHALLENGER_SHOT_UNDO: press Cmd+Z at frame 90.
-        if self.frame == 90 && std::env::var("CHALLENGER_SHOT_UNDO").is_ok() {
+        // CHALLENGER_SHOT_UNDO[=frame]: press Cmd+Z at that frame (default 90).
+        if std::env::var("CHALLENGER_SHOT_UNDO").is_ok_and(|v| self.frame == v.parse().unwrap_or(90)) {
             let modifiers = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
             raw.modifiers = modifiers;
             raw.events.push(egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers });
@@ -5533,7 +5598,7 @@ impl eframe::App for ChallengerApp {
             }
         }
         // CHALLENGER_SHOT_PRESS="down;shift+down;…": one key every 5 frames from frame 80
-        // (down, up, home, end, enter; "shift+" holds Shift).
+        // (down, up, home, end, enter, delete; "shift+" holds Shift).
         if let Ok(spec) = std::env::var("CHALLENGER_SHOT_PRESS") {
             for (n, k) in spec.split(';').enumerate() {
                 if self.frame != 80 + n as u32 * 5 {
@@ -5545,6 +5610,7 @@ impl eframe::App for ChallengerApp {
                     Some("home") => Key::Home,
                     Some("end") => Key::End,
                     Some("enter") => Key::Enter,
+                    Some("delete") => Key::Delete,
                     _ => continue,
                 };
                 let modifiers = egui::Modifiers { shift: k.contains("shift+"), ..Default::default() };
@@ -6789,6 +6855,45 @@ fn same_volume(a: &Path, b: &Path) -> bool {
         (Ok(x), Ok(y)) => x.dev() == y.dev(),
         _ => false,
     }
+}
+
+/// Moves `paths` to the trash. Returns the errors, apart from them the items
+/// Challenger may not move (they belong to the system or another user, e.g.
+/// an app from the App Store: `admin_ui` offers the administrator), and the
+/// moved items (original place, item in the trash) for undo.
+fn trash_paths(paths: &[PathBuf]) -> (Vec<String>, Vec<PathBuf>, Vec<(PathBuf, PathBuf)>) {
+    let (mut errors, mut denied, mut moved) = (vec![], vec![], vec![]);
+    for p in paths {
+        match fsops::move_to_trash(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied.push(p.clone()),
+            Err(e) => errors.push(delete_error(p, &e)),
+            Ok(t) => moved.push((p.clone(), t)),
+        }
+    }
+    (errors, denied, moved)
+}
+
+/// The error line for an item undo could not put back.
+fn put_back_error(orig: &Path, e: &std::io::Error) -> String {
+    let name = orig.file_name().unwrap_or_default().to_string_lossy();
+    match e.kind() {
+        std::io::ErrorKind::AlreadyExists => tf("„{}“ gibt es am alten Ort wieder; es bleibt im Papierkorb.", &[&name]),
+        std::io::ErrorKind::NotFound => tf("„{}“ ist nicht mehr im Papierkorb.", &[&name]),
+        _ => format!("{name}: {e}"),
+    }
+}
+
+/// What Cmd+Z undoes.
+enum UndoStep {
+    /// (old, new) names.
+    Rename(Vec<(PathBuf, PathBuf)>),
+    /// (original place, item in the trash).
+    Trash(Vec<(PathBuf, PathBuf)>),
+}
+
+/// The error line for an item that could not be deleted.
+fn delete_error(p: &Path, e: &std::io::Error) -> String {
+    format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy())
 }
 
 /// Copies or moves `srcs` into `dir` (taken names get a new one, like Finder).

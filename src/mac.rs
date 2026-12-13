@@ -224,6 +224,43 @@ pub fn make_alias(target: &std::path::Path, alias: &std::path::Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Trash.
+
+/// Moves `p` to the trash of its own volume (NSFileManager), like Finder
+/// without asking for a password. "No permission" comes back as
+/// `PermissionDenied` (e.g. apps in /Applications that belong to the system;
+/// NSWorkspace recycleURLs does not ask for a password either).
+/// Moves an item to the trash of its volume; returns where it is now.
+pub fn trash_item(p: &std::path::Path) -> std::io::Result<PathBuf> {
+    use objc2_foundation::NSURL;
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: Foundation calls with a valid file URL; `err` is an autoreleased out-parameter.
+        unsafe {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()));
+            let fm: Retained<AnyObject> = msg_send_id![class!(NSFileManager), defaultManager];
+            let mut err: *mut AnyObject = std::ptr::null_mut();
+            let mut out: *mut AnyObject = std::ptr::null_mut();
+            let ok: bool = msg_send![&fm, trashItemAtURL: &*url, resultingItemURL: &mut out, error: &mut err];
+            if ok {
+                let Some(out) = out.as_ref() else { return Err(std::io::Error::other("NSFileManager")) };
+                let path: Retained<NSString> = msg_send_id![out, path];
+                return Ok(PathBuf::from(path.to_string()));
+            }
+            let Some(err) = err.as_ref() else { return Err(std::io::Error::other("NSFileManager")) };
+            let code: isize = msg_send![err, code];
+            let text: Retained<NSString> = msg_send_id![err, localizedDescription];
+            // NSFileNoSuchFileError = 4, NSFileWriteNoPermissionError = 513, NSFileReadNoPermissionError = 257
+            let kind = match code {
+                4 | 260 => std::io::ErrorKind::NotFound,
+                513 | 257 => std::io::ErrorKind::PermissionDenied,
+                _ => std::io::ErrorKind::Other,
+            };
+            Err(std::io::Error::new(kind, text.to_string()))
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Opening folders from Finder / the Desktop ("odoc" Apple event) and making
 // Challenger the default program for folders.
 

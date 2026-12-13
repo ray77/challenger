@@ -2,6 +2,7 @@
 #[cfg(not(target_os = "macos"))]
 compile_error!("Challenger runs on macOS only.");
 
+mod admin;
 mod app;
 mod compress;
 mod desktop;
