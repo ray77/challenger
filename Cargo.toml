@@ -18,10 +18,13 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 open = "5"
 dirs = "6"
 sys-locale = "0.3"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# ZIP: deflate for packing; the other methods and AES only matter for unpacking.
+zip = { version = "2", default-features = false, features = ["deflate", "deflate64", "bzip2", "lzma", "zstd", "aes-crypto"] }
 # zlib-rs: fast deflate engine for ZIP
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-sevenz-rust = "0.6"
+sevenz-rust = { version = "0.6", features = ["aes256"] }
+# Unpacking RAR (the free UnRAR source, built in – no external program).
+unrar = "0.5"
 # macOS integration (AppKit, Finder, Launch Services)
 winit = { version = "0.30", default-features = false }
 objc2 = "0.5"

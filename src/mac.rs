@@ -1,18 +1,13 @@
-//! macOS integration: application icon and the system "About Challenger" panel.
+//! macOS integration: application icon and the menu item "About Challenger".
 //!
-//! When Challenger runs as a plain program (not inside Challenger.app), macOS takes
-//! the About panel's icon from the folder the program lives in – a generic
-//! folder. So we point the menu item "About Challenger" at our own handler and
-//! open the standard panel with Challenger's icon passed in explicitly.
+//! The menu item opens Challenger's own About window (with the logo, the same as
+//! under Hilfe) instead of the standard macOS panel.
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
-use objc2_app_kit::{
-    NSAboutPanelOptionApplicationIcon, NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
-    NSAboutPanelOptionVersion, NSApplication, NSImage,
-};
-use objc2_foundation::{MainThreadMarker, NSData, NSDictionary, NSString};
+use objc2_app_kit::{NSApplication, NSImage};
+use objc2_foundation::{MainThreadMarker, NSData, NSString};
 
 declare_class!(
     struct AboutHandler;
@@ -27,9 +22,11 @@ declare_class!(
     impl DeclaredClass for AboutHandler {}
 
     unsafe impl AboutHandler {
+        /// App menu "About Challenger": the app's own About window.
         #[method(showAbout:)]
         fn show_about(&self, _sender: Option<&AnyObject>) {
-            show_about_panel();
+            ABOUT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            show_window();
         }
 
         /// Dock menu: one of the last folders.
@@ -72,29 +69,23 @@ fn challenger_icon() -> Option<Retained<NSImage>> {
     unsafe { NSImage::initWithData(NSImage::alloc(), &data) }
 }
 
-/// Opens the standard macOS About panel with Challenger's name, version and icon.
-pub fn show_about_panel() {
+/// "About Challenger" was chosen in the app menu (the app shows its About window).
+static ABOUT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn take_about_request() -> bool {
+    ABOUT_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test aid: chooses the app menu's first item ("About Challenger") as a click would.
+pub fn press_about_menu_item() {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: AppKit constants and calls on the main thread.
+    // SAFETY: AppKit calls on the main thread.
     unsafe {
-        let mut keys: Vec<&NSString> = vec![
-            NSAboutPanelOptionApplicationName,
-            NSAboutPanelOptionApplicationVersion,
-            NSAboutPanelOptionVersion,
-        ];
-        let mut values: Vec<Retained<AnyObject>> = vec![
-            Retained::cast(NSString::from_str("Challenger")),
-            Retained::cast(NSString::from_str(env!("CARGO_PKG_VERSION"))),
-            // Empty build version: shows "Version 0.1.0" instead of "Version 0.1.0 (0.1.0)".
-            Retained::cast(NSString::from_str("")),
-        ];
-        if let Some(icon) = challenger_icon() {
-            keys.push(NSAboutPanelOptionApplicationIcon);
-            values.push(Retained::cast(icon));
-        }
-        let dict = NSDictionary::<NSString, AnyObject>::from_vec(&keys, values);
-        app.orderFrontStandardAboutPanelWithOptions(&dict);
+        let Some(menu) = app.mainMenu() else { return };
+        let Some(app_item) = menu.itemAtIndex(0) else { return };
+        let Some(app_menu) = app_item.submenu() else { return };
+        app_menu.performActionForItemAtIndex(0);
     }
 }
 

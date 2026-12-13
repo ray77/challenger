@@ -5,6 +5,7 @@ compile_error!("Challenger runs on macOS only.");
 mod app;
 mod compress;
 mod desktop;
+mod extract;
 mod fsops;
 mod i18n;
 mod imageinfo;

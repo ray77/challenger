@@ -25,6 +25,11 @@ cargo build                              # debug (deps optimised, see Cargo.toml
 - `src/desktop.rs` – event tap + Accessibility: double-click on a desktop folder opens Challenger (setting `desktop_folders`, one process holds `desktop.lock`)
 - `src/fsops.rs` – file operations, type names by extension (`FORMATS`, German; English pairs in i18n, test checks them
   against the format list); `src/compress.rs` – ZIP / 7-Zip
+- `src/extract.rs` – unpacking ZIP / 7z / RAR built in (`zip`, `sevenz-rust`, `unrar` = UnRAR source compiled in), background
+  job: `name.zip` → folder `name` (`name (2)` if taken; a single top folder of the same name is not nested), no entry
+  outside the folder or through a link, quarantine flag copied, folder removed on failure / cancel / password needed.
+  Double-click / Enter / context menu "Entpacken" (`Action::Extract`); "Mit App öffnen" (`Action::OpenWithApp`) opens archives
+  in the default app instead. RAR samples: `CHALLENGER_TEST_RAR_DIR=<unrar crate>/data cargo test -- --ignored rar_samples`
 - `src/remote/` – servers: `Backend` trait (`ssh.rs` SFTP with SCP fallback via `ls -la` parsing in `lsparse.rs`,
   `ftp.rs` FTP/FTPS), one worker thread per connection (`conn.rs`), transfers on their own connection (`transfer.rs`),
   `config.rs` (`server.txt`, never the password), `keychain.rs` (internet passwords; key passphrases as account
@@ -52,7 +57,10 @@ cargo build                              # debug (deps optimised, see Cargo.toml
   (e.g. `CHALLENGER_SHOT_SYSINT`, `CHALLENGER_SHOT_KEYS`, `CHALLENGER_SHOT_ABOUT`, `CHALLENGER_SHOT_REVEAL=path`) open dialogs or
   trigger actions at fixed frames (`CHALLENGER_SHOT_LIGHT` = light mode, any value, even empty). `CHALLENGER_AE_LOG=file` logs Apple events.
   `CHALLENGER_SHOT_PANE=details|preview` opens a pane, `CHALLENGER_SHOT_VIEW=xl|large|medium|tiles|content` sets the view, `CHALLENGER_SHOT_SIZE=WxH` sets the window size (the screen may
-  limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 ….
+  limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 …
+  (`r` before a point = right-click), `CHALLENGER_SHOT_PRESS="down;shift+down;…"` presses keys every 5 frames from frame 80
+  (down, up, home, end, enter), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,
+  `CHALLENGER_SHOT_MENU_ABOUT` chooses the app menu's "About Challenger" item.
   `CHALLENGER_DESKTOP=1` turns the desktop double-click on for one run without
   touching the setting; `CHALLENGER_SHOT_SYSINT=desktop` shows the dialog with it on.
   `CHALLENGER_DOCKMENU=n[@secs]` prints the Dock menu to stderr and picks item n

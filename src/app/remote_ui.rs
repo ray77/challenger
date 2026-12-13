@@ -277,6 +277,7 @@ impl ChallengerApp {
             if let Some(first) = found.first().cloned() {
                 tab.selected = found.iter().cloned().collect();
                 tab.anchor = None;
+                tab.cursor = None;
                 self.scroll_to = Some(first.clone());
                 if rename && i == self.active {
                     let text = remote::file_name(&remote::split_vpath(&first).map(|x| x.1).unwrap_or_default()).to_string();

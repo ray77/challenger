@@ -599,4 +599,18 @@ const PAIRS: &[(&str, &str)] = &[
     ("WebP-Bild", "WebP Image"),
     ("Microsoft Excel-Tabelle", "Microsoft Excel Spreadsheet"),
     ("ZIP-Archiv", "ZIP Archive"),
+    // Unpacking archives
+    ("Entpacken", "Extract"),
+    ("Entpacken …", "Extracting …"),
+    ("Entpackt", "Extracted"),
+    ("Mit App öffnen", "Open with app"),
+    ("Dieses Archivformat wird nicht unterstützt.", "This archive format is not supported."),
+    ("Kein Ordner", "No folder"),
+    ("Das Archiv ist beschädigt oder wird nicht unterstützt ({}).", "The archive is damaged or not supported ({})."),
+    ("Ein Teil des mehrteiligen Archivs fehlt.", "A part of the multi-part archive is missing."),
+    ("\"{}\" konnte nicht entpackt werden: {}", "Could not extract \"{}\": {}"),
+    ("Danach noch {} Archive", "{} more archives after this one"),
+    ("Passwort erforderlich", "Password required"),
+    ("\"{}\" ist mit einem Passwort geschützt.", "\"{}\" is protected with a password."),
+    ("Das Passwort ist falsch.", "The password is wrong."),
 ];

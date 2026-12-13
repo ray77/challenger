@@ -29,10 +29,13 @@ with Quick access, and Details / List / Icons / Tiles / Content views.
 
 **Files**
 - Copy, cut, paste, rename, delete to trash or permanently (Option-⌘-Delete), new folder / text file
+- Select with Shift-click or Shift-↑/↓ (also Home / End), ⌘-click to add single items
 - Move to / Copy to a folder of choice; select all, select none, invert selection; copy path
 - Batch rename like Finder (add text, replace text, format with index / counter / date), undo with ⌘-Z
 - Rename by holding the mouse button on an item for a second (with visual progress)
 - Compress to ZIP or 7-Zip, optionally Windows-compatible (without macOS system files) and with a question before
+- Extract ZIP, 7-Zip and RAR with built-in code (no extra program): double-click or "Extract" unpacks `name.zip` into a
+  folder `name` next to it – with progress, password prompt, and the download quarantine kept on the unpacked files
 - Properties with full folder size calculated in the background, including iCloud-only and compressed files
 - Open with another app, send to Mail, AirDrop, Messages or the Desktop (alias or copy), open folders in Terminal
 

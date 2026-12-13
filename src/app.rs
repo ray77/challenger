@@ -203,7 +203,10 @@ struct Tab {
     entries: Vec<Entry>,
     error: Option<String>,
     selected: HashSet<PathBuf>,
+    /// Fixed end of a Shift selection (position in the shown list).
     anchor: Option<usize>,
+    /// Item the arrow keys move from (the moving end of a Shift selection).
+    cursor: Option<usize>,
     search: String,
     search_active: bool,
     addr_edit: Option<String>,
@@ -223,6 +226,7 @@ impl Tab {
             error: None,
             selected: HashSet::new(),
             anchor: None,
+            cursor: None,
             search: String::new(),
             search_active: false,
             addr_edit: None,
@@ -230,6 +234,15 @@ impl Tab {
             select_after: None,
         }
     }
+}
+
+/// Asks for the password of an encrypted archive.
+struct PasswordAsk {
+    archive: PathBuf,
+    text: String,
+    /// The last try was wrong.
+    wrong: bool,
+    focus: bool,
 }
 
 struct CompressDialog {
@@ -361,6 +374,10 @@ enum Action {
     /// Show these items selected in their folder ("Show in Finder"); bool = may reuse the current tab.
     Reveal(Vec<PathBuf>, bool),
     Open(PathBuf),
+    /// Open with the default program, even archives (which "Open" unpacks).
+    OpenWithApp(PathBuf),
+    /// Unpack these archives, each into a folder next to it.
+    Extract(Vec<PathBuf>),
     Back,
     Forward,
     Up,
@@ -415,6 +432,10 @@ pub struct ChallengerApp {
     compress_dialog: Option<CompressDialog>,
     batch_rename: Option<BatchRename>,
     compress_job: Option<crate::compress::Job>,
+    /// Unpacking: the running job, archives waiting for it, the password question.
+    extract_job: Option<crate::extract::Job>,
+    extract_queue: std::collections::VecDeque<PathBuf>,
+    extract_pw: Option<PasswordAsk>,
     props_size: egui::Vec2,
     props_delta: Option<egui::Vec2>,
     /// Height the properties content needs (measured last frame): the window is
@@ -423,6 +444,8 @@ pub struct ChallengerApp {
     last_title: String,
     /// Scroll this item into view (e.g. a new folder) on the next frame.
     scroll_to: Option<PathBuf>,
+    /// Scroll only as far as needed to show `scroll_to` (arrow keys) instead of centring it.
+    scroll_keep: bool,
     striped: bool,
     /// Full Disk Access was asked for once (never asked again automatically).
     fda_asked: bool,
@@ -525,11 +548,15 @@ impl ChallengerApp {
             sysint: None,
             desktop_folders: false,
             compress_job: None,
+            extract_job: None,
+            extract_queue: Default::default(),
+            extract_pw: None,
             props_size: vec2(520.0, 520.0),
             props_delta: None,
             props_fit_h: 0.0,
             last_title: String::new(),
             scroll_to: None,
+            scroll_keep: false,
             striped: false,
             show_ext: true,
             copy_text: None,
@@ -676,6 +703,7 @@ impl ChallengerApp {
         }
         tab.selected.clear();
         tab.anchor = None;
+        tab.cursor = None;
         tab.search.clear();
         tab.addr_edit = None;
         self.prefer_cache = true;
@@ -711,6 +739,7 @@ impl ChallengerApp {
         tab.selected = items.iter().filter(|p| p.parent() == first.parent()).cloned().collect();
         tab.search.clear();
         tab.anchor = None;
+        tab.cursor = None;
         self.scroll_to = Some(first.clone());
     }
 
@@ -753,11 +782,55 @@ impl ChallengerApp {
         }
         if path.is_dir() {
             self.navigate(Loc::Dir(path));
+        } else if crate::extract::format_of(&path).is_some() {
+            // ZIP, 7z, RAR: unpacked right here into a folder of the same name.
+            self.start_extract(vec![path]);
         } else {
-            self.recent.retain(|p| p != &path);
-            self.recent.insert(0, path.clone());
-            if let Err(e) = open::that_detached(&path) {
-                self.error = Some(tf("\"{}\" konnte nicht geöffnet werden: {}", &[&path.display(), &e]));
+            self.open_with_app(path);
+        }
+    }
+
+    fn open_with_app(&mut self, path: PathBuf) {
+        self.recent.retain(|p| p != &path);
+        self.recent.insert(0, path.clone());
+        if let Err(e) = open::that_detached(&path) {
+            self.error = Some(tf("\"{}\" konnte nicht geöffnet werden: {}", &[&path.display(), &e]));
+        }
+    }
+
+    /// Queues archives for unpacking (one after the other).
+    fn start_extract(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            let running = self.extract_job.as_ref().is_some_and(|j| j.archive == p);
+            if !running && !self.extract_queue.contains(&p) {
+                self.extract_queue.push_back(p);
+            }
+        }
+        self.next_extract();
+    }
+
+    fn next_extract(&mut self) {
+        if self.extract_job.is_some() || self.extract_pw.is_some() {
+            return;
+        }
+        while let Some(p) = self.extract_queue.pop_front() {
+            if self.run_extract(p, None) {
+                return;
+            }
+        }
+    }
+
+    /// Starts unpacking one archive; false if it couldn't start (the error is shown).
+    fn run_extract(&mut self, archive: PathBuf, password: Option<String>) -> bool {
+        match crate::extract::start(archive.clone(), password) {
+            Ok(job) => {
+                self.extract_job = Some(job);
+                true
+            }
+            Err(e) => {
+                let name = archive.file_name().unwrap_or_default().to_string_lossy().to_string();
+                self.error = Some(tf("\"{}\" konnte nicht entpackt werden: {}", &[&name, &e]));
+                false
             }
         }
     }
@@ -772,6 +845,8 @@ impl ChallengerApp {
                 self.reload(a);
             }
             Action::Open(p) => self.open_entry(p),
+            Action::OpenWithApp(p) => self.open_with_app(p),
+            Action::Extract(v) => self.start_extract(v),
             Action::Reveal(items, here) => self.reveal(items, here),
             Action::Back => {
                 let tab = self.tab_mut();
@@ -1219,6 +1294,7 @@ impl ChallengerApp {
             tab.selected.clear();
             tab.selected.insert(path.clone());
             tab.anchor = Some(k);
+            tab.cursor = Some(k);
             self.pending.push(Action::Rename);
             // Show the edit field right away, while the button is still held.
             ui.ctx().request_repaint();
@@ -1276,7 +1352,7 @@ impl ChallengerApp {
 
     fn keyboard(&mut self, ctx: &egui::Context) {
         let typing = ctx.wants_keyboard_input();
-        let dialog = self.confirm.is_some() || self.error.is_some() || self.props.is_some();
+        let dialog = self.confirm.is_some() || self.error.is_some() || self.props.is_some() || self.extract_pw.is_some();
         let mut acts = vec![];
         let mut toggle_ribbon = false;
         let mut close = false;
@@ -1378,13 +1454,6 @@ impl ChallengerApp {
             if paste {
                 acts.push(Action::Paste);
             }
-            // Arrow navigation in the file list.
-            let down = i.key_pressed(Key::ArrowDown);
-            let up = i.key_pressed(Key::ArrowUp) && !m.alt;
-            if down || up {
-                acts.push(Action::Sort(Col::Name)); // placeholder replaced below
-                acts.pop();
-            }
         });
         if toggle_ribbon {
             self.ribbon_open = !self.ribbon_open;
@@ -1395,36 +1464,47 @@ impl ChallengerApp {
         if close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // Arrow keys move the selection.
+        // Arrow keys move the selection; with Shift they extend it from the anchor
+        // (the item clicked or reached last without Shift).
         if !typing && !dialog {
-            let (down, up, home, end) = ctx.input(|i| {
+            let (down, up, home, end, shift) = ctx.input(|i| {
+                let m = i.modifiers;
                 (
-                    i.key_pressed(Key::ArrowDown),
-                    i.key_pressed(Key::ArrowUp) && !i.modifiers.alt,
+                    i.key_pressed(Key::ArrowDown) && !m.command && !m.alt,
+                    i.key_pressed(Key::ArrowUp) && !m.command && !m.alt,
                     i.key_pressed(Key::Home),
                     i.key_pressed(Key::End),
+                    m.shift,
                 )
             });
             if down || up || home || end {
                 let vis = self.visible();
                 if !vis.is_empty() {
-                    let tab = &mut self.tabs[self.active];
-                    let cur = tab.anchor.unwrap_or(usize::MAX);
                     let n = vis.len();
-                    let next = if home {
-                        0
-                    } else if end {
-                        n - 1
-                    } else if cur == usize::MAX {
-                        0
-                    } else if down {
-                        (cur + 1).min(n - 1)
-                    } else {
-                        cur.saturating_sub(1)
+                    let tab = &mut self.tabs[self.active];
+                    // No cursor yet (e.g. items selected by "Show in Finder"): start at the first selected one.
+                    let cur = tab.cursor.or(tab.anchor).map(|c| c.min(n - 1)).or_else(|| vis.iter().position(|&i| tab.selected.contains(&tab.entries[i].path)));
+                    let next = match cur {
+                        _ if home => 0,
+                        _ if end => n - 1,
+                        None => 0,
+                        Some(c) if down => (c + 1).min(n - 1),
+                        Some(c) => c.saturating_sub(1),
                     };
-                    tab.anchor = Some(next);
-                    tab.selected.clear();
-                    tab.selected.insert(tab.entries[vis[next]].path.clone());
+                    if shift {
+                        let a = tab.anchor.map(|a| a.min(n - 1)).or(cur).unwrap_or(next);
+                        let (lo, hi) = if a <= next { (a, next) } else { (next, a) };
+                        let sel: HashSet<PathBuf> = vis[lo..=hi].iter().map(|&i| tab.entries[i].path.clone()).collect();
+                        tab.selected = sel;
+                        tab.anchor = Some(a);
+                    } else {
+                        tab.selected.clear();
+                        tab.selected.insert(tab.entries[vis[next]].path.clone());
+                        tab.anchor = Some(next);
+                    }
+                    tab.cursor = Some(next);
+                    self.scroll_to = Some(tab.entries[vis[next]].path.clone());
+                    self.scroll_keep = true;
                 }
             }
         }
@@ -1707,7 +1787,7 @@ impl ChallengerApp {
             if big_btn(ui, t("Mit App\nöffnen"), has_sel && in_dir, false, |p, r| icons::file(p, r, Kind::Program)).clicked() {
                 for p in self.selected_paths() {
                     if !p.is_dir() {
-                        self.pending.push(Action::Open(p));
+                        self.pending.push(Action::OpenWithApp(p));
                     }
                 }
             }
@@ -2361,15 +2441,18 @@ impl ChallengerApp {
                 for &i in &vis[lo..=hi] {
                     tab.selected.insert(tab.entries[i].path.clone());
                 }
+                tab.cursor = Some(k);
             } else if (m.command || self.checkboxes) && resp.clicked() {
                 if !tab.selected.remove(&path) {
                     tab.selected.insert(path.clone());
                 }
                 tab.anchor = Some(k);
+                tab.cursor = Some(k);
             } else if !(resp.secondary_clicked() && tab.selected.contains(&path)) {
                 tab.selected.clear();
                 tab.selected.insert(path.clone());
                 tab.anchor = Some(k);
+                tab.cursor = Some(k);
             }
             if let Some(r) = &self.rename {
                 if r.path != path {
@@ -2388,9 +2471,26 @@ impl ChallengerApp {
             return;
         }
         let in_dir = self.tab().loc.path().is_some();
+        let archive = !is_dir && crate::extract::format_of(path).is_some();
         resp.context_menu(|ui| {
             ui.set_min_width(220.0);
-            if ui.button(egui::RichText::new(t("Öffnen")).strong()).clicked() {
+            if archive {
+                // Archives: "Entpacken" is what a double-click does.
+                if ui.button(egui::RichText::new(t("Entpacken")).strong()).clicked() {
+                    let sel = self.selected_paths();
+                    let list = if sel.iter().any(|p| p == path) {
+                        sel.into_iter().filter(|p| crate::extract::format_of(p).is_some() && !p.is_dir()).collect()
+                    } else {
+                        vec![path.to_path_buf()]
+                    };
+                    self.pending.push(Action::Extract(list));
+                    ui.close();
+                }
+                if ui.button(t("Mit App öffnen")).clicked() {
+                    self.pending.push(Action::OpenWithApp(path.to_path_buf()));
+                    ui.close();
+                }
+            } else if ui.button(egui::RichText::new(t("Öffnen")).strong()).clicked() {
                 self.pending.push(Action::Open(path.to_path_buf()));
                 ui.close();
             }
@@ -2659,8 +2759,8 @@ impl ChallengerApp {
             self.clip.as_ref().filter(|c| c.cut).map(|c| c.paths.iter().cloned().collect()).unwrap_or_default();
 
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(k) = self.take_scroll_index(vis) {
-            area = area.vertical_scroll_offset((k as f32 * ROW_H - ui.available_height() / 2.0).max(0.0));
+        if let Some(off) = self.take_scroll_index(vis).and_then(|(k, align)| row_scroll_offset(ui, k, ROW_H, align.is_none())) {
+            area = area.vertical_scroll_offset(off);
         }
         // Rows sit directly below each other: tell show_rows there is no extra
         // spacing, otherwise its row maths drifts and the last rows can't be reached.
@@ -2807,8 +2907,8 @@ impl ChallengerApp {
                 let cx = k / rows_per_col;
                 let cy = k % rows_per_col;
                 let rect = Rect::from_min_size(area.min + vec2(8.0 + cx as f32 * col_w, 6.0 + cy as f32 * ROW_H), vec2(col_w - 8.0, ROW_H));
-                if target == Some(k) {
-                    ui.scroll_to_rect(rect, Some(Align::Center));
+                if let Some((_, align)) = target.filter(|t| t.0 == k) {
+                    ui.scroll_to_rect(rect, align);
                 }
                 self.small_item(ui, vis, k, rect);
             }
@@ -2860,8 +2960,8 @@ impl ChallengerApp {
                         area.min + vec2(8.0 + (k % per_row) as f32 * col_w, 6.0 + (k / per_row) as f32 * ROW_H),
                         vec2(col_w - 6.0, ROW_H),
                     );
-                    if target == Some(k) {
-                        ui.scroll_to_rect(rect, Some(Align::Center));
+                    if let Some((_, align)) = target.filter(|t| t.0 == k) {
+                        ui.scroll_to_rect(rect, align);
                     }
                     self.small_item(ui, vis, k, rect);
                 }
@@ -2882,8 +2982,8 @@ impl ChallengerApp {
                     area.min + vec2(8.0 + (k % per_row) as f32 * (cell.x + 4.0), 8.0 + (k / per_row) as f32 * (cell.y + 4.0)),
                     cell,
                 );
-                if target == Some(k) {
-                    ui.scroll_to_rect(rect, Some(Align::Center));
+                if let Some((_, align)) = target.filter(|t| t.0 == k) {
+                    ui.scroll_to_rect(rect, align);
                 }
                 if !clip.intersects(rect) {
                     continue;
@@ -2940,8 +3040,8 @@ impl ChallengerApp {
                     area.min + vec2(10.0 + (k % per_row) as f32 * (cell.x + 6.0), 8.0 + (k / per_row) as f32 * (cell.y + 4.0)),
                     cell,
                 );
-                if target == Some(k) {
-                    ui.scroll_to_rect(rect, Some(Align::Center));
+                if let Some((_, align)) = target.filter(|t| t.0 == k) {
+                    ui.scroll_to_rect(rect, align);
                 }
                 if !clip.intersects(rect) {
                     continue;
@@ -2954,10 +3054,13 @@ impl ChallengerApp {
     }
 
     /// Position (in the shown list) of the item to scroll to, if one is pending.
-    fn take_scroll_index(&mut self, vis: &[usize]) -> Option<usize> {
+    /// With the alignment for `scroll_to_rect`: None = only as far as needed (arrow keys).
+    fn take_scroll_index(&mut self, vis: &[usize]) -> Option<(usize, Option<Align>)> {
         let target = self.scroll_to.take()?;
+        let keep = std::mem::take(&mut self.scroll_keep);
         let entries = &self.tab().entries;
-        vis.iter().position(|&i| entries[i].path == target)
+        let k = vis.iter().position(|&i| entries[i].path == target)?;
+        Some((k, if keep { None } else { Some(Align::Center) }))
     }
 
     fn content_view(&mut self, ui: &mut Ui, vis: &[usize]) {
@@ -2968,8 +3071,8 @@ impl ChallengerApp {
         let (name_h, small_h) = ui.fonts_mut(|f| (f.row_height(&FontId::proportional(13.5)), f.row_height(&FontId::proportional(12.0))));
         let h = (name_h + small_h + 18.0).max(52.0).ceil();
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(k) = self.take_scroll_index(vis) {
-            area = area.vertical_scroll_offset((k as f32 * h - ui.available_height() / 2.0).max(0.0));
+        if let Some(off) = self.take_scroll_index(vis).and_then(|(k, align)| row_scroll_offset(ui, k, h, align.is_none())) {
+            area = area.vertical_scroll_offset(off);
         }
         // Rows sit directly below each other: tell show_rows there is no extra
         // spacing, otherwise its row maths drifts and the last rows can't be reached.
@@ -3933,8 +4036,160 @@ impl ChallengerApp {
         }
     }
 
+    fn extract_dialogs(&mut self, ctx: &egui::Context) {
+        use crate::extract::Outcome;
+        let mut finished = None;
+        let mut stop = false;
+        if let Some(job) = &self.extract_job {
+            let p = job.snapshot();
+            if let Some(o) = p.finished.clone() {
+                finished = Some((o, job.archive.clone()));
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            // Small archives are done at once: no window flashing up for them.
+            if finished.is_none() && job.started.elapsed().as_secs_f32() > 0.3 {
+                let name = job.archive.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let waiting = self.extract_queue.len();
+                egui::Window::new(t("Entpacken …"))
+                    .id(egui::Id::new("extract_progress"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .order(egui::Order::Tooltip)
+                    .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                    .fixed_size(vec2(420.0, 0.0))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                            icons::zip(ui.painter(), r);
+                            ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate());
+                        });
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(egui::RichText::new(&p.current).color(c_muted()).size(12.0)).truncate());
+                        ui.add_space(6.0);
+                        let frac = if p.total_bytes > 0 {
+                            (p.done_bytes as f64 / p.total_bytes as f64) as f32
+                        } else if p.files_total > 0 {
+                            p.files_done as f32 / p.files_total as f32
+                        } else {
+                            0.0
+                        };
+                        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                        glass_progress(ui, bar, frac.clamp(0.0, 0.999), false);
+                        ui.add_space(6.0);
+                        if waiting > 0 {
+                            ui.label(egui::RichText::new(tf("Danach noch {} Archive", &[&waiting])).color(c_muted()).size(12.0));
+                        }
+                        let cancelling = job.cancelling();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(tf(
+                                    "{} von {} Dateien · {} von {}",
+                                    &[
+                                        &fsops::group_thousands(p.files_done),
+                                        &fsops::group_thousands(p.files_total),
+                                        &fsops::size_human(p.done_bytes),
+                                        &fsops::size_human(p.total_bytes),
+                                    ],
+                                ))
+                                .color(c_muted())
+                                .size(12.0),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if cancelling {
+                                    ui.add(egui::Spinner::new().size(14.0));
+                                    ui.label(t("Wird abgebrochen …"));
+                                } else if ui.button(t("Abbrechen")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                                    stop = true;
+                                }
+                            });
+                        });
+                    });
+            }
+        }
+        if stop {
+            if let Some(j) = &self.extract_job {
+                j.cancel();
+            }
+        }
+        if let Some((outcome, archive)) = finished {
+            self.extract_job = None;
+            let name = archive.file_name().unwrap_or_default().to_string_lossy().to_string();
+            match outcome {
+                Outcome::Done(target) => {
+                    // Show the new folder selected where the archive is.
+                    if self.tab().loc.path() == target.parent() {
+                        let a = self.active;
+                        self.reload(a);
+                        let tab = self.tab_mut();
+                        tab.selected.clear();
+                        tab.selected.insert(target.clone());
+                        tab.anchor = None;
+                        tab.cursor = None;
+                        self.scroll_to = Some(target);
+                    }
+                }
+                Outcome::Cancelled => self.extract_queue.clear(),
+                Outcome::NeedPassword | Outcome::WrongPassword => {
+                    let wrong = outcome == Outcome::WrongPassword;
+                    self.extract_pw = Some(PasswordAsk { archive, text: String::new(), wrong, focus: true });
+                }
+                Outcome::Failed(msg) => self.error = Some(tf("\"{}\" konnte nicht entpackt werden: {}", &[&name, &msg])),
+            }
+            self.next_extract();
+        }
+
+        // Password for an encrypted archive.
+        let mut answer: Option<Option<String>> = None;
+        if let Some(ask) = self.extract_pw.as_mut() {
+            modal(ctx, t("Passwort erforderlich"), |ui| {
+                ui.set_max_width(420.0);
+                let name = ask.archive.file_name().unwrap_or_default().to_string_lossy().to_string();
+                ui.add(egui::Label::new(tf("\"{}\" ist mit einem Passwort geschützt.", &[&name])).wrap());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(t("Passwort"));
+                    let te = ui.add(egui::TextEdit::singleline(&mut ask.text).password(true).desired_width(260.0));
+                    if ask.focus {
+                        te.request_focus();
+                        ask.focus = false;
+                    }
+                });
+                if ask.wrong {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(t("Das Passwort ist falsch.")).color(Color32::from_rgb(220, 60, 50)));
+                }
+                ui.add_space(10.0);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(t("Abbrechen")).min_size(vec2(90.0, 28.0))).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        answer = Some(None);
+                    }
+                    let ok = ui.add_enabled(
+                        !ask.text.is_empty(),
+                        egui::Button::new(egui::RichText::new(t("Entpacken")).color(Color32::WHITE)).fill(ACCENT).min_size(vec2(110.0, 28.0)),
+                    );
+                    if ok.clicked() || (ui.input(|i| i.key_pressed(Key::Enter)) && !ask.text.is_empty()) {
+                        answer = Some(Some(std::mem::take(&mut ask.text)));
+                    }
+                });
+            });
+        }
+        if let Some(answer) = answer {
+            let ask = self.extract_pw.take();
+            match (answer, ask) {
+                (Some(pw), Some(ask)) => {
+                    if !self.run_extract(ask.archive, Some(pw)) {
+                        self.next_extract();
+                    }
+                }
+                _ => self.next_extract(),
+            }
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.compress_dialogs(ctx);
+        self.extract_dialogs(ctx);
         self.batch_rename_dialog(ctx);
         self.sysint_window(ctx);
         self.fda_window(ctx);
@@ -4250,6 +4505,12 @@ impl ChallengerApp {
                 }
             }
         }
+        // Test aid: CHALLENGER_SHOT_OPEN=path acts like a double-click on it.
+        if self.frame == 10 {
+            if let Ok(p) = std::env::var("CHALLENGER_SHOT_OPEN") {
+                self.pending.push(Action::Open(PathBuf::from(p)));
+            }
+        }
         // Test aid: CHALLENGER_SHOT_REVEAL=path acts like "Show in Finder" for it.
         if self.frame == 10 {
             if let Ok(p) = std::env::var("CHALLENGER_SHOT_REVEAL") {
@@ -4261,6 +4522,10 @@ impl ChallengerApp {
         }
         if self.frame == 5 && std::env::var("CHALLENGER_SHOT_ABOUT").is_ok() {
             self.show_about = true;
+        }
+        // Test aid: the app menu item "About Challenger", chosen for real.
+        if self.frame == 5 && std::env::var("CHALLENGER_SHOT_MENU_ABOUT").is_ok() {
+            crate::mac::press_about_menu_item();
         }
         if self.frame == 5 && std::env::var("CHALLENGER_SHOT_FDA").is_ok() {
             self.fda_dialog = true;
@@ -4798,8 +5063,33 @@ impl eframe::App for ChallengerApp {
                 raw.events.push(egui::Event::Text(txt));
             }
         }
+        // CHALLENGER_SHOT_PRESS="down;shift+down;…": one key every 5 frames from frame 80
+        // (down, up, home, end, enter; "shift+" holds Shift).
+        if let Ok(spec) = std::env::var("CHALLENGER_SHOT_PRESS") {
+            for (n, k) in spec.split(';').enumerate() {
+                if self.frame != 80 + n as u32 * 5 {
+                    continue;
+                }
+                let key = match k.trim().rsplit('+').next() {
+                    Some("down") => Key::ArrowDown,
+                    Some("up") => Key::ArrowUp,
+                    Some("home") => Key::Home,
+                    Some("end") => Key::End,
+                    Some("enter") => Key::Enter,
+                    _ => continue,
+                };
+                let modifiers = egui::Modifiers { shift: k.contains("shift+"), ..Default::default() };
+                raw.modifiers = modifiers;
+                raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            }
+        }
         let Ok(spec) = std::env::var("CHALLENGER_SHOT_CLICK") else { return };
         for (n, pt) in spec.split(';').enumerate() {
+            // "r" before the point: right-click.
+            let (button, pt) = match pt.trim().strip_prefix('r') {
+                Some(rest) => (PointerButton::Secondary, rest),
+                None => (PointerButton::Primary, pt),
+            };
             let Some((x, y)) = pt.split_once(',') else { continue };
             let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) else { continue };
             let pos = pos2(x, y);
@@ -4809,7 +5099,7 @@ impl eframe::App for ChallengerApp {
             }
             if self.frame == f || self.frame == f + 1 {
                 raw.events.push(egui::Event::PointerMoved(pos));
-                raw.events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: self.frame == f, modifiers: Default::default() });
+                raw.events.push(egui::Event::PointerButton { pos, button, pressed: self.frame == f, modifiers: Default::default() });
             }
         }
     }
@@ -4881,6 +5171,9 @@ impl eframe::App for ChallengerApp {
         self.poll_remote();
         if crate::mac::take_connect_request() {
             self.open_server_manager();
+        }
+        if crate::mac::take_about_request() {
+            self.show_about = true;
         }
         self.server_test_aid();
         // Test aid: CHALLENGER_DOCKMENU=n[@seconds] prints the Dock menu and
@@ -5936,6 +6229,26 @@ mod fda_tests {
     fn fda_probe_runs() {
         println!("fda: {}", super::has_full_disk_access());
         println!("app: {:?}", super::own_app_bundle());
+    }
+}
+
+/// Scroll offset that shows row `k` (rows `h` high, from the top of the list): centred, or with
+/// `keep` (arrow keys) moved only as far as needed – None when the row is already in view.
+fn row_scroll_offset(ui: &Ui, k: usize, h: f32, keep: bool) -> Option<f32> {
+    let view = ui.available_height();
+    let top = k as f32 * h;
+    if !keep {
+        return Some((top - view / 2.0).max(0.0));
+    }
+    // The id egui gives a ScrollArea without its own id_salt.
+    let id = ui.make_persistent_id(egui::Id::new("scroll_area"));
+    let cur = egui::scroll_area::State::load(ui.ctx(), id).map(|s| s.offset.y).unwrap_or(0.0);
+    if top < cur {
+        Some(top)
+    } else if top + h > cur + view {
+        Some(top + h - view)
+    } else {
+        None
     }
 }
 
