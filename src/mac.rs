@@ -349,7 +349,7 @@ pub fn trash_item(p: &std::path::Path) -> std::io::Result<PathBuf> {
 // Challenger the default program for folders.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -600,6 +600,12 @@ const DOCK: &str = "com.apple.dock";
 pub fn reduce_motion() -> bool {
     // SAFETY: NSWorkspace query, any thread.
     unsafe { msg_send![&objc2_app_kit::NSWorkspace::sharedWorkspace(), accessibilityDisplayShouldReduceMotion] }
+}
+
+/// "Reduce transparency" in the system settings (Accessibility → Display).
+pub fn reduce_transparency() -> bool {
+    // SAFETY: NSWorkspace query, any thread.
+    unsafe { msg_send![&objc2_app_kit::NSWorkspace::sharedWorkspace(), accessibilityDisplayShouldReduceTransparency] }
 }
 
 /// The Challenger.app the Dock should open: the copy macOS uses for the bundle
@@ -1263,7 +1269,7 @@ pub fn hide_window(id: u32) {
 
 /// Its NSWindow (only compared, like `Win::ptr`); 0 = not opened yet.
 static PANEL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Upper left corner where `show_panel` put it; elsewhere = moved by the user.
+/// Upper left corner where `place_panel` put it; elsewhere = moved by the user.
 static PANEL_PLACE: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 /// How it lies now (see `float_panel`).
 static PANEL_LIES: Mutex<Option<(bool, Option<u32>)>> = Mutex::new(None);
@@ -1325,16 +1331,15 @@ pub fn panel_title_height() -> Option<f32> {
     .filter(|h| (20.0..60.0).contains(h))
 }
 
-/// Shows it without taking the keyboard: in the middle of window `over`, or where the user moved
-/// it to; None: where it was last.
-pub fn show_panel(over: Option<u32>) {
+/// Puts it, still hidden, in the middle of window `over`, or where the user moved it to; None:
+/// where it was last.
+pub fn place_panel(over: Option<u32>) {
     let parent = with_window(over.unwrap_or(0), |w| {
         // SAFETY: NSWindow getter on the main thread.
         let visible: bool = unsafe { msg_send![w, isVisible] };
         visible.then(|| (frame_of(w), screen_of(w)))
     })
     .flatten();
-    *PANEL_LIES.lock().unwrap() = None;
     // SAFETY: NSWindow / NSScreen calls on the main thread.
     with_panel(|w| unsafe {
         let f = frame_of(w);
@@ -1356,15 +1361,127 @@ pub fn show_panel(over: Option<u32>) {
             let f = frame_of(w);
             *place = Some((f.origin.x, f.origin.y + f.size.height));
         }
-        let _: () = msg_send![w, orderFront: std::ptr::null::<AnyObject>()];
     });
 }
 
-pub fn hide_panel() {
-    // SAFETY: NSWindow call on the main thread.
-    with_panel(|w| unsafe {
-        let _: () = msg_send![w, orderOut: std::ptr::null::<AnyObject>()];
+/// Its upper left corner from the one of what window `id` shows, if the user sees it all in there.
+pub fn panel_in_window(id: u32) -> Option<(f32, f32)> {
+    let p = with_panel(frame_of)?;
+    with_window(id, |w| {
+        // SAFETY: NSWindow / NSView getters on the main thread. 2: NSWindowOcclusionStateVisible.
+        let (visible, occlusion, view): (bool, usize, *const AnyObject) = unsafe { (msg_send![w, isVisible], msg_send![w, occlusionState], msg_send![w, contentView]) };
+        // SAFETY: as above.
+        let v: NSRect = unsafe { msg_send![view.as_ref()?, frame] };
+        let f = frame_of(w);
+        let (left, top) = (f.origin.x + v.origin.x, f.origin.y + v.origin.y + v.size.height);
+        let (x, y) = (p.origin.x - left, top - (p.origin.y + p.size.height));
+        let inside = x >= 0.0 && y >= 0.0 && x + p.size.width <= v.size.width && y + p.size.height <= v.size.height;
+        (visible && occlusion & 2 != 0 && inside).then_some((x as f32, y as f32))
+    })
+    .flatten()
+}
+
+/// Middle and size of its close button, from its upper left corner.
+pub fn panel_button() -> Option<(f32, f32, f32)> {
+    with_panel(|w| {
+        // SAFETY: NSWindow / NSView getters on the main thread.
+        let r: NSRect = unsafe {
+            let b: *const AnyObject = msg_send![w, standardWindowButton: 0usize];
+            let b = b.as_ref()?;
+            let bounds: NSRect = msg_send![b, bounds];
+            msg_send![b, convertRect: bounds, toView: std::ptr::null::<AnyObject>()]
+        };
+        let (x, y) = (r.origin.x + r.size.width / 2.0, frame_of(w).size.height - r.origin.y - r.size.height / 2.0);
+        Some((x as f32, y as f32, r.size.width as f32))
+    })
+    .flatten()
+}
+
+/// Raised whenever the panel is shown or hidden: a fade-out that was overtaken must not hide it.
+static PANEL_TURN: AtomicUsize = AtomicUsize::new(0);
+
+/// Fades it to `alpha` in `secs`, then does `done`.
+fn fade_panel(alpha: f64, secs: f64, done: impl Fn() + 'static) {
+    let changes = block2::RcBlock::new(move |context: *mut AnyObject| {
+        // SAFETY: AppKit hands out its NSAnimationContext, on the main thread.
+        unsafe {
+            let _: () = msg_send![context, setDuration: secs];
+        }
+        // SAFETY: as above.
+        with_panel(|w| unsafe {
+            let animator: *const AnyObject = msg_send![w, animator];
+            let _: () = msg_send![animator, setAlphaValue: alpha];
+        });
     });
+    let done = block2::RcBlock::new(done);
+    // SAFETY: both blocks are copied by AppKit, which calls them on the main thread.
+    unsafe {
+        let _: () = msg_send![class!(NSAnimationContext), runAnimationGroup: &*changes, completionHandler: &*done];
+    }
+}
+
+/// Shows it without taking the keyboard, fading in for `secs`.
+pub fn show_panel(secs: f32) {
+    *PANEL_LIES.lock().unwrap() = None;
+    PANEL_TURN.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: NSWindow calls on the main thread.
+    with_panel(|w| unsafe {
+        if secs > 0.0 {
+            let _: () = msg_send![w, setAlphaValue: 0.0f64];
+        }
+        let _: () = msg_send![w, orderFront: std::ptr::null::<AnyObject>()];
+    });
+    fade_panel(1.0, secs as f64, || {});
+}
+
+/// Fades it out for `secs` and hides it.
+pub fn hide_panel(secs: f32) {
+    let turn = PANEL_TURN.fetch_add(1, Ordering::Relaxed) + 1;
+    fade_panel(0.0, secs as f64, move || {
+        if PANEL_TURN.load(Ordering::Relaxed) == turn {
+            // SAFETY: NSWindow call on the main thread.
+            with_panel(|w| unsafe {
+                let _: () = msg_send![w, orderOut: std::ptr::null::<AnyObject>()];
+            });
+        }
+    });
+}
+
+/// Lets what lies behind the panel show through where it draws nothing, blurred by `blur` points
+/// (None: not see-through). AppKit has no way to choose the blur; this is what winit's
+/// `Window::set_blur` uses, with a radius of 80.
+pub fn panel_glass(blur: Option<f32>) {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSMainConnectionID() -> *mut std::ffi::c_void;
+        fn CGSSetWindowBackgroundBlurRadius(connection: *mut std::ffi::c_void, window: isize, radius: i64) -> i32;
+    }
+    // SAFETY: NSWindow / NSColor calls on the main thread; the window is our own.
+    with_panel(|w| unsafe {
+        let number: isize = msg_send![w, windowNumber];
+        let _: () = msg_send![w, setOpaque: blur.is_none()];
+        let color: *const AnyObject = if blur.is_some() { msg_send![class!(NSColor), clearColor] } else { msg_send![class!(NSColor), windowBackgroundColor] };
+        let _: () = msg_send![w, setBackgroundColor: color];
+        if number > 0 {
+            // In pixels, as deep as a Gaussian of that many points.
+            let scale: f64 = msg_send![w, backingScaleFactor];
+            let radius = (blur.unwrap_or(0.0) as f64 * scale).round() as i64;
+            CGSSetWindowBackgroundBlurRadius(CGSMainConnectionID(), number, radius);
+        }
+    });
+}
+
+/// While a window is painted: what it draws see-through stays see-through on the screen.
+pub fn gl_see_through() {
+    // SAFETY: the context eframe made current, on the main thread; 236 is
+    // NSOpenGLContextParameterSurfaceOpacity.
+    unsafe {
+        let context: *const AnyObject = msg_send![class!(NSOpenGLContext), currentContext];
+        if let Some(context) = context.as_ref() {
+            let no: i32 = 0;
+            let _: () = msg_send![context, setValues: &no as *const i32, forParameter: 236isize];
+        }
+    }
 }
 
 /// The part of the screen window `w` is on that windows may use.
@@ -1735,6 +1852,13 @@ pub fn modifier_keys() -> (bool, bool) {
     (flags & (1 << 19) != 0, flags & (1 << 20) != 0)
 }
 
+/// The left mouse button is held right now (also during a drag, when the window gets no events).
+pub fn mouse_down() -> bool {
+    // SAFETY: class getter.
+    let buttons: usize = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+    buttons & 1 != 0
+}
+
 /// Mouse position in the window's content, in points from the top left.
 pub fn mouse_in_view() -> Option<(f32, f32)> {
     with_current_window(|w| unsafe {
@@ -1774,7 +1898,9 @@ declare_class!(
         /// decides (same volume = move, ⌥ = copy, ⌥⌘ = alias, Trash = delete).
         #[method(draggingSession:sourceOperationMaskForDraggingContext:)]
         fn op_mask(&self, _session: &AnyObject, context: isize) -> usize {
-            if context == 1 {
+            if drag_cancelled() {
+                DRAG_NONE
+            } else if context == 1 {
                 DRAG_COPY | DRAG_MOVE | DRAG_GENERIC
             } else {
                 DRAG_COPY | DRAG_LINK | DRAG_GENERIC | DRAG_MOVE | DRAG_DELETE
@@ -1783,12 +1909,15 @@ declare_class!(
 
         #[method(draggingSession:movedToPoint:)]
         fn moved(&self, _session: &AnyObject, at: NSPoint) {
+            watch_drag();
             crate::desktop_drop::moved(at);
         }
 
         #[method(draggingSession:endedAtPoint:operation:)]
         fn ended(&self, _session: &AnyObject, _at: NSPoint, op: usize) {
             crate::desktop_drop::end();
+            DRAG_SESSION.with(|s| s.borrow_mut().take());
+            DRAG_CANCELLED.store(false, Ordering::Relaxed);
             DRAG_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
             DRAG_ENDED.store(op, std::sync::atomic::Ordering::Relaxed);
             wake_ui();
@@ -1799,6 +1928,70 @@ declare_class!(
 /// A drag of our items is under way (started with `start_drag`).
 pub fn drag_active() -> bool {
     DRAG_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The right mouse button was pressed while our items were dragged: called off (until the next
+/// drag starts).
+static DRAG_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Our drag under way (main thread).
+    static DRAG_SESSION: std::cell::RefCell<Option<Retained<AnyObject>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Our drag under way was called off with the right mouse button. Only ever for the drag under way:
+/// AppKit asks what the drag may do as it starts, and a "nothing" left over from the last one would
+/// keep every window from hearing of it.
+pub fn drag_cancelled() -> bool {
+    drag_active() && DRAG_CANCELLED.load(Ordering::Relaxed)
+}
+
+/// Calls our drag off if the right mouse button is down now (both buttons: like Escape). Called
+/// whenever the drag moves, while it is over a window and in the frames of the window it came from.
+pub fn watch_drag() {
+    if !drag_active() || drag_cancelled() {
+        return;
+    }
+    // SAFETY: class getter.
+    let buttons: usize = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+    if buttons & 2 != 0 {
+        // Called from AppKit's callbacks: a panic must not cross them.
+        let _ = std::panic::catch_unwind(cancel_drag);
+    }
+}
+
+/// AppKit has no way to end a drag before the button is let go, so it is made harmless: the drag
+/// carries no files any more (nothing anywhere can take them: Finder, the desktop, other programs,
+/// our windows), it refuses every operation, and its pictures are empty (inside a window
+/// Challenger's card flies back). Letting go then ends it with nothing done.
+fn cancel_drag() {
+    DRAG_CANCELLED.store(true, Ordering::Relaxed);
+    DRAG_SESSION.with(|s| unsafe {
+        let Some(session) = s.borrow().clone() else { return };
+        let _: () = msg_send![&session, setAnimatesToStartingPositionsOnCancelOrFail: false];
+        let empty: objc2::rc::Allocated<AnyObject> = msg_send_id![class!(NSImage), alloc];
+        let empty: Retained<AnyObject> = msg_send_id![empty, initWithSize: NSSize::new(1.0, 1.0)];
+        let pasteboard_item = class!(NSPasteboardItem) as *const objc2::runtime::AnyClass as *const AnyObject;
+        let classes: Retained<AnyObject> = msg_send_id![class!(NSArray), arrayWithObject: pasteboard_item];
+        let block = block2::RcBlock::new(move |item: *mut AnyObject, _index: isize, _stop: *mut objc2::runtime::Bool| {
+            let frame: NSRect = msg_send![item, draggingFrame];
+            let _: () = msg_send![item, setDraggingFrame: frame, contents: &*empty];
+        });
+        let _: () = msg_send![
+            &session,
+            enumerateDraggingItemsWithOptions: 1usize << 16,
+            forView: std::ptr::null::<AnyObject>(),
+            classes: &*classes,
+            searchOptions: std::ptr::null::<AnyObject>(),
+            usingBlock: &*block
+        ];
+        // Only now: the pictures are found through what the pasteboard holds.
+        let board: Option<Retained<AnyObject>> = msg_send_id![&session, draggingPasteboard];
+        if let Some(board) = board {
+            let _: isize = msg_send![&board, clearContents];
+        }
+    });
+    wake_ui();
 }
 
 /// The operation of a finished drag of our items (DRAG_*), once, for the
@@ -1821,6 +2014,10 @@ pub fn set_drop_operation(op: usize) {
 /// `draggingUpdated:` for winit's view (winit only implements draggingEntered,
 /// which always answers "copy"). Also wakes the UI so it can follow the pointer.
 unsafe extern "C" fn dragging_updated(this: *mut AnyObject, _cmd: objc2::runtime::Sel, _info: *mut AnyObject) -> usize {
+    watch_drag();
+    if drag_active() && drag_cancelled() {
+        return DRAG_NONE;
+    }
     // Only the window under the pointer.
     let window: *const AnyObject = msg_send![this, window];
     let over = WINDOWS.lock().unwrap().iter().find(|w| w.ptr == window as usize).map(|w| w.viewport);
@@ -1830,10 +2027,114 @@ unsafe extern "C" fn dragging_updated(this: *mut AnyObject, _cmd: objc2::runtime
     DROP_OP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Adds `draggingUpdated:` to the window's view. Call once on the main thread
-/// after the window exists.
+/// winit's `draggingEntered:` and `draggingExited:` (on its window delegate), called first by ours.
+static WINIT_ENTERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WINIT_EXITED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+type DragCall<R> = unsafe extern "C" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject) -> R;
+
+/// `draggingEntered:` around winit's: files dragged into one of Challenger's file windows (ours or
+/// from Finder and other programs) are drawn by Challenger there (`app/drag.rs`), so macOS's
+/// pictures of them are made empty. Not with "Reduce motion": then macOS draws them everywhere.
+unsafe extern "C" fn dragging_entered(this: *mut AnyObject, cmd: objc2::runtime::Sel, info: *mut AnyObject) -> objc2::runtime::Bool {
+    let winit = WINIT_ENTERED.load(Ordering::Relaxed);
+    if winit == 0 {
+        return objc2::runtime::Bool::NO;
+    }
+    let files = std::mem::transmute::<usize, DragCall<objc2::runtime::Bool>>(winit)(this, cmd, info);
+    if files.as_bool() && !reduce_motion() {
+        let window: *const AnyObject = msg_send![info, draggingDestinationWindow];
+        if WINDOWS.lock().unwrap().iter().any(|w| w.ptr == window as usize) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hide_drag_images(info)));
+        }
+    }
+    files
+}
+
+/// `draggingExited:` around winit's: the pictures hidden on the way in come back (macOS does not
+/// promise to do that itself).
+unsafe extern "C" fn dragging_exited(this: *mut AnyObject, cmd: objc2::runtime::Sel, info: *mut AnyObject) {
+    let winit = WINIT_EXITED.load(Ordering::Relaxed);
+    if winit != 0 {
+        std::mem::transmute::<usize, DragCall<()>>(winit)(this, cmd, info);
+    }
+    if !info.is_null() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| show_drag_images(info)));
+    }
+}
+
+/// What gives an NSDraggingItem its pictures (`imageComponentsProvider`).
+type Pictures = block2::Block<dyn Fn() -> *mut AnyObject>;
+
+thread_local! {
+    /// How the files dragged in were shown (frame, picture provider), while they are hidden.
+    static HIDDEN: std::cell::RefCell<Vec<(NSRect, Option<block2::RcBlock<dyn Fn() -> *mut AnyObject>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Calls `each` for every file the drag `info` carries (its NSDraggingItem, its number).
+unsafe fn each_dragged_file(info: *mut AnyObject, each: impl Fn(*mut AnyObject, usize) + 'static) {
+    let url = class!(NSURL) as *const objc2::runtime::AnyClass as *const AnyObject;
+    let classes: Retained<AnyObject> = msg_send_id![class!(NSArray), arrayWithObject: url];
+    let yes: Retained<AnyObject> = msg_send_id![class!(NSNumber), numberWithBool: true];
+    let key = NSString::from_str("NSPasteboardURLReadingFileURLsOnlyKey");
+    let options: Retained<AnyObject> = msg_send_id![class!(NSDictionary), dictionaryWithObject: &*yes, forKey: &*key];
+    let block = block2::RcBlock::new(move |item: *mut AnyObject, index: isize, _stop: *mut objc2::runtime::Bool| each(item, index as usize));
+    let _: () = msg_send![
+        info,
+        enumerateDraggingItemsWithOptions: 0usize,
+        forView: std::ptr::null::<AnyObject>(),
+        classes: &*classes,
+        searchOptions: &*options,
+        usingBlock: &*block
+    ];
+}
+
+/// Makes the drag's pictures of files empty (pictures of anything else stay) and keeps them.
+unsafe fn hide_drag_images(info: *mut AnyObject) {
+    let empty: objc2::rc::Allocated<AnyObject> = msg_send_id![class!(NSImage), alloc];
+    let empty: Retained<AnyObject> = msg_send_id![empty, initWithSize: NSSize::new(1.0, 1.0)];
+    HIDDEN.with(|h| h.borrow_mut().clear());
+    each_dragged_file(info, move |item, _| {
+        let frame: NSRect = msg_send![item, draggingFrame];
+        let shown: *mut Pictures = msg_send![item, imageComponentsProvider];
+        HIDDEN.with(|h| h.borrow_mut().push((frame, block2::RcBlock::copy(shown))));
+        let _: () = msg_send![item, setDraggingFrame: frame, contents: &*empty];
+    });
+}
+
+/// Gives the drag back the pictures `hide_drag_images` kept.
+unsafe fn show_drag_images(info: *mut AnyObject) {
+    let hidden = HIDDEN.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    // A called-off drag stays without pictures outside the window too.
+    if hidden.is_empty() || drag_cancelled() {
+        return;
+    }
+    each_dragged_file(info, move |item, index| {
+        let Some((frame, shown)) = hidden.get(index) else { return };
+        let shown: *const Pictures = shown.as_ref().map_or(std::ptr::null(), |b| &**b);
+        let _: () = msg_send![item, setDraggingFrame: *frame];
+        let _: () = msg_send![item, setImageComponentsProvider: shown];
+    });
+}
+
+/// Adds `draggingUpdated:` to the window's view and puts `dragging_entered` around winit's. Call
+/// once on the main thread after the first window exists (all windows share both classes).
 pub fn install_drop_updates() {
     with_current_window(|w| unsafe {
+        let delegate: Option<Retained<AnyObject>> = msg_send_id![w, delegate];
+        if let Some(d) = delegate.filter(|_| WINIT_ENTERED.load(Ordering::Relaxed) == 0) {
+            let cls = objc2::ffi::object_getClass(Retained::as_ptr(&d) as *const objc2::ffi::objc_object);
+            let entered = std::mem::transmute::<DragCall<objc2::runtime::Bool>, unsafe extern "C" fn()>(dragging_entered);
+            let exited = std::mem::transmute::<DragCall<()>, unsafe extern "C" fn()>(dragging_exited);
+            for (name, ours, winit) in [(sel!(draggingExited:), exited, &WINIT_EXITED), (sel!(draggingEntered:), entered, &WINIT_ENTERED)] {
+                let m = objc2::ffi::class_getInstanceMethod(cls, name.as_ptr());
+                // Winit's is known before ours is put in (both on the main thread).
+                if let Some(old) = (!m.is_null()).then(|| objc2::ffi::method_getImplementation(m)).flatten() {
+                    winit.store(old as usize, Ordering::Relaxed);
+                    objc2::ffi::method_setImplementation(m as *mut _, Some(ours));
+                }
+            }
+        }
         let view: Option<Retained<AnyObject>> = msg_send_id![w, contentView];
         let Some(view) = view else { return };
         let cls = objc2::ffi::object_getClass(Retained::as_ptr(&view) as *const objc2::ffi::objc_object);
@@ -1854,6 +2155,8 @@ pub fn start_drag(paths: &[PathBuf]) -> bool {
     if paths.is_empty() || drag_active() {
         return false;
     }
+    // Before AppKit asks what this drag may do.
+    DRAG_CANCELLED.store(false, Ordering::Relaxed);
     let Some(mtm) = MainThreadMarker::new() else { return false };
     let source = {
         let p = DRAG_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
@@ -1922,6 +2225,7 @@ pub fn start_drag(paths: &[PathBuf]) -> bool {
         let session: Option<Retained<AnyObject>> = msg_send_id![&view, beginDraggingSessionWithItems: &*items, event: &*event, source: source];
         let session = session?;
         let _: () = msg_send![&session, setAnimatesToStartingPositionsOnCancelOrFail: true];
+        DRAG_SESSION.with(|s| *s.borrow_mut() = Some(session.clone()));
         Some(())
     })
     .flatten()
@@ -1932,6 +2236,68 @@ pub fn start_drag(paths: &[PathBuf]) -> bool {
         crate::desktop_drop::begin(paths);
     }
     started
+}
+
+#[cfg(test)]
+mod drag_image_tests {
+    use super::*;
+    use objc2::runtime::Bool;
+
+    /// The NSDraggingItem the made-up drag carries.
+    static ITEM: AtomicUsize = AtomicUsize::new(0);
+
+    declare_class!(
+        /// Stands in for macOS's NSDraggingInfo: it has one file.
+        struct FakeDrag;
+
+        unsafe impl ClassType for FakeDrag {
+            type Super = NSObject;
+            type Mutability = mutability::InteriorMutable;
+            const NAME: &'static str = "ChallengerTestFakeDrag";
+        }
+
+        impl DeclaredClass for FakeDrag {}
+
+        unsafe impl FakeDrag {
+            #[method(enumerateDraggingItemsWithOptions:forView:classes:searchOptions:usingBlock:)]
+            fn enumerate(&self, _options: usize, _view: *mut AnyObject, _classes: *mut AnyObject, _search: *mut AnyObject, block: &block2::Block<dyn Fn(*mut AnyObject, isize, *mut Bool)>) {
+                let mut stop = Bool::NO;
+                block.call((ITEM.load(Ordering::Relaxed) as *mut AnyObject, 0, &mut stop));
+            }
+        }
+    );
+
+    /// The width of the picture the item shows (what macOS asks its provider for).
+    unsafe fn shown_width(item: &AnyObject) -> f64 {
+        let provider: *mut Pictures = msg_send![item, imageComponentsProvider];
+        let parts = (*provider).call(()) as *mut objc2_foundation::NSArray<AnyObject>;
+        let image: Retained<AnyObject> = msg_send_id![&*(*parts).objectAtIndex(0), contents];
+        let size: NSSize = msg_send![&*image, size];
+        size.width
+    }
+
+    /// Hidden on the way in, back on the way out, with real AppKit dragging items.
+    #[test]
+    fn pictures_come_back() {
+        unsafe {
+            let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str("/tmp"));
+            let item: objc2::rc::Allocated<AnyObject> = msg_send_id![class!(NSDraggingItem), alloc];
+            let item: Retained<AnyObject> = msg_send_id![item, initWithPasteboardWriter: &*url];
+            let icon: objc2::rc::Allocated<AnyObject> = msg_send_id![class!(NSImage), alloc];
+            let icon: Retained<AnyObject> = msg_send_id![icon, initWithSize: NSSize::new(48.0, 48.0)];
+            let frame = NSRect::new(objc2_foundation::NSPoint::new(10.0, 20.0), NSSize::new(48.0, 48.0));
+            let _: () = msg_send![&item, setDraggingFrame: frame, contents: &*icon];
+            ITEM.store(Retained::as_ptr(&item) as usize, Ordering::Relaxed);
+            let drag: Retained<FakeDrag> = msg_send_id![super(FakeDrag::alloc().set_ivars(())), init];
+            let info = Retained::as_ptr(&drag) as *mut AnyObject;
+            hide_drag_images(info);
+            assert_eq!(shown_width(&item), 1.0);
+            show_drag_images(info);
+            assert_eq!(shown_width(&item), 48.0);
+            let back: NSRect = msg_send![&item, draggingFrame];
+            assert_eq!((back.origin.x, back.size.width), (10.0, 48.0));
+        }
+    }
 }
 
 #[cfg(test)]

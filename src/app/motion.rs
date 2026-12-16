@@ -86,13 +86,13 @@ pub struct Pane {
 
 /// Runs after its target; interrupted half-way it turns round without a jolt.
 #[derive(Clone, Copy)]
-struct Spring {
-    x: f32,
-    v: f32,
+pub(super) struct Spring {
+    pub(super) x: f32,
+    pub(super) v: f32,
 }
 
 impl Spring {
-    fn run(&mut self, target: f32, dt: f32, secs: f32, bounce: bool) {
+    pub(super) fn run(&mut self, target: f32, dt: f32, secs: f32, bounce: bool) {
         // Within 1 % of the target after `secs`.
         let (damping, speed) = if bounce { (0.62, 4.6 / (0.62 * secs)) } else { (1.0, 6.64 / secs) };
         let steps = (dt * 2000.0).ceil().max(1.0);
@@ -353,7 +353,7 @@ impl Door {
 
 /// A sheet sucked into a button above it: first its sides bend towards the button, then it flows
 /// through the funnel.
-struct Genie {
+pub(super) struct Genie {
     sheet: Rect,
     to: Rect,
     bent: f32,
@@ -361,14 +361,14 @@ struct Genie {
 }
 
 impl Genie {
-    fn new(p: f32, sheet: Rect, to: Rect) -> Genie {
+    pub(super) fn new(p: f32, sheet: Rect, to: Rect) -> Genie {
         let smooth = |k: f32| {
             let k = k.clamp(0.0, 1.0);
             k * k * (3.0 - 2.0 * k)
         };
         Genie { sheet, to, bent: smooth(p / 0.5), gone: smooth((p - 0.2) / 0.8) }
     }
-    fn map(&self, p: Pos2) -> Pos2 {
+    pub(super) fn map(&self, p: Pos2) -> Pos2 {
         let (top, bottom) = (self.to.center().y, self.sheet.max.y);
         let y = (p.y - self.gone * (bottom - top)).max(top);
         let down = ((y - top) / (bottom - top)).clamp(0.0, 1.0);

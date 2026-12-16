@@ -83,7 +83,7 @@ impl ChallengerApp {
         let mut close = false;
         let mut install: Option<update::Info> = None;
         let mut cancel = false;
-        egui::Window::new(t("Challenger aktualisieren"))
+        let shown = window(ctx, t("Challenger aktualisieren"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -164,6 +164,7 @@ impl ChallengerApp {
                 }
                 ui.add_space(2.0);
             });
+        opens(ctx, &shown, None);
         if let Some(i) = install {
             u.updater.install(i);
         }

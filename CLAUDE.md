@@ -42,7 +42,10 @@ Every release goes to GitHub **and** to the update server (installed copies only
   the Dock reveals Challenger itself), Finder integration, hide-on-close (`hide_window` / `show_window`, Dock reopen handler added
   to winit's delegate), files on the clipboard (NSPasteboard file URLs, `disk_path` turns decomposed names back into the
   stored spelling), drag source (`start_drag`, NSDraggingSession) and `draggingUpdated:` added to winit's view (winit only
-  reports dropped files, so the drop position comes from `mouse_in_view`; drop targets are collected per frame in `drop_zones`),
+  reports dropped files, so the drop position comes from `mouse_in_view`; drop targets are collected per frame in `drop_zones`,
+  each with the icon of what takes them), `draggingEntered:` / `draggingExited:` put around winit's on its window delegate
+  (files over a file window: macOS's drag pictures are emptied and kept, `hide_drag_images`, and given back on the way out,
+  since macOS does not promise that; not with "Reduce motion"; test `pictures_come_back` with real NSDraggingItems),
   start at login (`set_login_item`: LaunchAgent `com.syntheticdevelopment.challenger.login` in ~/Library/LaunchAgents runs the
   installed app's program with `--hidden`; read at the next login, off = file deleted, never `launchctl bootout`, which would
   also end a Challenger it started; `sync_login_item` points it at the running app's copy at frame 30). `--hidden`: window
@@ -200,11 +203,54 @@ Every release goes to GitHub **and** to the update server (installed copies only
   (`folder_key`) or a frame without the view ends it. `keep_in_view` scrolls the new view to the files that were in sight.
   Views draw only what is in the clip rect (`small_item` too: 20000 files). Test: `CHALLENGER_SHOT_VIEW_AT=0..1` holds it there,
   change the view with `CHALLENGER_SHOT_CLICK` on the ribbon's "Ansicht" tab.
+- `src/app/fold.rs` – the ribbon folding and changing tabs (`fold::show` around its body in `ChallengerApp::ribbon`:
+  `Effect::Slide`, 180 ms, none with "Reduce motion"; the tab stays marked until it has folded, `fold::seen`). Draws the body
+  in place, takes the shapes back and moves them; which shapes belong to one button it reads from egui's widget rects of
+  the pass, so the ribbon's buttons need no change. Nothing can be clicked while it folds, nor while it opens until the
+  buttons are nearly there. Test: `CHALLENGER_SHOT_RIBBON_AT=0..1` holds it there. Two clicks within 0.3 s count as a
+  double click anywhere in egui: on a tab that folds the ribbon again, so space test clicks on tabs.
+- `src/app/long_name.rs` – names too long for their room run out (more and more see-through) instead of being cut off;
+  `NAMES` = `End::Extension`, 36 points: the extension stays whole (`ChallengerApp::kept_end`: not for folders, not with
+  hidden extensions). Used for names in details, list, small icons, tiles, content, Quick access and the navigation pane.
+- `src/app/drag.rs` – files dragged over a window (ours or from Finder): a card with the first name and the count follows
+  the pointer instead of macOS's picture (`ChallengerApp::drag_effect`, after `handle_drop`, which says what is under the
+  pointer); outside the window macOS draws the drag. `DRAGGING` = `Effect::Magnet`, 430 ms: the folder the files would
+  land in (only the real drop target, never one close by) pulls the card to its icon and glows; dropped, the card flies
+  into the icon (content views, Quick access, the folder tree, the Trash, "Dieser Rechner"), into the open folder it
+  fades where it is, refused it flies back to where our drag started. Dragged items are dimmed while away (`drag_set`).
+  None of it with "Reduce motion". The right mouse button calls our drag off (`mac::watch_drag`, polled in `moved`,
+  `draggingUpdated:` and the source window's frames): AppKit cannot end a drag before the button is let go, so
+  `cancel_drag` empties the drag pasteboard (nothing anywhere can take it), refuses every operation and empties its
+  pictures; the card flies back. Test: `CHALLENGER_SHOT_DROP` (frames 40–100) with `CHALLENGER_SHOT_FRAME`
+  (90 = over the folder, 110 / 122 = landing); a real drag (and whether Finder's pictures come back) needs the real mouse.
+- `src/app/popup.rs` – windows inside a Challenger window opening and closing: `POPPING` = `Effect::Genie`, 150 ms,
+  `SEE_THROUGH` 50 %, `BLUR` 7 points (chosen in the lab; "Reduce motion" = no motion, "Reduce transparency" = solid). A new
+  window is made with `window(ctx, title)` in `app.rs` (its frame, no fading by egui), `shade(…)` if it needs one, and
+  noted with `opens(ctx, &shown, shade)`; `ChallengerApp::windows_move` runs `Pops::frame` after all of them: takes the
+  shapes back, puts them on the screen moved. A closed window's last picture plays it backwards (70 % of the time). It grows
+  out of where the mouse was pressed last (within 1 s) or files were dropped (`Pops::from`), else from above.
+  Questions that follow each other share their shade. Test: `CHALLENGER_SHOT_POPUP_AT=0..1` holds the windows there.
+  The progress window is a macOS window of its own: the first time a picture of it opens that way inside the window the job
+  belongs to (`progress_ui::opens_in`), then the real one stands in its place; otherwise, and when it closes, it fades
+  (`mac::show_panel` / `hide_panel`). It is see-through (`mac::panel_glass`: clear NSWindow, blur by the window server with
+  CGSSetWindowBackgroundBlurRadius, the private call winit's `set_blur` uses; OpenGL surface not opaque, `gl_see_through`).
+  Pictures of single windows (`screencapture -l`) show grey instead of that blur, only the real screen has it.
+- `src/app/glass.rs` – frosted glass, the only OpenGL of our own (`eframe::glow`, no further crate): a paint callback
+  right before the window copies the picture so far at half its size, blurs it (Gaussian, across and down, only where the
+  window is) into an egui texture as large as the window; a mesh with the window's shape on the screen shows it. The GL
+  objects exist once (`TOOLS`, all windows share one context). `picture` gives it sharp, for `Effect::Water` (lab only).
+- Dark or light is Challenger's own setting (`dark`, dark by default), never macOS's appearance: `setup_style` sets egui's
+  theme too (`set_theme`), else egui switches to its other, unstyled style when macOS changes (test `system_theme_does_not_win`).
 - `examples/lab/` – the lab, a small window for trying out effects before they go into Challenger (builds in 2 s; shares
-  `src/icons.rs`, `src/app/motion.rs` and `src/app/switch.rs` by `#[path]`). `main.rs`: frame, frame times, `Timing`, list of experiments
+  `src/icons.rs`, `src/app/motion.rs`, `src/app/switch.rs`, `src/app/fold.rs`, `long_name.rs`, `drag.rs`, `popup.rs` and `glass.rs` by `#[path]`; their tests also run with
+  `cargo test --example lab`). `main.rs`: frame, frame times, `Timing`, list of experiments
   (`trait Experiment`); `look.rs`: Challenger's colours and ribbon buttons; `window.rs`: made-up Challenger window with all
-  panes and views, same sizes as in `src/app.rs`; `panes.rs` / `views.rs`: the experiments. Tests: `LAB_TAB=0|1` (panes, views), `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
-  there), `LAB_FROM` / `LAB_TO` (views in ribbon order), `LAB_RIGHT=details`, `LAB_LIGHT=1`; `LAB_BENCH=1` plays every
+  panes and views, same sizes as in `src/app.rs`; `panes.rs` / `views.rs` / `names.rs` (long names running out
+  at the end of their column, `LAB_COMPARE=0` = in the list) / `ribbon.rs` / `dragging.rs` (dragging files with the real mouse onto
+  the made-up folders, or a demo: `LAB_COUNT=1..5` files, `LAB_AT` holds the demo, played frame by frame up to there) /
+  `popups.rs` (windows opening: copy window, shortcuts, question, settings, made up in `dialogs.rs`;
+  `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. Tests: `LAB_TAB=0..5` (in this order, 5 by default), `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
+  there), `LAB_FROM` / `LAB_TO` (views in ribbon order, or ribbon tabs), `LAB_RIGHT=details`, `LAB_LIGHT=1`; `LAB_BENCH=1` plays every
   effect and prints the frame times.
 - `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows; `docs/logo.png` (original) for the README
 - `src/i18n.rs` – translations

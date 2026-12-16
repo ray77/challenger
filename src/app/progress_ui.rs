@@ -6,6 +6,10 @@
 //! below each other, the waiting ones as short rows. Every window hands in its jobs with each frame
 //! (`post`) and gets back what the user wants to stop; `panel` draws them (`app/windows.rs` keeps
 //! the window, `mac.rs` places it).
+//!
+//! The first time it opens like the windows inside Challenger's (`popup::POPPING`): a picture of it
+//! flows out of the button in the window the job belongs to (`opens_in`), then the real one stands
+//! in its place. Where that cannot be seen, and when it closes, it fades.
 
 use super::*;
 use eframe::egui::{ViewportBuilder, ViewportCommand, ViewportId};
@@ -525,8 +529,28 @@ struct Board {
     sizing: u32,
     /// Folded or unfolded just now: the button stays where it is.
     keep_right: bool,
+    /// Under way out of a button of a Challenger window.
+    opening: Option<Opening>,
+    /// What it showed last and since when it is hidden, for fading out.
+    last: BTreeMap<u32, Jobs>,
+    hidden: Option<Instant>,
     /// Test aid: where to save a picture of the window.
     shot: Option<PathBuf>,
+}
+
+struct Opening {
+    win: u32,
+    /// Where it will be, in that window.
+    at: Rect,
+    since: Instant,
+    arrived: bool,
+}
+
+impl Board {
+    fn hide(&mut self) {
+        (self.visible, self.hidden) = (false, Some(Instant::now()));
+        crate::mac::hide_panel(if crate::mac::reduce_motion() { 0.0 } else { popup::POPPING.secs * popup::CLOSING });
+    }
 }
 
 static BOARD: LazyLock<Mutex<Board>> = LazyLock::new(Default::default);
@@ -539,7 +563,8 @@ pub(super) fn post(ctx: &egui::Context, win: u32, running: Vec<Work>, waiting: V
     if asks {
         b.asking.push(win);
     }
-    let had = b.jobs.remove(&win).is_some();
+    let old = b.jobs.remove(&win);
+    let had = old.is_some();
     if !running.is_empty() {
         b.jobs.insert(win, Jobs { running, waiting });
         if !b.wanted {
@@ -548,9 +573,12 @@ pub(super) fn post(ctx: &egui::Context, win: u32, running: Vec<Work>, waiting: V
         }
     }
     if b.jobs.is_empty() {
-        (b.closed, b.placed) = (false, false);
-        if std::mem::take(&mut b.visible) {
-            crate::mac::hide_panel();
+        (b.closed, b.placed, b.opening) = (false, false, None);
+        if let Some(old) = old {
+            b.last = BTreeMap::from([(win, old)]);
+        }
+        if b.visible {
+            b.hide();
         }
     }
     if had || !b.jobs.is_empty() {
@@ -641,19 +669,25 @@ pub(super) fn panel(ctx: &egui::Context) {
     let mut board = BOARD.lock().unwrap();
     let b = &mut *board;
     if ctx.input(|i| i.viewport().close_requested() || (i.modifiers.command && i.key_pressed(Key::W))) {
-        (b.closed, b.visible) = (true, false);
-        crate::mac::hide_panel();
+        (b.closed, b.opening) = (true, None);
+        b.hide();
         // The status bar tells from now on.
         crate::mac::wake_ui();
     }
+    let mini = MINI.load(Relaxed);
+    let bar = crate::mac::panel_title_height().unwrap_or(28.0);
+    see_through(ctx);
     if b.jobs.is_empty() || b.closed {
+        // Fades out.
+        let jobs = if b.jobs.is_empty() { &b.last } else { &b.jobs };
+        if b.hidden.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) && !jobs.is_empty() {
+            draw(ctx, jobs, &mut b.meters, mini, bar);
+        }
         return;
     }
     crate::mac::float_panel(b.asking.first().copied());
     let running: Vec<Instant> = b.jobs.values().flat_map(|j| &j.running).map(|w| w.started).collect();
     b.meters.retain(|started, _| running.contains(started));
-    let mini = MINI.load(Relaxed);
-    let bar = crate::mac::panel_title_height().unwrap_or(28.0);
     let drawn = draw(ctx, &b.jobs, &mut b.meters, mini, bar);
     for (win, stop) in drawn.stops {
         b.stops.push((win, stop));
@@ -684,13 +718,75 @@ pub(super) fn panel(ctx: &egui::Context) {
         (b.sizing, b.keep_right) = (0, false);
     }
     if !b.visible {
-        b.visible = true;
-        let over = b.jobs.keys().next().copied().filter(|_| !std::mem::replace(&mut b.placed, true));
-        crate::mac::show_panel(over);
+        let still = crate::mac::reduce_motion();
+        if b.opening.is_none() {
+            let over = b.jobs.keys().next().copied().filter(|_| !std::mem::replace(&mut b.placed, true));
+            crate::mac::place_panel(over);
+            crate::mac::panel_glass((!crate::mac::reduce_transparency()).then_some(popup::BLUR));
+            let at = over.filter(|w| !still && !b.asking.contains(w) && ctx.zoom_factor() == 1.0).and_then(|w| Some((w, crate::mac::panel_in_window(w)?)));
+            if let Some((win, (x, y))) = at {
+                b.opening = Some(Opening { win, at: Rect::from_min_size(pos2(x, y), drawn.size), since: Instant::now(), arrived: false });
+                ctx.request_repaint_of(windows::viewport_of(win));
+            }
+        }
+        let arrived = b.opening.as_ref().is_some_and(|o| o.arrived);
+        // Long over, if that window is drawn at all.
+        if b.opening.as_ref().is_some_and(|o| !o.arrived && o.since.elapsed() < Duration::from_millis(800)) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        (b.visible, b.hidden) = (true, None);
+        crate::mac::show_panel(if arrived || still { 0.0 } else { popup::POPPING.secs });
+        ctx.request_repaint();
     } else if b.shot.is_some() {
         ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
         ctx.request_repaint();
     }
+}
+
+/// What the window draws see-through is see-through on the screen.
+fn see_through(ctx: &egui::Context) {
+    let clear = |_: egui::PaintCallbackInfo, painter: &eframe::egui_glow::Painter| {
+        use eframe::glow::HasContext;
+        crate::mac::gl_see_through();
+        // SAFETY: eframe made its context current to paint.
+        unsafe {
+            painter.gl().clear_color(0.0, 0.0, 0.0, 0.0);
+            painter.gl().clear(eframe::glow::COLOR_BUFFER_BIT);
+        }
+    };
+    let callback = egui::PaintCallback { rect: ctx.content_rect(), callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(clear)) };
+    ctx.layer_painter(egui::LayerId::background()).add(callback);
+}
+
+/// A frame of Challenger window `win`, before `pops` moves its windows: the progress window opens
+/// there until the real one stands in its place.
+pub(super) fn opens_in(ctx: &egui::Context, win: u32, pops: &mut popup::Pops) {
+    let mut board = BOARD.lock().unwrap();
+    let b = &mut *board;
+    let area = egui::Area::new(egui::Id::new("progress_opens")).order(egui::Order::Tooltip).interactable(false).fade_in(false);
+    let layer = area.layer();
+    let Some(o) = b.opening.as_mut().filter(|o| o.win == win) else { return };
+    if b.visible {
+        b.opening = None;
+        return pops.forget(layer);
+    }
+    let (mini, bar) = (MINI.load(Relaxed), crate::mac::panel_title_height().unwrap_or(28.0));
+    area.fixed_pos(o.at.min).constrain(false).show(ctx, |ui| {
+        let frame = window_frame(ctx).corner_radius(CORNER);
+        ui.painter().add(frame.paint(o.at));
+        ui.set_clip_rect(o.at);
+        if let Some((x, y, size)) = crate::mac::panel_button() {
+            ui.painter().circle_filled(o.at.min + vec2(x, y), size / 2.0, c_border());
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(o.at), |ui| contents(ui, &b.jobs, &mut b.meters, mini, bar));
+    });
+    popup::note(ctx, layer, o.at, None);
+    if pops.opened(layer) {
+        o.arrived = true;
+        ctx.request_repaint_of(viewport());
+    }
+    ctx.request_repaint();
 }
 
 struct Drawn {
@@ -704,31 +800,35 @@ struct Drawn {
 
 const WIDTH: f32 = 588.0;
 const MINI_WIDTH: f32 = 260.0;
+/// Of a macOS window.
+const CORNER: f32 = 16.0;
 
 /// Draws the jobs; `bar`: height of the title bar, whose buttons lie on the content.
 fn draw(ctx: &egui::Context, jobs: &BTreeMap<u32, Jobs>, meters: &mut HashMap<Instant, Meter>, mini: bool, bar: f32) -> Drawn {
+    let fill = window_frame(ctx).fill;
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(fill)).show(ctx, |ui| contents(ui, jobs, meters, mini, bar)).inner
+}
+
+fn contents(ui: &mut Ui, jobs: &BTreeMap<u32, Jobs>, meters: &mut HashMap<Instant, Meter>, mini: bool, bar: f32) -> Drawn {
     let running: Vec<(u32, &Work)> = jobs.iter().flat_map(|(win, j)| j.running.iter().map(|w| (*win, w))).collect();
     let waiting: Vec<(u32, &Waiting)> = jobs.iter().flat_map(|(win, j)| j.waiting.iter().map(|w| (*win, w))).collect();
     let mut out = Drawn { size: vec2(if mini { MINI_WIDTH } else { WIDTH }, 0.0), stops: vec![], fold: false, drag: false };
-    let fill = ctx.style().visuals.window_fill;
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(fill)).show(ctx, |ui| {
-        let screen = ui.max_rect();
-        // Below everything else: the background moves the window.
-        out.drag = ui.interact(screen, ui.id().with("move"), Sense::drag()).drag_started_by(PointerButton::Primary);
-        ui.style_mut().interaction.selectable_labels = false;
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        // As high as it needs to be, not as the window is now.
-        let all = Rect::from_min_size(screen.min, vec2(out.size.x, 10_000.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(all), |ui| {
-            let button = pos2(all.max.x - 20.0, all.min.y + bar / 2.0);
-            out.fold = fold_button(ui, button, mini);
-            if mini {
-                mini_rows(ui, &running, waiting.len(), bar);
-            } else {
-                full(ui, &running, &waiting, bar, meters, &mut out.stops);
-            }
-            out.size.y = ui.min_rect().height().ceil();
-        });
+    let screen = ui.max_rect();
+    // Below everything else: the background moves the window.
+    out.drag = ui.interact(screen, ui.id().with("move"), Sense::drag()).drag_started_by(PointerButton::Primary);
+    ui.style_mut().interaction.selectable_labels = false;
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    // As high as it needs to be, not as the window is now.
+    let all = Rect::from_min_size(screen.min, vec2(out.size.x, 10_000.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(all), |ui| {
+        let button = pos2(all.max.x - 20.0, all.min.y + bar / 2.0);
+        out.fold = fold_button(ui, button, mini);
+        if mini {
+            mini_rows(ui, &running, waiting.len(), bar);
+        } else {
+            full(ui, &running, &waiting, bar, meters, &mut out.stops);
+        }
+        out.size.y = ui.min_rect().height().ceil();
     });
     if out.stops.iter().any(|(_, s)| *s == Stop::All) {
         out.stops = jobs.keys().map(|win| (*win, Stop::All)).collect();

@@ -14,11 +14,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod admin_ui;
+mod drag;
+mod fold;
 mod image_ui;
 mod licenses;
+mod long_name;
 #[allow(dead_code)] // the lab uses all of it
 mod motion;
+mod glass;
 mod picture;
+mod popup;
 mod progress_ui;
 mod remote_ui;
 mod settings_ui;
@@ -560,8 +565,19 @@ pub struct ChallengerApp {
     drag_paths: Vec<PathBuf>,
     /// The drag of our items ended with this operation (crate::mac::DRAG_*).
     drag_end: Option<usize>,
-    /// Places where dragged files can be dropped, collected while drawing this frame.
-    drop_zones: Vec<(Rect, DropDest)>,
+    /// Places where dragged files can be dropped (with the icon of what takes them, or
+    /// `Rect::NOTHING`), collected while drawing this frame.
+    drop_zones: Vec<(Rect, Rect, DropDest)>,
+    /// The card that follows the pointer while files are dragged over the window, what it shows; the
+    /// icon of the item the mouse button went down on, where our drag came from and what it carries
+    /// (dimmed while it is away).
+    drag_fx: drag::Drag,
+    drag_card: Option<drag::Card>,
+    press_icon: Option<Rect>,
+    drag_origin: Option<egui::Pos2>,
+    drag_set: HashSet<PathBuf>,
+    /// The windows inside this one (questions, settings …) opening and closing.
+    pops: popup::Pops,
     /// Files are dragged over the window (or dropped) in this frame.
     dnd_hover: bool,
     /// The dragged paths as reported and as spelled on disk.
@@ -714,6 +730,12 @@ impl ChallengerApp {
             drag_paths: vec![],
             drag_end: None,
             drop_zones: vec![],
+            drag_fx: drag::Drag::default(),
+            drag_card: None,
+            press_icon: None,
+            drag_origin: None,
+            drag_set: HashSet::new(),
+            pops: popup::Pops::default(),
             dnd_hover: false,
             dnd_paths: (vec![], vec![]),
             clip_change: None,
@@ -982,14 +1004,15 @@ impl ChallengerApp {
 
     // ------------------------------------------------------------ drag & drop
 
-    /// `rect` takes dropped files (only collected while files are dragged over the window).
-    fn drop_zone(&mut self, ui: &Ui, rect: Rect, dest: DropDest) {
+    /// `rect` takes dropped files (only collected while files are dragged over the window); `icon`:
+    /// the icon of what takes them (the dragged card is pulled to it and lands there).
+    fn drop_zone(&mut self, ui: &Ui, rect: Rect, icon: Rect, dest: DropDest) {
         if !self.dnd_hover {
             return;
         }
         let r = rect.intersect(ui.clip_rect());
         if r.is_positive() {
-            self.drop_zones.push((r, dest));
+            self.drop_zones.push((r, icon, dest));
         }
     }
 
@@ -1048,8 +1071,15 @@ impl ChallengerApp {
             tab.selected.clear();
             tab.selected.insert(path.clone());
         }
-        let paths = self.selected_paths();
+        // The item under the pointer first: its name is on the card.
+        let mut paths = self.selected_paths();
+        if let Some(i) = paths.iter().position(|p| *p == path) {
+            let first = paths.remove(i);
+            paths.insert(0, first);
+        }
         if crate::mac::start_drag(&paths) {
+            self.drag_origin = self.press_icon.map(|r| r.center());
+            self.drag_set = paths.iter().cloned().collect();
             self.drag_paths = paths;
         }
     }
@@ -1057,13 +1087,18 @@ impl ChallengerApp {
     /// Files dragged over the window (from here, Finder or another program):
     /// highlights the folder under the pointer, tells the drag what a drop would
     /// do, and moves / copies / uploads on drop.
-    fn handle_drop(&mut self, ctx: &egui::Context, central: Rect) {
+    fn handle_drop(&mut self, ctx: &egui::Context, central: Rect) -> Option<Over> {
         let (hovered, dropped) = ctx.input(|i| {
             let paths = |v: &[egui::HoveredFile]| v.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>();
             (paths(&i.raw.hovered_files), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>())
         });
         if hovered.is_empty() && dropped.is_empty() {
-            return;
+            return None;
+        }
+        // Our drag was called off with the right mouse button: nothing takes it.
+        if crate::mac::drag_active() && crate::mac::drag_cancelled() {
+            crate::mac::set_drop_operation(crate::mac::DRAG_NONE);
+            return None;
         }
         // Names as stored on disk (drags hand them out decomposed); once per drag.
         let raw = if dropped.is_empty() { &hovered } else { &dropped };
@@ -1074,32 +1109,41 @@ impl ChallengerApp {
         let (hovered, dropped) = if dropped.is_empty() { (fixed, vec![]) } else { (vec![], fixed) };
         // Below the items: the open folder itself.
         match &self.tab().loc {
-            Loc::Dir(d) => self.drop_zones.push((central, DropDest::Dir(d.clone()))),
-            Loc::Remote { .. } if !self.read_only_here() => self.drop_zones.push((central, DropDest::Remote)),
+            Loc::Dir(d) => self.drop_zones.push((central, Rect::NOTHING, DropDest::Dir(d.clone()))),
+            Loc::Remote { .. } if !self.read_only_here() => self.drop_zones.push((central, Rect::NOTHING, DropDest::Remote)),
             _ => {}
         }
         let pos = self.shot_drop().map(|(p, _)| p).or_else(|| crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y)));
         let zone = pos.and_then(|p| {
             self.drop_zones
                 .iter()
-                .filter(|(r, _)| r.contains(p))
+                .filter(|(r, _, _)| r.contains(p))
                 .min_by(|a, b| a.0.area().total_cmp(&b.0.area()))
                 .cloned()
         });
         let srcs = if dropped.is_empty() { &hovered } else { &dropped };
-        let op = zone.as_ref().and_then(|(_, d)| self.drop_op(srcs, d));
+        let op = zone.as_ref().and_then(|(_, _, d)| self.drop_op(srcs, d));
         crate::mac::set_drop_operation(match op {
             Some(DropOp::Move) | Some(DropOp::Trash) => crate::mac::DRAG_MOVE,
             Some(DropOp::Copy) | Some(DropOp::Upload) => crate::mac::DRAG_COPY,
             None => crate::mac::DRAG_NONE,
         });
+        // The icon the card is pulled to and lands in.
+        let icon = zone.as_ref().filter(|_| op.is_some()).map(|z| z.1).filter(|r| r.is_positive());
+        let at = pos.unwrap_or_default();
         if !dropped.is_empty() {
-            if let (Some((_, dest)), Some(op)) = (zone, op) {
+            let land = match op {
+                Some(_) => icon.map_or(drag::Land::Here, drag::Land::Into),
+                None => drag::Land::Back,
+            };
+            if let (Some((_, _, dest)), Some(op)) = (zone, op) {
+                // The progress window or a question opens from there.
+                self.pops.from(ctx, icon.unwrap_or(Rect::from_center_size(at, vec2(16.0, 16.0))));
                 self.perform_drop(dropped, dest, op);
             }
-            return;
+            return Some(Over::Drop { at, land });
         }
-        if let (Some((r, dest)), Some(_)) = (&zone, op) {
+        if let (Some((r, _, dest)), Some(_)) = (&zone, op) {
             if *dest == DropDest::Remote {
                 self.paint_upload_hint(ctx, central);
             } else {
@@ -1111,6 +1155,72 @@ impl ChallengerApp {
         }
         // Keep following the pointer (AppKit only reports drag movements now and then).
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        Some(Over::Hover { paths: hovered, at, target: icon })
+    }
+
+    /// The card that follows the pointer while files are dragged over the window, ours or from
+    /// another program (macOS's own picture is hidden here, `mac::hide_drag_images`), pulled to the
+    /// folder it would land in and flying into it. Outside the window macOS draws the drag.
+    fn drag_effect(&mut self, ctx: &egui::Context, over: Option<Over>) {
+        let style = drag::DRAGGING;
+        if crate::mac::reduce_motion() {
+            self.drag_fx = drag::Drag::default();
+            return;
+        }
+        let dt = ctx.input(|i| i.stable_dt).min(1.0 / 30.0);
+        // Called off with the right mouse button: back where they came from, no longer away.
+        if crate::mac::drag_active() && crate::mac::drag_cancelled() && self.drag_fx.dragging() {
+            self.drag_fx.land(drag::Land::Back, style);
+            self.drag_set.clear();
+        }
+        match over {
+            Some(Over::Hover { paths, at, target }) => {
+                if !self.drag_fx.dragging() {
+                    self.drag_card = Some(self.drag_card_for(&paths));
+                    let origin = if self.drag_set.is_empty() { None } else { self.drag_origin };
+                    self.drag_fx.start(paths.len(), origin, at);
+                }
+                self.drag_fx.step(dt, Some(at), target, style);
+            }
+            Some(Over::Drop { at, land }) => {
+                self.drag_fx.step(dt, Some(at), None, style);
+                self.drag_fx.land(land, style);
+            }
+            None => {
+                if self.drag_fx.dragging() {
+                    // Let go here where nothing takes them (or called off): back; else the pointer
+                    // left the window and macOS draws them now.
+                    let at = crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y));
+                    if at.is_some_and(|p| ctx.content_rect().contains(p)) && !crate::mac::mouse_down() {
+                        self.drag_fx.land(drag::Land::Back, style);
+                    } else {
+                        self.drag_fx.vanish();
+                    }
+                }
+                self.drag_fx.step(dt, None, None, style);
+            }
+        }
+        if let (true, Some(card)) = (self.drag_fx.moving(), &self.drag_card) {
+            self.drag_fx.draw(ctx, card, drag::Colors { card: c_bar(), text: c_text(), border: c_sel_border() }, style);
+            ctx.request_repaint();
+        }
+    }
+
+    /// What the card shows of these files: the first few, how many.
+    fn drag_card_for(&self, paths: &[PathBuf]) -> drag::Card {
+        let files = paths.iter().take(5).map(|p| {
+            let is_dir = p.is_dir();
+            let name = fsops::shown_name(p);
+            let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let dot = name.rfind('.').filter(|i| *i > 0 && !is_dir);
+            let (name, keep) = match dot {
+                Some(i) if !self.show_ext => (name[..i].to_string(), 0),
+                Some(i) if name.len() - i <= 12 => (name.clone(), name.len() - i),
+                _ => (name, 0),
+            };
+            (name, keep, fsops::kind_of(is_dir, &ext))
+        });
+        drag::Card { files: files.collect(), count: paths.len() }
     }
 
     /// Test aid CHALLENGER_SHOT_DROP="x,y;/path/a|/path/b": the files are dragged
@@ -1144,6 +1254,7 @@ impl ChallengerApp {
     /// The drag of our items is over: things may have moved (Finder, Trash) – reload.
     fn finish_drag(&mut self) {
         let Some(op) = self.drag_end.take() else { return };
+        self.drag_set.clear();
         let paths = std::mem::take(&mut self.drag_paths);
         // Dropped on the desktop: Challenger's own copy, not Finder's.
         if let Some((desktop, cut)) = crate::desktop_drop::take() {
@@ -1995,11 +2106,16 @@ impl ChallengerApp {
             }
         });
         x += 66.0;
+        // The tab stays marked until its body has folded.
+        let body_id = ui.id().with("ribbon body");
+        let marked = self.ribbon_open || fold::seen(ui.ctx(), body_id);
+        let mut tab_at = [Rect::NOTHING; 3];
         for (t, label) in [(RibbonTab::Start, t("Start")), (RibbonTab::Share, t("Freigeben")), (RibbonTab::View, t("Ansicht"))] {
             let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.5), c_text());
             let r = Rect::from_min_size(pos2(x, hdr.min.y), vec2(g.size().x + 34.0, 30.0));
             let resp = ui.interact(r, ui.id().with(("rtab", label)), Sense::click());
-            let active = self.ribbon_open && self.ribbon_tab == t;
+            tab_at[t as usize] = r;
+            let active = marked && self.ribbon_tab == t;
             if active {
                 ui.painter().rect_filled(r, CornerRadius::ZERO, c_bar());
                 ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, c_border()));
@@ -2039,24 +2155,24 @@ impl ChallengerApp {
         if cres.on_hover_text(if self.ribbon_open { t("Menüband minimieren (⌘-F1)") } else { t("Menüband erweitern (⌘-F1)") }).clicked() {
             self.ribbon_open = !self.ribbon_open;
         }
-        if !self.ribbon_open {
-            return;
-        }
-        // Ribbon body
-        let body_h = 118.0;
-        let (body, _) = ui.allocate_exact_size(vec2(ui.available_width(), body_h), Sense::hover());
-        ui.painter().rect_filled(body, CornerRadius::ZERO, c_bar());
-        ui.painter().line_segment([body.left_top(), body.right_top()], Stroke::new(1.0, c_border()));
-        let mut child = ui.new_child(
-            egui::UiBuilder::new().max_rect(body.shrink2(vec2(6.0, 4.0))).layout(Layout::left_to_right(Align::Min)),
-        );
-        child.set_clip_rect(body);
-        child.spacing_mut().item_spacing = vec2(2.0, 0.0);
-        match self.ribbon_tab {
-            RibbonTab::Start => self.ribbon_start(&mut child),
-            RibbonTab::Share => self.ribbon_share(&mut child),
-            RibbonTab::View => self.ribbon_view(&mut child),
-        }
+        // Ribbon body: slides out from below the tabs (none with macOS's "Reduce motion").
+        // Test aid: CHALLENGER_SHOT_RIBBON_AT=0..1 holds it there.
+        let effect = if crate::mac::reduce_motion() { fold::Effect::Cut } else { fold::Effect::Slide };
+        let motion = fold::Motion { effect, secs: 0.18, held: std::env::var("CHALLENGER_SHOT_RIBBON_AT").ok().and_then(|v| v.parse().ok()) };
+        let tab = self.ribbon_tab as usize;
+        let body = fold::Body { open: self.ribbon_open, height: 118.0, fill: c_bar(), tab, button: tab_at[tab] };
+        fold::show(ui, body_id, body, motion, |ui| {
+            let body = ui.max_rect();
+            ui.painter().line_segment([body.left_top(), body.right_top()], Stroke::new(1.0, c_border()));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(vec2(6.0, 4.0))).layout(Layout::left_to_right(Align::Min)));
+            child.set_clip_rect(body);
+            child.spacing_mut().item_spacing = vec2(2.0, 0.0);
+            match self.ribbon_tab {
+                RibbonTab::Start => self.ribbon_start(&mut child),
+                RibbonTab::Share => self.ribbon_share(&mut child),
+                RibbonTab::View => self.ribbon_view(&mut child),
+            }
+        });
     }
 
     fn ribbon_start(&mut self, ui: &mut Ui) {
@@ -2529,7 +2645,7 @@ impl ChallengerApp {
                         icons::folder_badge(pa, r, &badge);
                     });
                     let r = resp.rect;
-                    self.drop_zone(ui, r, DropDest::Dir(p.clone()));
+                    self.drop_zone(ui, r, nav_icon(r, 1), DropDest::Dir(p.clone()));
                     icons::pin(ui.painter(), Rect::from_center_size(pos2(r.max.x - 18.0, r.center().y), vec2(13.0, 13.0)), c_muted());
                     if resp.clicked() {
                         self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
@@ -2586,7 +2702,7 @@ impl ChallengerApp {
                     if resp.clicked() {
                         self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
                     }
-                    self.drop_zone(ui, resp.rect, DropDest::Dir(p.clone()));
+                    self.drop_zone(ui, resp.rect, nav_icon(resp.rect, 1), DropDest::Dir(p.clone()));
                     self.dir_context_menu(&resp, &p);
                 }
                 let drives: Vec<(String, PathBuf)> = self.drives.iter().map(|d| (d.name.clone(), d.path.clone())).collect();
@@ -2606,7 +2722,7 @@ impl ChallengerApp {
             if let Some(t) = fsops::trash_dir() {
                 let sel = cur == Loc::Dir(t.clone());
                 let resp = nav_row(ui, 0, None, sel, crate::i18n::t("Papierkorb"), |p, r| icons::trash(p, r, c_muted())).1;
-                self.drop_zone(ui, resp.rect, DropDest::Trash);
+                self.drop_zone(ui, resp.rect, nav_icon(resp.rect, 0), DropDest::Trash);
                 if resp.clicked() {
                     if !t.is_dir() {
                         let _ = std::fs::create_dir_all(&t);
@@ -2643,7 +2759,7 @@ impl ChallengerApp {
         if resp.clicked() {
             self.pending.push(Action::Navigate(Loc::Dir(path.to_path_buf())));
         }
-        self.drop_zone(ui, resp.rect, DropDest::Dir(path.to_path_buf()));
+        self.drop_zone(ui, resp.rect, nav_icon(resp.rect, depth), DropDest::Dir(path.to_path_buf()));
         self.dir_context_menu(&resp, path);
         if open && depth < 30 {
             let show_hidden = self.show_hidden;
@@ -2886,14 +3002,22 @@ impl ChallengerApp {
         self.scroll_to = to;
     }
 
-    fn click_select(&mut self, vis: &[usize], k: usize, resp: &egui::Response, ui: &Ui) {
+    /// `icon`: where the item's icon is.
+    fn click_select(&mut self, vis: &[usize], k: usize, resp: &egui::Response, ui: &Ui, icon: Rect) {
         self.long_press_rename(vis, k, resp, ui);
+        if resp.is_pointer_button_down_on() {
+            self.press_icon = Some(icon);
+        }
         if self.dnd_hover {
             let e = &self.tabs[self.active].entries[vis[k]];
             if e.is_dir && !crate::remote::is_virtual(&e.path) && !is_package(&e.path) {
                 let p = e.path.clone();
-                self.drop_zone(ui, resp.rect, DropDest::Dir(p));
+                self.drop_zone(ui, resp.rect, icon, DropDest::Dir(p));
             }
+        }
+        // Away while it is dragged.
+        if !self.drag_set.is_empty() && self.drag_set.contains(&self.tabs[self.active].entries[vis[k]].path) {
+            ui.painter().rect_filled(resp.rect, CornerRadius::same(3), c_bg().gamma_multiply(0.55));
         }
         let m = ui.input(|i| i.modifiers);
         let tab = &mut self.tabs[self.active];
@@ -3282,7 +3406,9 @@ impl ChallengerApp {
                                 let er = Rect::from_min_max(pos2(x + 30.0, rect.min.y + 2.0), pos2(x + cs.width - 6.0, rect.max.y - 2.0));
                                 self.rename_field(ui, er);
                             } else {
-                                clip.text(pos2(x + 32.0, rect.center().y), Align2::LEFT_CENTER, self.shown_name(&e), FontId::proportional(13.0), tc);
+                                // Up to a little before the next column.
+                                let font = FontId::proportional(13.0);
+                                long_name::draw(&clip, pos2(x + 32.0, rect.center().y), cs.width - 40.0, &self.shown_name(&e), self.kept_end(&e), font, tc, long_name::NAMES);
                             }
                         }
                         Col::Date => {
@@ -3327,7 +3453,7 @@ impl ChallengerApp {
                     );
                 }
                 if !renaming {
-                    self.click_select(vis, k, &resp, ui);
+                    self.click_select(vis, k, &resp, ui, icon_in(rect));
                     self.item_menu(&resp, &e.path, e.is_dir);
                 }
                 items.done(ui, file_key(&e.path), &self.shown_name(&e), rect, icon_in(rect));
@@ -3419,14 +3545,10 @@ impl ChallengerApp {
         if renaming {
             self.rename_field(ui, Rect::from_min_max(pos2(rect.min.x + 28.0, rect.min.y + 2.0), rect.max - vec2(2.0, 2.0)));
         } else {
-            ui.painter().with_clip_rect(rect.shrink(2.0)).text(
-                pos2(rect.min.x + 30.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                self.shown_name(&e),
-                FontId::proportional(13.0),
-                c_text(),
-            );
-            self.click_select(vis, k, &resp, ui);
+            let at = pos2(rect.min.x + 30.0, rect.center().y);
+            let font = FontId::proportional(13.0);
+            long_name::draw(&ui.painter().with_clip_rect(rect.shrink(2.0)), at, rect.width() - 34.0, &self.shown_name(&e), self.kept_end(&e), font, c_text(), long_name::NAMES);
+            self.click_select(vis, k, &resp, ui, ir);
             self.item_menu(&resp, &e.path, e.is_dir);
         }
         items.done(ui, file_key(&e.path), &self.shown_name(&e), rect, ir);
@@ -3508,7 +3630,7 @@ impl ChallengerApp {
                     job.wrap.break_anywhere = true;
                     let g = ui.painter().layout_job(job);
                     ui.painter().galley(pos2(tr.center().x, tr.min.y), g, c_text());
-                    self.click_select(vis, k, &resp, ui);
+                    self.click_select(vis, k, &resp, ui, ir);
                     self.item_menu(&resp, &e.path, e.is_dir);
                 }
                 items.done(ui, file_key(&e.path), &self.shown_name(&e), rect, ir);
@@ -3651,7 +3773,7 @@ impl ChallengerApp {
         if renaming {
             self.rename_field(ui, Rect::from_min_size(pos2(tx, y + name_h / 2.0 - 11.0), vec2(rect.max.x - tx - 6.0, 22.0)));
         } else {
-            clip.galley(pos2(tx, y), elided(ui, self.shown_name(e), name_font.clone(), c_text(), left_w), c_text());
+            long_name::draw(&clip, pos2(tx, y + name_h / 2.0), left_w, &self.shown_name(e), self.kept_end(e), name_font.clone(), c_text(), long_name::NAMES);
         }
         y += name_h + gap;
         for l in &lines {
@@ -3667,7 +3789,7 @@ impl ChallengerApp {
             }
         }
         if !renaming {
-            self.click_select(vis, k, &resp, ui);
+            self.click_select(vis, k, &resp, ui, ir);
             self.item_menu(&resp, &e.path, e.is_dir);
         }
     }
@@ -3747,7 +3869,7 @@ impl ChallengerApp {
                     };
                     let tx = r.min.x + 80.0;
                     let clip = ui.painter().with_clip_rect(r);
-                    clip.text(pos2(tx, r.min.y + 22.0), Align2::LEFT_CENTER, &name, FontId::proportional(15.0), c_text());
+                    long_name::draw(&clip, pos2(tx, r.min.y + 22.0), r.max.x - tx - 6.0, &name, 0, FontId::proportional(15.0), c_text(), long_name::NAMES);
                     clip.text(pos2(tx, r.min.y + 48.0), Align2::LEFT_CENTER, sub, FontId::proportional(14.0), c_muted());
                     icons::pin(ui.painter(), Rect::from_center_size(pos2(tx + 8.0, r.min.y + 74.0), vec2(13.0, 13.0)), c_muted());
                     if resp.clicked() {
@@ -3792,13 +3914,9 @@ impl ChallengerApp {
                     ui.painter().rect_filled(row, CornerRadius::ZERO, c_stripe());
                 }
                 icons::for_kind(ui.painter(), Rect::from_center_size(pos2(row.min.x + 16.0, rect.center().y), vec2(17.0, 17.0)), fsops::kind_of(false, &f.ext()));
-                ui.painter().with_clip_rect(Rect::from_min_max(row.min, pos2(row.min.x + name_w, rect.max.y))).text(
-                    pos2(row.min.x + 32.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    self.shown_name(&f),
-                    FontId::proportional(13.0),
-                    c_text(),
-                );
+                let at = pos2(row.min.x + 32.0, rect.center().y);
+                let font = FontId::proportional(13.0);
+                long_name::draw(ui.painter(), at, name_w - 40.0, &self.shown_name(&f), self.kept_end(&f), font, c_text(), long_name::NAMES);
                 ui.painter().with_clip_rect(rect).text(
                     pos2(row.min.x + name_w + 10.0, rect.center().y),
                     Align2::LEFT_CENTER,
@@ -3847,6 +3965,15 @@ impl ChallengerApp {
         files
     }
 
+    /// How much of the end of `shown_name` stays whole when the name runs out (`long_name`): the
+    /// extension, if it is shown. Folders keep nothing.
+    fn kept_end(&self, e: &Entry) -> usize {
+        if e.is_dir || !self.show_ext {
+            return 0;
+        }
+        e.name.rfind('.').filter(|i| *i > 0 && e.name.len() - i <= 12).map_or(0, |i| e.name.len() - i)
+    }
+
     fn shown_name(&self, e: &Entry) -> String {
         if self.show_ext || e.is_dir {
             return e.name.clone();
@@ -3870,7 +3997,7 @@ impl ChallengerApp {
             for (k, (name, p)) in folders.iter().enumerate() {
                 let r = Rect::from_min_size(area.min + vec2(16.0 + (k % per_row) as f32 * (tile.x + 8.0), (k / per_row) as f32 * (tile.y + 6.0)), tile);
                 let resp = ui.interact(r, ui.id().with(("pcf", k)), Sense::click());
-                self.drop_zone(ui, r, DropDest::Dir(p.clone()));
+                self.drop_zone(ui, r, Rect::from_center_size(pos2(r.min.x + 30.0, r.center().y), vec2(36.0, 36.0)), DropDest::Dir(p.clone()));
                 if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(6), c_hover());
                 }
@@ -3897,7 +4024,7 @@ impl ChallengerApp {
                 let r = Rect::from_min_size(area.min + vec2(16.0 + (k % per_row) as f32 * (tile.x + 8.0), (k / per_row) as f32 * (tile.y + 6.0)), tile);
                 let resp = ui.interact(r, ui.id().with(("drv", k)), Sense::click());
                 if image.is_none() {
-                    self.drop_zone(ui, r, DropDest::Dir(p.clone()));
+                    self.drop_zone(ui, r, Rect::from_center_size(pos2(r.min.x + 30.0, r.center().y), vec2(40.0, 40.0)), DropDest::Dir(p.clone()));
                 }
                 if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(6), c_hover());
@@ -4781,6 +4908,19 @@ impl ChallengerApp {
         }
     }
 
+    /// After all windows of the frame: moves those that open or close, blurs what lies behind them.
+    fn windows_move(&mut self, ctx: &egui::Context) {
+        let mut motion = popup::POPPING;
+        if crate::mac::reduce_motion() {
+            motion.effect = popup::Effect::Cut;
+        }
+        // Test aid: held there (0 = closed, 1 = open).
+        motion.held = self.screenshot.as_ref().and_then(|_| std::env::var("CHALLENGER_SHOT_POPUP_AT").ok()?.parse().ok());
+        progress_ui::opens_in(ctx, self.win, &mut self.pops);
+        self.pops.blur = if crate::mac::reduce_transparency() { 0.0 } else { popup::BLUR };
+        self.pops.frame(ctx, motion);
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.compress_dialogs(ctx);
         self.extract_dialogs(ctx);
@@ -4899,13 +5039,7 @@ impl ChallengerApp {
             let title = if multi { tf("Eigenschaften von {} Elementen", &[&paths.len()]) } else { tf("Eigenschaften von {}", &[&e.name]) };
             // Dark shade behind, like a dialog.
             let screen = ctx.content_rect();
-            egui::Area::new(egui::Id::new("props_shade"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(screen.min)
-                .show(ctx, |ui| {
-                    let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 40));
-                });
+            let behind = shade(ctx, "props_shade", egui::Order::Foreground);
             // A normal, resizable window: it keeps the size the person dragged it to
             // (also after a restart); long texts wrap inside instead of widening it.
             let size = self.props_size;
@@ -4916,7 +5050,7 @@ impl ChallengerApp {
             let fit_h = fit_h.min(screen.height() - 80.0).max(160.0);
             let mut ok_h = 0.0;
             let mut content_h = 0.0;
-            let mut win_b = egui::Window::new(&title);
+            let mut win_b = window(ctx, &title);
             // Every time it opens: centred in the main window (the size stays as dragged).
             if self.props_delta.is_none() {
                 win_b = win_b.current_pos(screen.center());
@@ -5052,6 +5186,7 @@ impl ChallengerApp {
                         .y;
                     });
                 });
+            opens(ctx, &win, Some(behind));
             if win.is_some() {
                 // Remember the (inner) size the window was dragged to.
                 // The measured size differs from the requested one by a fixed amount
@@ -5956,6 +6091,7 @@ impl ChallengerApp {
             self.long_press_done = None;
             self.long_press_target = None;
             self.drag_this_press = false;
+            self.press_icon = None;
         }
         self.screenshot_step(ctx);
         self.poll_changes(ctx);
@@ -6002,13 +6138,19 @@ impl ChallengerApp {
             .response
             .rect;
         self.maybe_start_drag(ctx);
-        self.handle_drop(ctx, central);
+        // The window our drag came from watches for the right mouse button (it calls the drag off).
+        if crate::mac::drag_active() && !self.drag_paths.is_empty() {
+            crate::mac::watch_drag();
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+        let over = self.handle_drop(ctx, central);
+        self.drag_effect(ctx, over);
 
         self.dialogs(ctx);
         self.server_manager(ctx);
         if self.show_help {
             let mut open = true;
-            egui::Window::new(t("Tastenkürzel"))
+            let shown = window(ctx, t("Tastenkürzel"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -6057,6 +6199,7 @@ impl ChallengerApp {
                     });
                     ui.add_space(6.0);
                 });
+            opens(ctx, &shown, None);
             self.show_help = open;
         }
         if self.show_about {
@@ -6064,7 +6207,7 @@ impl ChallengerApp {
             let mut open = true;
             let mut ok = false;
             let mut check_update = false;
-            egui::Window::new(t("Über Challenger"))
+            let shown = window(ctx, t("Über Challenger"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -6098,6 +6241,7 @@ impl ChallengerApp {
                         ui.add_space(4.0);
                     });
                 });
+            opens(ctx, &shown, None);
             if !open || ok {
                 self.show_about = false;
             }
@@ -6108,6 +6252,7 @@ impl ChallengerApp {
         }
         self.licenses_window(ctx);
         self.update_window(ctx);
+        self.windows_move(ctx);
 
         let acts = std::mem::take(&mut self.pending);
         for a in acts {
@@ -6135,6 +6280,9 @@ fn fonts() -> egui::FontDefinitions {
 }
 
 fn setup_style(ctx: &egui::Context) {
+    // Challenger's own choice, not macOS's appearance: egui keeps a style for light and dark and
+    // would take the one of the system, which we never set up.
+    ctx.set_theme(if dark() { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.set_visuals(if dark() { egui::Visuals::dark() } else { egui::Visuals::light() });
     ctx.style_mut(|s| {
         s.spacing.button_padding = vec2(10.0, 4.0);
@@ -6163,6 +6311,7 @@ fn setup_style(ctx: &egui::Context) {
         s.visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
         s.visuals.text_cursor.stroke = Stroke::new(1.5, c_text());
         s.visuals.window_corner_radius = CornerRadius::same(2);
+        s.visuals.window_highlight_topmost = false;
         s.visuals.menu_corner_radius = CornerRadius::ZERO;
         s.visuals.window_fill = pick((43, 43, 43), (255, 255, 255));
         s.visuals.window_stroke = Stroke::new(1.0, c_border());
@@ -6430,9 +6579,22 @@ fn nav_row(
             chev_clicked = true;
         }
     }
-    paint(ui.painter(), Rect::from_center_size(pos2(x + 30.0, rect.center().y), vec2(16.0, 16.0)));
-    ui.painter().with_clip_rect(r).text(pos2(x + 46.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), c_text());
+    paint(ui.painter(), nav_icon(rect, depth));
+    long_name::draw(&ui.painter().with_clip_rect(r), pos2(x + 46.0, rect.center().y), r.max.x - x - 50.0, label, 0, FontId::proportional(13.0), c_text(), long_name::NAMES);
     (chev_clicked, resp)
+}
+
+/// Files dragged over the window in this frame (`handle_drop`, for `drag_effect`): over the window,
+/// with the icon of the folder they would land in, or dropped there.
+enum Over {
+    Hover { paths: Vec<PathBuf>, at: egui::Pos2, target: Option<Rect> },
+    Drop { at: egui::Pos2, land: drag::Land },
+}
+
+/// Where `nav_row` draws the icon of a row at this depth.
+fn nav_icon(row: Rect, depth: usize) -> Rect {
+    let x = row.min.x + 4.0 + depth as f32 * 14.0;
+    Rect::from_center_size(pos2(x + 30.0, row.center().y), vec2(16.0, 16.0))
 }
 
 fn nav_sep(ui: &mut Ui) {
@@ -6448,16 +6610,36 @@ fn section_title(ui: &mut Ui, t: &str) {
     ui.add_space(6.0);
 }
 
-fn modal(ctx: &egui::Context, title: &str, add: impl FnOnce(&mut Ui)) {
+/// A window inside Challenger's: see-through, what lies behind it is blurred. It opens and closes
+/// with `popup::POPPING`, if it is noted with `opens` when shown.
+fn window<'a>(ctx: &egui::Context, title: impl Into<egui::WidgetText>) -> egui::Window<'a> {
+    egui::Window::new(title).frame(window_frame(ctx)).fade_in(false).fade_out(false)
+}
+
+fn window_frame(ctx: &egui::Context) -> egui::Frame {
+    popup::frame(ctx, if crate::mac::reduce_transparency() { 0.0 } else { popup::SEE_THROUGH })
+}
+
+/// `shown` is what `window(…).show` gave back, `shade` lies behind it.
+fn opens<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>, shade: Option<egui::LayerId>) {
+    if let Some(s) = shown {
+        popup::note(ctx, s.response.layer_id, s.response.rect, shade);
+    }
+}
+
+/// Darkens what lies behind a window and catches the clicks.
+fn shade(ctx: &egui::Context, id: &str, order: egui::Order) -> egui::LayerId {
     let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::new("modal_shade"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 40));
-        });
-    egui::Window::new(title)
+    let area = egui::Area::new(egui::Id::new(id)).order(order).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
+        let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+        ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 40));
+    });
+    area.response.layer_id
+}
+
+fn modal(ctx: &egui::Context, title: &str, add: impl FnOnce(&mut Ui)) {
+    let behind = shade(ctx, "modal_shade", egui::Order::Middle);
+    let shown = window(ctx, title)
         .id(egui::Id::new(("modal", title)))
         .collapsible(false)
         .resizable(false)
@@ -6469,6 +6651,7 @@ fn modal(ctx: &egui::Context, title: &str, add: impl FnOnce(&mut Ui)) {
         .max_width(520.0)
         .default_height(10.0)
         .show(ctx, add);
+    opens(ctx, &shown, Some(behind));
 }
 
 fn pins_file() -> Option<PathBuf> {
@@ -7180,4 +7363,22 @@ fn delete_error(p: &Path, e: &std::io::Error) -> String {
 
 fn i_modifiers_any(ui: &Ui) -> bool {
     ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.alt || i.modifiers.ctrl)
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    /// macOS switching between light and dark (e.g. "Auto") must not change Challenger's look:
+    /// egui keeps a style for each and takes the one the system reports.
+    #[test]
+    fn system_theme_does_not_win() {
+        for system in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let _ = ctx.run(egui::RawInput { system_theme: Some(system), ..Default::default() }, |_| {});
+            assert_eq!(ctx.style().visuals.dark_mode, dark(), "{system:?}");
+            assert_eq!(ctx.style().spacing.interact_size.y, 24.0, "{system:?}");
+        }
+    }
 }

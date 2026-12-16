@@ -102,10 +102,7 @@ impl ChallengerApp {
             return;
         }
         let screen = ctx.content_rect();
-        egui::Area::new(egui::Id::new("settings_shade")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 40));
-        });
+        let behind = shade(ctx, "settings_shade", egui::Order::Middle);
         // The same size for every tab; small windows scroll.
         let height = (screen.height() - 130.0).clamp(160.0, 480.0);
         // A window opened from here (or the update window) stays in front: a click on this one
@@ -118,7 +115,7 @@ impl ChallengerApp {
             && self.extract_pw.is_none()
             && !self.update.as_ref().is_some_and(|u| u.visible);
         let mut open = true;
-        egui::Window::new(t("Einstellungen"))
+        let shown = window(ctx, t("Einstellungen"))
             .id(egui::Id::new("settings"))
             .open(&mut open)
             .collapsible(false)
@@ -141,6 +138,7 @@ impl ChallengerApp {
                     }
                 });
             });
+        opens(ctx, &shown, Some(behind));
         if !open || (on_top && ctx.input(|i| i.key_pressed(Key::Escape) || (i.modifiers.command && i.key_pressed(Key::W)))) {
             self.show_settings = false;
         }

@@ -66,7 +66,7 @@ impl ChallengerApp {
         let screen = ctx.content_rect();
         let size = vec2((screen.width() - 40.0).min(800.0), (screen.height() - 90.0).min(520.0));
         let mut open = true;
-        egui::Window::new(t("Lizenzen"))
+        let shown = window(ctx, t("Lizenzen"))
             .id(egui::Id::new("licenses"))
             .open(&mut open)
             .collapsible(false)
@@ -123,6 +123,7 @@ impl ChallengerApp {
                     });
                 });
             });
+        opens(ctx, &shown, None);
         self.licenses = Some(sel);
         if !open || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.licenses = None;

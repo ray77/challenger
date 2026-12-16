@@ -921,12 +921,8 @@ impl ChallengerApp {
         let servers: Vec<String> = self.servers.iter().map(|s| s.title()).collect();
         let m = self.server_mgr.as_mut().unwrap();
         // Shade behind that also catches clicks, like the other dialogs (`modal`).
-        let screen = ctx.content_rect();
-        egui::Area::new(egui::Id::new("srv_shade")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 40));
-        });
-        egui::Window::new(t("Mit Server verbinden"))
+        let behind = shade(ctx, "srv_shade", egui::Order::Middle);
+        let shown = window(ctx, t("Mit Server verbinden"))
             .id(egui::Id::new("server_mgr"))
             .collapsible(false)
             .resizable(false)
@@ -1132,6 +1128,7 @@ impl ChallengerApp {
                     }
                 }
             });
+        opens(ctx, &shown, Some(behind));
         if let Some(i) = select {
             self.mgr_select(i);
         }

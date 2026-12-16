@@ -13,11 +13,30 @@
 //! `LAB_BENCH=1` plays everything and prints how long the frames took, `LAB_LIGHT=1`; each
 //! experiment reads more (see there).
 
+mod dialogs;
+mod dragging;
 mod look;
+mod names;
 mod panes;
+mod popups;
+mod ribbon;
 mod views;
 mod window;
 
+#[path = "../../src/app/drag.rs"]
+#[allow(dead_code)]
+mod drag;
+#[path = "../../src/app/fold.rs"]
+#[allow(dead_code)]
+mod fold;
+#[path = "../../src/app/long_name.rs"]
+#[allow(dead_code)]
+mod long_name;
+#[path = "../../src/app/glass.rs"]
+mod glass;
+#[path = "../../src/app/popup.rs"]
+#[allow(dead_code)]
+mod popup;
 #[path = "../../src/app/motion.rs"]
 #[allow(dead_code)]
 mod motion;
@@ -75,7 +94,14 @@ trait Experiment {
 
 fn experiments(window: &mut Window, chosen: usize) -> Vec<Box<dyn Experiment>> {
     // The variables are for the chosen one only.
-    vec![Box::new(panes::Panes::new(window, chosen == 0)), Box::new(views::Views::new(window, chosen == 1))]
+    vec![
+        Box::new(panes::Panes::new(window, chosen == 0)),
+        Box::new(views::Views::new(window, chosen == 1)),
+        Box::new(names::Names::new(window, chosen == 2)),
+        Box::new(ribbon::Ribbon::new(window, chosen == 3)),
+        Box::new(dragging::Dragging::new(window, chosen == 4)),
+        Box::new(popups::Popups::new(window, chosen == 5)),
+    ]
 }
 
 /// A variable of the environment (tests).
@@ -111,6 +137,13 @@ fn effects<E: Copy + PartialEq, const N: usize>(ui: &mut Ui, chosen: &mut E, all
     ui.add_space(4.0);
 }
 
+fn dark_switch(ui: &mut Ui) {
+    let mut dark = look::DARK.load(Relaxed);
+    if ui.checkbox(&mut dark, "Dunkel").changed() {
+        look::DARK.store(dark, Relaxed);
+    }
+}
+
 fn keys(ui: &mut Ui, text: &str) {
     ui.add_space(2.0);
     ui.label(RichText::new(format!("Tasten: {text}")).small().color(Color32::GRAY));
@@ -124,11 +157,13 @@ struct Timing {
     endless: Option<f64>,
     held: Option<f32>,
     copied: bool,
+    /// Copied after the time.
+    pub more: String,
 }
 
 impl Timing {
     fn new(secs: f32, held: Option<f32>) -> Timing {
-        Timing { secs, slow: false, endless: None, held, copied: false }
+        Timing { secs, slow: false, endless: None, held, copied: false, more: String::new() }
     }
 
     fn secs(&self) -> f32 {
@@ -170,13 +205,10 @@ impl Timing {
                 ui.add(egui::Slider::new(x, 0.0..=1.0).show_value(false));
             }
             ui.separator();
-            let mut dark = look::DARK.load(Relaxed);
-            if ui.checkbox(&mut dark, "Dunkel").changed() {
-                look::DARK.store(dark, Relaxed);
-            }
+            dark_switch(ui);
             ui.separator();
             if ui.button(if self.copied { "Kopiert" } else { "Einstellung kopieren" }).clicked() {
-                ui.ctx().copy_text(format!("Effekt {effect}, {:.0} ms", self.secs * 1000.0));
+                ui.ctx().copy_text(format!("Effekt {effect}, {:.0} ms{}", self.secs * 1000.0, self.more));
                 self.copied = true;
             }
         });
@@ -269,9 +301,11 @@ impl eframe::App for Lab {
             ui.add_space(6.0);
             self.all[self.chosen].controls(ui, &mut self.window);
         });
+        // Only there the files have long names.
+        self.window.long = self.chosen == 2;
         self.all[self.chosen].before(ctx, &mut self.window);
         let moved = self.window.show(ctx);
-        let moving = moved.panes || moved.views;
+        let moving = moved.panes || moved.views || moved.ribbon || moved.drag || moved.pops;
         if moving && !self.moving {
             self.frames = Frames::default();
         }
@@ -302,8 +336,8 @@ fn main() -> eframe::Result {
     let shot = std::env::var("LAB_SHOT").ok();
     let bench = std::env::var_os("LAB_BENCH").is_some();
     look::DARK.store(std::env::var_os("LAB_LIGHT").is_none(), Relaxed);
-    let chosen = var("LAB_TAB").unwrap_or(1usize).min(1);
-    let viewport = egui::ViewportBuilder::default().with_title("Challenger – Labor").with_inner_size([1180.0, 860.0]).with_min_inner_size([900.0, 560.0]).with_active(shot.is_none() && !bench);
+    let chosen = var("LAB_TAB").unwrap_or(5usize).min(5);
+    let viewport = egui::ViewportBuilder::default().with_title("Challenger – Labor").with_inner_size([1180.0, 900.0]).with_min_inner_size([900.0, 560.0]).with_active(shot.is_none() && !bench);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "Challenger Labor",

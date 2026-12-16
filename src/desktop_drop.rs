@@ -236,7 +236,7 @@ fn view_class() -> &'static AnyClass {
 
 /// What a drop does now, as far as the drag allows it (with ⌘ held it only offers "generic").
 fn operation(offered: usize) -> usize {
-    if RUN.load(Relaxed) == 0 {
+    if RUN.load(Relaxed) == 0 || crate::mac::drag_cancelled() {
         return DRAG_NONE;
     }
     let (option, command) = crate::mac::modifier_keys();
@@ -253,7 +253,7 @@ unsafe extern "C" fn dragging(_this: *mut AnyObject, _cmd: Sel, info: *mut AnyOb
 }
 
 unsafe extern "C" fn perform(_this: *mut AnyObject, _cmd: Sel, _info: *mut AnyObject) -> Bool {
-    if RUN.load(Relaxed) == 0 {
+    if RUN.load(Relaxed) == 0 || crate::mac::drag_cancelled() {
         return Bool::NO;
     }
     let (option, command) = crate::mac::modifier_keys();
