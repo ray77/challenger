@@ -6623,7 +6623,9 @@ fn window_frame(ctx: &egui::Context) -> egui::Frame {
 /// `shown` is what `window(…).show` gave back, `shade` lies behind it.
 fn opens<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>, shade: Option<egui::LayerId>) {
     if let Some(s) = shown {
-        popup::note(ctx, s.response.layer_id, s.response.rect, shade);
+        let (layer, rect) = (s.response.layer_id, s.response.rect);
+        popup::close_button(ctx, layer, rect, c_text(), crate::mac::reduce_motion());
+        popup::note(ctx, layer, rect, shade);
     }
 }
 

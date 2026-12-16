@@ -229,7 +229,8 @@ Every release goes to GitHub **and** to the update server (installed copies only
   noted with `opens(ctx, &shown, shade)`; `ChallengerApp::windows_move` runs `Pops::frame` after all of them: takes the
   shapes back, puts them on the screen moved. A closed window's last picture plays it backwards (70 % of the time). It grows
   out of where the mouse was pressed last (within 1 s) or files were dropped (`Pops::from`), else from above.
-  Questions that follow each other share their shade. Test: `CHALLENGER_SHOT_POPUP_AT=0..1` holds the windows there.
+  A window's cross pulses under the pointer (`popup::close_button`, found among egui's widgets, its lines changed; steady
+  with "Reduce motion"; test: pointer with `CHALLENGER_SHOT_WHEEL="x,y,0"`). Questions that follow each other share their shade. Test: `CHALLENGER_SHOT_POPUP_AT=0..1` holds the windows there.
   The progress window is a macOS window of its own: the first time a picture of it opens that way inside the window the job
   belongs to (`progress_ui::opens_in`), then the real one stands in its place; otherwise, and when it closes, it fades
   (`mac::show_panel` / `hide_panel`). It is see-through (`mac::panel_glass`: clear NSWindow, blur by the window server with

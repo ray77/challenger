@@ -275,6 +275,69 @@ pub fn frame(ctx: &Context, k: f32) -> egui::Frame {
     frame
 }
 
+/// How strongly the cross of a window shines, `t` seconds after the pointer came over it.
+fn pulse(t: f32) -> f32 {
+    const SECS: f32 = 0.9;
+    0.5 + 0.5 * (std::f32::consts::TAU * t / SECS).cos()
+}
+
+/// The cross that closes a window drawn in this frame (`layer`, `rect` as for `note`) pulses in
+/// `color` while the pointer is over it; `still`: it only shines.
+pub fn close_button(ctx: &Context, layer: LayerId, rect: Rect, color: Color32, still: bool) {
+    const FADE: f32 = 0.12;
+    const GLOW: f32 = 15.0;
+    let size = ctx.style().spacing.icon_width;
+    // egui does not say where it is: a small square at the right end of the title bar.
+    let corner = Rect::from_min_max(rect.right_top() - vec2(40.0, 0.0), rect.right_top() + vec2(0.0, 40.0));
+    let found = ctx.viewport(|v| {
+        let cross = |w: &&egui::WidgetRect| corner.contains_rect(w.rect) && (w.rect.size() - Vec2::splat(size)).abs().max_elem() <= 1.0 && w.sense.senses_click();
+        v.this_pass.widgets.get_layer(layer).find(cross).map(|w| (w.id, w.rect))
+    });
+    let Some((id, at)) = found else { return };
+    let over = ctx.read_response(id).is_some_and(|r| r.hovered());
+    let shown = ctx.animate_bool_with_time(id.with("shines"), over, if still { 0.0 } else { FADE });
+    let (key, now) = (id.with("shines since"), ctx.input(|i| i.time));
+    if shown <= 0.0 {
+        return ctx.data_mut(|d| d.remove::<f64>(key));
+    }
+    let since = ctx.data_mut(|d| *d.get_temp_mut_or(key, now));
+    let k = if still { 1.0 } else { pulse((now - since) as f32) };
+    if !still {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    let mut glow = Mesh::default();
+    let middle = at.center();
+    glow.colored_vertex(middle, color.gamma_multiply(0.45 * k * shown));
+    for i in 0..32 {
+        // Soft: weaker and weaker towards the edge.
+        let (sin, cos) = (std::f32::consts::TAU * i as f32 / 32.0).sin_cos();
+        glow.colored_vertex(middle + vec2(cos, sin) * GLOW * 0.5, color.gamma_multiply(0.16 * k * shown));
+        glow.colored_vertex(middle + vec2(cos, sin) * GLOW, Color32::TRANSPARENT);
+        let (a, b) = (1 + 2 * i, 1 + 2 * ((i + 1) % 32));
+        glow.add_triangle(0, a, b);
+        glow.add_triangle(a, a + 1, b);
+        glow.add_triangle(b, a + 1, b + 1);
+    }
+    let stroke = egui::Stroke::new(1.0 + 1.2 * k * shown, color.gamma_multiply(1.0 - 0.5 * (1.0 - k) * shown));
+    let mut glow = Some(Shape::mesh(glow));
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in 0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                if let Shape::LineSegment { points, stroke: own } = &mut s.shape {
+                    if points.iter().all(|p| at.expand(4.0).contains(*p)) {
+                        *own = stroke;
+                        // Below the first of its two lines.
+                        if let Some(glow) = glow.take() {
+                            s.shape = Shape::Vec(vec![glow, s.shape.clone()]);
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 impl Pops {
     /// Windows opening in the next second grow out of `button` (else out of where the mouse was
     /// pressed last).
@@ -541,6 +604,59 @@ impl Pop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// egui's own window with its cross, the pointer somewhere: how wide and bright the cross is.
+    fn cross(ctx: &Context, pointer: Pos2, time: f64, still: bool) -> Vec<egui::Stroke> {
+        let events = vec![egui::Event::PointerMoved(pointer)];
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), events, ..Default::default() };
+        let mut strokes = vec![];
+        let _ = ctx.run(input, |ctx| {
+            let mut open = true;
+            let shown = egui::Window::new("w").open(&mut open).collapsible(false).fixed_pos(pos2(100.0, 100.0)).fixed_size(vec2(300.0, 200.0)).show(ctx, |ui| {
+                ui.allocate_space(vec2(300.0, 200.0));
+            });
+            let r = shown.unwrap().response;
+            close_button(ctx, r.layer_id, r.rect, Color32::WHITE, still);
+            let shapes = take_back(ctx, r.layer_id, 0);
+            let near = Rect::from_min_max(r.rect.right_top() - vec2(40.0, 0.0), r.rect.right_top() + vec2(0.0, 40.0));
+            let mut find = |s: &Shape| {
+                if let Shape::LineSegment { points, stroke } = s {
+                    if points.iter().all(|p| near.contains(*p)) {
+                        strokes.push(*stroke);
+                    }
+                }
+            };
+            for s in &shapes {
+                if let Shape::Vec(v) = &s.shape {
+                    v.iter().for_each(&mut find);
+                } else {
+                    find(&s.shape);
+                }
+            }
+        });
+        strokes
+    }
+
+    #[test]
+    fn the_cross_pulses_under_the_pointer() {
+        for still in [false, true] {
+            let ctx = Context::default();
+            let away = pos2(200.0, 250.0);
+            let plain = (0..5).map(|i| cross(&ctx, away, i as f64 * 0.1, still)).last().unwrap();
+            assert_eq!(plain.len(), 2, "{plain:?}");
+            let on = {
+                let r = ctx.memory(|m| m.area_rect(egui::Id::new("w"))).unwrap();
+                r.right_top() + vec2(-16.0, 16.0)
+            };
+            let widths: Vec<f32> = (0..60).map(|i| cross(&ctx, on, 1.0 + i as f64 * 0.05, still)[1].width).collect();
+            let (least, most) = widths[20..].iter().fold((9.0_f32, 0.0_f32), |(a, b), w| (a.min(*w), b.max(*w)));
+            assert!(most > 2.0, "still {still}: {widths:?}");
+            assert!(if still { least == most } else { least < 1.2 }, "still {still}: {widths:?}");
+            // Away again it is as before.
+            let after = (0..10).map(|i| cross(&ctx, away, 5.0 + i as f64 * 0.1, still)).last().unwrap();
+            assert_eq!(after, plain);
+        }
+    }
 
     #[test]
     fn eases_end_where_they_should() {

@@ -248,6 +248,7 @@ impl Window {
         let mut closed = vec![];
         for p in self.shown.clone() {
             if let Some(s) = dialogs::show(ctx, p, area, fades, &mut self.dialogs) {
+                popup::close_button(ctx, s.layer, s.rect, crate::look::text(), false);
                 popup::note(ctx, s.layer, s.rect, s.shade);
                 if s.closed {
                     closed.push(p);
