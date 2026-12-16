@@ -567,7 +567,7 @@ pub(super) fn post(ctx: &egui::Context, win: u32, running: Vec<Work>, waiting: V
     let had = old.is_some();
     if !running.is_empty() {
         b.jobs.insert(win, Jobs { running, waiting });
-        if !b.wanted {
+        if !b.wanted && !filmed() {
             b.wanted = true;
             ctx.request_repaint_of(ViewportId::ROOT);
         }
@@ -634,6 +634,50 @@ pub(super) fn status(ui: &mut Ui) {
     if resp.on_hover_text(t("Fortschritt wieder anzeigen")).clicked() {
         show(ui.ctx(), true);
     }
+}
+
+fn filmed() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("CHALLENGER_FILM").is_some());
+    *ON
+}
+
+/// Test aid (`film.rs`): stays in the Challenger window as it looks while it opens there.
+fn film(ctx: &egui::Context, b: &mut Board, layer: egui::LayerId) {
+    const BAR: f32 = 28.0;
+    let Some(win) = b.jobs.keys().next().copied() else { return };
+    let screen = ctx.content_rect();
+    let start = || Rect::from_center_size(screen.center() + vec2(60.0, 0.0), vec2(WIDTH, 200.0));
+    let o = b.opening.get_or_insert_with(|| Opening { win, at: start(), since: Instant::now(), arrived: false });
+    let mini = MINI.load(Relaxed);
+    let area = egui::Area::new(layer.id).order(layer.order).fade_in(false).fixed_pos(o.at.min).constrain(false);
+    let shown = area.show(ctx, |ui| {
+        ui.painter().add(window_frame(ctx).corner_radius(CORNER).paint(o.at));
+        ui.set_clip_rect(o.at);
+        ui.painter().circle_filled(o.at.min + vec2(20.0, BAR / 2.0), 7.0, c_border());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(o.at), |ui| contents(ui, &b.jobs, &mut b.meters, mini, BAR)).inner
+    });
+    popup::note(ctx, layer, o.at, None);
+    if shown.inner.fold {
+        MINI.store(!mini, Relaxed);
+    } else {
+        // As large as its content from the next frame on, the upper right corner stays.
+        o.at = Rect::from_min_size(pos2(o.at.max.x - shown.inner.size.x, o.at.min.y), shown.inner.size);
+    }
+}
+
+/// Test aid: what it shows in a film: up to three made-up jobs, the first one running for `secs`.
+pub(super) fn film_jobs(n: usize, secs: f64) -> (Vec<Work>, Vec<Waiting>) {
+    let name = |s: &str| (s.to_string(), true);
+    let mut copy = one("copy", secs);
+    // Not quite even, like a real one.
+    copy.bytes.0 = (copy.bytes.1 as f64 * ((secs + 0.12 * (secs * 2.1).sin()) / 8.0).clamp(0.0, 1.0)) as u64;
+    (copy.values, copy.current) = (vec![name("Norway"), name("Documents")], "Hike.mov".into());
+    let mut pack = one("pack", secs - 7.0);
+    pack.values = vec![("7".into(), false), name("Pictures"), name("Pictures.zip")];
+    let mut upload = one("upload", secs - 8.0);
+    (pack.current, upload.current) = ("Aurora.jpg".into(), "Red houses.jpg".into());
+    let running = vec![copy, pack, upload];
+    (running.into_iter().take(n).collect(), vec![])
 }
 
 /// Test aid: the panel saves a picture of itself there and ends the program.
@@ -766,6 +810,9 @@ pub(super) fn opens_in(ctx: &egui::Context, win: u32, pops: &mut popup::Pops) {
     let b = &mut *board;
     let area = egui::Area::new(egui::Id::new("progress_opens")).order(egui::Order::Tooltip).interactable(false).fade_in(false);
     let layer = area.layer();
+    if filmed() {
+        return film(ctx, b, layer);
+    }
     let Some(o) = b.opening.as_mut().filter(|o| o.win == win) else { return };
     if b.visible {
         b.opening = None;

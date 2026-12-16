@@ -10,6 +10,22 @@ with Quick access, and Details / List / Icons / Tiles / Content views.
 |------|-------|
 | ![Challenger in dark mode](docs/screenshot-dark.png) | ![Challenger in light mode](docs/screenshot-light.png) |
 
+## In motion
+
+Change the view and every file flies to its new place:
+
+![Files flying from the details list to extra large icons, tiles and back](docs/effect-views.gif)
+
+| Windows of frosted glass flow out of the button you pressed *(slowed down here)*, their cross pulses | Dragged files become a card that the folder below pulls in |
+|---|---|
+| ![Windows opening and closing like a genie](docs/effect-windows.gif) | ![Files dragged onto folders](docs/effect-drag.gif) |
+| **Copying, packing and uploading in one window that folds to small bars** | **Panes slide in entry by entry** |
+| ![Progress window with several jobs, folded and unfolded](docs/effect-progress.gif) | ![Details, preview and navigation pane sliding in and out](docs/effect-panes.gif) |
+| **The ribbon glides between its tabs and folds** | **Long names fade out softly, the extension stays** |
+| ![Ribbon changing tabs and folding](docs/effect-ribbon.gif) | ![A column made narrower and wider](docs/effect-names.gif) |
+
+With macOS's "Reduce motion" Challenger does without the motion, with "Reduce transparency" without the glass.
+
 ## Install
 
 Download `Challenger-<version>.dmg` from the [latest release](https://github.com/ray77/challenger/releases/latest), open it and

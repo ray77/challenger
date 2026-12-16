@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Films Challenger's effects for the README: docs/effect-*.gif.
+
+Challenger itself plays the scripts below (src/app/film.rs) in a made-up home folder on a small
+disk image of its own, so nothing of the Mac it runs on is in the pictures.
+
+Usage: scripts/readme-gifs.py <work folder> [name …]     (needs ffmpeg, Pillow, numpy)
+       scripts/readme-gifs.py <work folder> --still      (one picture of the window, for coordinates)
+"""
+import os, shutil, subprocess, sys, time
+import numpy as np
+from PIL import Image, ImageFilter
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP = os.path.join(REPO, "target/release/Challenger")
+VOLUME = "/Volumes/Challenger Demo"
+HOME = VOLUME + "/Alex"
+TRIP = HOME + "/Pictures/Norway"
+SIZE = (1000, 680)
+
+# ------------------------------------------------------------------ the folder
+
+
+def ridge(width, seed, rough):
+    rng, x = np.random.default_rng(seed), np.linspace(0, 1, width)
+    return sum(np.sin(x * f * 6.28 + rng.uniform(0, 6.28)) * rng.uniform(0.5, 1) / f ** rough for f in (1, 2, 3, 5, 9, 17, 31, 60))
+
+
+def landscape(path, seed, sky, sun, hills, water):
+    """Sky, sun, rows of mountains, a lake that mirrors them."""
+    w, h = 1200, 800
+    y, x = np.mgrid[0:h, 0:w].astype(float)
+    line = int(h * 0.66)
+    top, low = np.array(sky[0], float), np.array(sky[1], float)
+    img = top + (low - top) * np.clip(y / line, 0, 1)[..., None] ** 1.3
+    sx, sy = w * sun[0], h * sun[1]
+    d = np.hypot(x - sx, y - sy)
+    img += (np.array(sun[2], float) - img) * (np.clip(1 - d / 420, 0, 1) ** 2.4 * 0.8)[..., None]
+    img[d < 34] = np.clip(np.array(sun[2], float) + 25, 0, 255)
+    for i in range(4):
+        k = i / 3
+        edge = h * (0.40 + 0.085 * i) + ridge(w, seed * 10 + i, 0.9) * h * (0.055 - 0.008 * i)
+        color = np.array(hills[0], float) * (1 - k) + np.array(hills[1], float) * k
+        img[y > edge[None, :]] = color
+    depth = h - line
+    mirror = img[line - depth:line][::-1].copy()
+    shift = (np.sin(np.arange(depth) * 0.55) * np.linspace(0, 9, depth)).astype(int)
+    for r in range(depth):
+        mirror[r] = np.roll(mirror[r], shift[r], axis=0)
+    img[line:] = mirror * 0.62 + np.array(water, float) * 0.38
+    Image.fromarray(np.clip(img, 0, 255).astype("uint8")).filter(ImageFilter.GaussianBlur(0.7)).save(path, quality=90)
+
+
+LOOKS = [
+    (((38, 46, 102), (250, 150, 96)), (0.68, 0.40, (255, 214, 150)), ((150, 96, 120), (30, 24, 48)), (60, 50, 90)),
+    (((70, 140, 210), (206, 230, 244)), (0.25, 0.18, (255, 250, 225)), ((130, 164, 190), (28, 62, 58)), (40, 96, 130)),
+    (((12, 18, 48), (34, 96, 104)), (0.5, 0.20, (150, 255, 205)), ((30, 60, 84), (6, 12, 26)), (14, 40, 60)),
+    (((232, 130, 140), (255, 214, 170)), (0.35, 0.36, (255, 240, 205)), ((200, 130, 150), (86, 44, 84)), (170, 100, 130)),
+    (((120, 150, 170), (222, 226, 226)), (0.75, 0.22, (255, 255, 250)), ((160, 176, 184), (52, 70, 76)), (110, 130, 140)),
+    (((24, 90, 160), (120, 200, 220)), (0.55, 0.14, (255, 255, 235)), ((84, 140, 120), (16, 62, 44)), (20, 120, 130)),
+    (((90, 40, 92), (250, 120, 70)), (0.45, 0.45, (255, 226, 140)), ((140, 60, 84), (30, 14, 36)), (110, 50, 70)),
+    (((150, 190, 226), (250, 236, 214)), (0.18, 0.30, (255, 244, 214)), ((180, 190, 206), (76, 90, 122)), (130, 160, 190)),
+]
+PHOTOS = ["Aurora", "Bergen harbour", "Cabin", "Geiranger", "Lofoten", "Morning fog", "Red houses", "Snowy pass"]
+OTHERS = {"Boat tickets.pdf": 310, "Packing list.txt": 4, "Playlist.mp3": 5200, "Route.numbers": 780, "Hike.mov": 1_900_000}
+# Too long for its column: the end fades, the extension stays.
+LONG = "Bergen to Geiranger by boat, the whole coast in one very long panorama.jpg"
+
+
+def mount(work):
+    unmount()
+    image = f"{work}/demo.sparseimage"
+    if os.path.exists(image):
+        os.remove(image)
+    run("hdiutil", "create", "-size", "300m", "-fs", "APFS", "-type", "SPARSE", "-volname", os.path.basename(VOLUME), image)
+    run("hdiutil", "attach", "-nobrowse", image)
+
+
+def make_home():
+    shutil.rmtree(HOME, ignore_errors=True)
+    for d in ("Desktop", "Documents", "Downloads", "Music", "Movies", "Pictures/Norway/Best shots", "Pictures/Norway/Maps"):
+        os.makedirs(f"{HOME}/{d}")
+    order = [2, 1, 5, 3, 0, 4, 6, 7]
+    for i, name in enumerate(PHOTOS):
+        landscape(f"{TRIP}/{name}.jpg", i + 3, *LOOKS[order[i]])
+    landscape(f"{TRIP}/{LONG}", 40, *LOOKS[3])
+    for name, kb in OTHERS.items():
+        with open(f"{TRIP}/{name}", "wb") as f:
+            f.write(b"Warm socks, rain jacket, camera\n" * 120)
+            f.truncate(kb * 1024)  # (takes no room)
+    for i, name in enumerate(sorted(os.listdir(TRIP))):
+        t = time.mktime((2026, 8, 3 + i, 9 + i % 9, (i * 17) % 60, 0, 0, 0, -1))
+        os.utime(f"{TRIP}/{name}", (t, t))
+
+
+def unmount():
+    # macOS looks through new files for a moment.
+    for _ in range(20):
+        if not os.path.ismount(VOLUME) or subprocess.run(["hdiutil", "detach", VOLUME], capture_output=True).returncode == 0:
+            return
+        time.sleep(1)
+    sys.exit(f"{VOLUME} is busy")
+
+
+def run(*args):
+    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if args[0] == "hdiutil" else None)
+
+
+# ------------------------------------------------------------------ the films
+
+SETTINGS = {"columns": "name:330:1,status:70:0,date:140:1,type:150:1,size:90:1,created:160:0", "sort": "name:1", "view": "details",
+            "extensions": "1", "striped": "1", "fda_asked": "1", "nav": "1", "nav_width": "200", "pane": "none", "ribbon_tab": "view",
+            "ribbon_open": "1", "dark": "1", "lang": "en", "window": f"{SIZE[0]}x{SIZE[1]}"}
+
+# Points in the window; `--still` gives a picture to read them from (it has two pixels a point).
+DETAILS, LARGE, TILES, MEDIUM = "436,106", "279,52", "596,52", "279,106"
+
+FILMS = {
+    # Every file flies to its place in the new view. The thumbnails are loaded before it starts.
+    "views": {"width": 900, "script": f"""
+        move {LARGE} 0
+        click
+        wait 3
+        move {DETAILS} 0.1
+        click
+        wait 1.5
+        roll
+        wait 0.6
+        move {LARGE} 0.45
+        click
+        wait 1.3
+        move {TILES} 0.45
+        click
+        wait 1.3
+        move {MEDIUM} 0.45
+        click
+        wait 1.3
+        move {DETAILS} 0.45
+        click
+        wait 1.2
+    """},
+    # Panes slide in entry by entry.
+    "panes": {"every": 2, "script": """
+        move 320,293 0
+        wait 1.5
+        click
+        wait 1.5
+        move 150,76 0
+        click
+        wait 2
+        click
+        wait 1.5
+        move 320,320 0
+        wait 1
+        roll
+        wait 0.5
+        move 150,76 0.5
+        click
+        wait 1.6
+        move 150,48 0.35
+        click
+        wait 1.6
+        click
+        wait 1.0
+        move 44,75 0.4
+        click
+        wait 1.2
+        click
+        wait 1.3
+        move 320,320 0.4
+    """},
+    # The ribbon slides between its tabs and folds.
+    "ribbon": {"crop": "iw:ih*0.62:0:0", "script": """
+        move 235,40 0
+        wait 2
+        roll
+        wait 0.5
+        move 101,15 0.4
+        click
+        wait 1.0
+        move 170,15 0.3
+        click
+        wait 1.0
+        move 235,15 0.3
+        click
+        wait 1.0
+        move 954,15 0.7
+        click
+        wait 0.9
+        click
+        wait 1.0
+        move 235,40 0.7
+    """},
+    # Names too long for their column run out softly, the extension stays. (Close-up.)
+    "names": {"crop": "1160:490:400:390", "every": 2, "script": """
+        move 560,290 0
+        wait 2
+        roll
+        wait 0.5
+        move 543,210 0.5
+        wait 0.2
+        down
+        move 360,212 1.1
+        wait 0.5
+        move 735,212 1.4
+        wait 0.6
+        move 543,210 0.8
+        up
+        wait 0.3
+        move 560,290 0.5
+    """},
+    # The folder below pulls the files in.
+    "drag": {"script": f"""
+        move 300,423 0
+        wait 2
+        roll
+        wait 0.3
+        click
+        wait 0.15
+        move 300,475 0.25
+        click command
+        move 300,501 0.2
+        click command
+        wait 0.25
+        grab {TRIP}/Morning fog.jpg|{TRIP}/Lofoten.jpg|{TRIP}/Geiranger.jpg
+        move 420,360 0.5
+        move 330,272 0.5
+        wait 0.35
+        move 330,243 0.3
+        wait 0.5
+        drop
+        wait 1.1
+        move 300,423 0.5
+        click
+        wait 0.25
+        grab {TRIP}/Hike.mov
+        move 190,400 0.45
+        move 110,384 0.3
+        wait 0.45
+        move 110,410 0.3
+        wait 0.5
+        drop
+        wait 1.4
+    """},
+    # Windows flow out of the button that opened them (four times slower here), the cross pulses.
+    "windows": {"script": """
+        move 900,200 0
+        wait 2
+        roll
+        wait 0.3
+        move 981,15 0.5
+        wait 0.1
+        click
+        slow 4
+        wait 0.2
+        slow 1
+        wait 0.9
+        move 577,90 0.5
+        wait 0.1
+        click
+        slow 4
+        wait 0.2
+        slow 1
+        wait 0.7
+        move 662,171 0.5
+        wait 2.0
+        click
+        slow 4
+        wait 0.14
+        slow 1
+        wait 0.3
+        move 745,41 0.5
+        wait 1.1
+        click
+        slow 4
+        wait 0.14
+        slow 1
+        wait 0.3
+        move 900,200 0.5
+    """},
+    # The progress window flows out of the click that started the job, and folds.
+    "progress": {"script": """
+        move 101,15 0
+        wait 2
+        click
+        wait 1
+        move 320,490 0
+        wait 1
+        roll
+        wait 0.4
+        move 300,449 0.25
+        click
+        wait 0.2
+        move 389,62 0.6
+        click
+        wait 0.35
+        move 435,243 0.4
+        click
+        jobs 1
+        wait 3.2
+        jobs 3
+        wait 1.6
+        move 834,254 0.5
+        click
+        wait 1.4
+        click
+        wait 1.0
+        jobs 0
+        wait 0.7
+        move 320,490 0.4
+    """},
+}
+
+
+def challenger(work, name, script, settings, still=False):
+    cfg, out = f"{work}/cfg", f"{work}/frames/{name}"
+    for d in (cfg, out):
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+    with open(f"{cfg}/einstellungen.txt", "w") as f:
+        f.writelines(f"{k}={v}\n" for k, v in {**SETTINGS, **settings}.items())
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CHALLENGER_")}
+    env.update(HOME=HOME, CHALLENGER_CONFIG_DIR=cfg, CHALLENGER_LAUNCH_AGENTS_DIR=f"{work}/agents", CHALLENGER_BACKUP_DIR=f"{work}/backups",
+               CHALLENGER_DESKTOP_DIR=f"{work}/desktop", CHALLENGER_SHOT_SIZE="%dx%d" % SIZE)
+    if not still:
+        with open(f"{work}/{name}.film", "w") as f:
+            f.write(script)
+        env["CHALLENGER_FILM"] = f"{work}/{name}.film"
+    subprocess.run([APP, TRIP, "--screenshot", f"{out}/x.png"], env=env, check=True)
+    return out
+
+
+def gif(frames, out, crop=None, every=1, width=800):
+    """Equal pictures become one that stays longer; 50 pictures a second while something moves, or every
+    second one of them (smaller)."""
+    names, secs = sorted(n for n in os.listdir(frames) if n.endswith(".png"))[::every], 0.02 * every
+    shown, last = [], None
+    for n in names:
+        data = np.asarray(Image.open(f"{frames}/{n}"))
+        if last is not None and np.array_equal(data, last):
+            shown[-1][1] += secs
+        else:
+            shown.append([n, secs])
+            last = data
+    with open(f"{frames}/list.txt", "w") as f:
+        f.writelines(f"file '{n}'\noption framerate 100\nduration {s:.2f}\n" for n, s in shown)
+        f.write(f"file '{shown[-1][0]}'\noption framerate 100\n")
+    cut = f"crop={crop}," if crop else ""
+    look = (f"{cut}scale={width}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=255:stats_mode=full[p];"
+            "[b][p]paletteuse=dither=none:diff_mode=rectangle")
+    run("ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", f"{frames}/list.txt", "-filter_complex", look, "-fps_mode", "vfr", "-loop", "0", out)
+    print(f"{out}: {os.path.getsize(out) / 1e6:.1f} MB, {len(shown)} of {len(names)} pictures, {sum(s for _, s in shown):.1f} s")
+
+
+def main():
+    work, names = os.path.abspath(sys.argv[1]), sys.argv[2:]
+    os.makedirs(work, exist_ok=True)
+    mount(work)
+    try:
+        if names == ["--still"]:
+            make_home()
+            print(challenger(work, "still", "", {}, still=True) + "/x.png")
+            return
+        for name, film in FILMS.items():
+            if not names or name in names:
+                make_home()
+                frames = challenger(work, name, film["script"], film.get("settings", {}))
+                gif(frames, f"{REPO}/docs/effect-{name}.gif", film.get("crop"), film.get("every", 1), film.get("width", 800))
+    finally:
+        unmount()
+
+
+if __name__ == "__main__":
+    main()

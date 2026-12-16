@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 mod admin_ui;
 mod drag;
+mod film;
 mod fold;
 mod image_ui;
 mod licenses;
@@ -575,6 +576,8 @@ pub struct ChallengerApp {
     drag_card: Option<drag::Card>,
     press_icon: Option<Rect>,
     drag_origin: Option<egui::Pos2>,
+    /// Test aid: the README's films.
+    film: Option<film::Film>,
     drag_set: HashSet<PathBuf>,
     /// The windows inside this one (questions, settings …) opening and closing.
     pops: popup::Pops,
@@ -734,6 +737,7 @@ impl ChallengerApp {
             drag_card: None,
             press_icon: None,
             drag_origin: None,
+            film: screenshot.as_deref().filter(|_| win == 0).and_then(film::Film::from_env),
             drag_set: HashSet::new(),
             pops: popup::Pops::default(),
             dnd_hover: false,
@@ -1113,7 +1117,8 @@ impl ChallengerApp {
             Loc::Remote { .. } if !self.read_only_here() => self.drop_zones.push((central, Rect::NOTHING, DropDest::Remote)),
             _ => {}
         }
-        let pos = self.shot_drop().map(|(p, _)| p).or_else(|| crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y)));
+        let filmed = self.film.as_ref().and_then(|f| f.drags_at());
+        let pos = filmed.or_else(|| self.shot_drop().map(|(p, _)| p)).or_else(|| crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y)));
         let zone = pos.and_then(|p| {
             self.drop_zones
                 .iter()
@@ -4877,6 +4882,9 @@ impl ChallengerApp {
                 progress_ui::show(ctx, false);
             }
         }
+        if let Some(film) = &self.film {
+            (running, waiting) = film.jobs().map(|(n, secs)| progress_ui::film_jobs(n, secs)).unwrap_or_default();
+        }
         self.progress_shown = !running.is_empty();
         // A question, the settings … must not be covered.
         let asks = ["modal_shade", "srv_shade", "settings_shade"]
@@ -5351,6 +5359,9 @@ impl ChallengerApp {
         }
         if self.frame == 5 && std::env::var("CHALLENGER_SHOT_PROPS").is_ok() {
             self.pending.push(Action::Properties);
+        }
+        if let Some(film) = &mut self.film {
+            return film.shoot(ctx);
         }
         let shot_at: u32 = std::env::var("CHALLENGER_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         if self.frame >= shot_at && !self.shot_requested {
@@ -5859,6 +5870,17 @@ impl ChallengerApp {
             }
         }
         if self.screenshot.is_none() {
+            return;
+        }
+        if let Some(film) = &mut self.film {
+            if film.dropped {
+                self.drag_end = Some(crate::mac::DRAG_MOVE);
+            }
+            film.input(raw);
+            if let Some(files) = &film.grabbed {
+                self.drag_origin = film.drags_at();
+                self.drag_set = files.iter().cloned().collect();
+            }
             return;
         }
         // CHALLENGER_SHOT_UNDO[=frame]: press Cmd+Z at that frame (default 90).

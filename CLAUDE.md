@@ -240,6 +240,12 @@ Every release goes to GitHub **and** to the update server (installed copies only
   right before the window copies the picture so far at half its size, blurs it (Gaussian, across and down, only where the
   window is) into an egui texture as large as the window; a mesh with the window's shape on the screen shows it. The GL
   objects exist once (`TOOLS`, all windows share one context). `picture` gives it sharp, for `Effect::Water` (lab only).
+- `src/app/film.rs` – films the window for the README: `python3 scripts/readme-gifs.py <work folder> [name …]` (release build
+  first; needs ffmpeg, Pillow, numpy) makes `docs/effect-*.gif` from the scripts in it (`CHALLENGER_FILM=<script>`, one step
+  per line). egui's clock runs in fixed steps of 1/50 s, so the motion is even however slow a frame is; real mouse and keys are
+  ignored; made-up home folder on its own APFS image (`/Volumes/Challenger Demo`, ejected afterwards). The progress window
+  is drawn inside the window then (`progress_ui::film`), with made-up jobs. `--still` = a picture to read coordinates from.
+  After a change of an effect or the ribbon film again and look at the GIFs; keep each below about 3 MB (`crop`, `every`, `width`).
 - Dark or light is Challenger's own setting (`dark`, dark by default), never macOS's appearance: `setup_style` sets egui's
   theme too (`set_theme`), else egui switches to its other, unstyled style when macOS changes (test `system_theme_does_not_win`).
 - `examples/lab/` – the lab, a small window for trying out effects before they go into Challenger (builds in 2 s; shares
