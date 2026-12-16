@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "challenger"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "ab_glyph",
  "block2",
