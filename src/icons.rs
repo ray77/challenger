@@ -451,7 +451,8 @@ pub fn folder_badge(p: &Painter, r: Rect, which: &str) {
     let c0 = pos2(front.center().x, front.center().y + w * 0.01);
     let g = w * 0.34; // glyph size
     let sw = (w * 0.05).max(1.2);
-    let ink = Color32::from_rgb(178, 118, 10);
+    // The Desktop's screen is blue, to find it at a glance.
+    let ink = if which == "Desktop" { Color32::from_rgb(10, 96, 200) } else { Color32::from_rgb(178, 118, 10) };
     let light = Color32::from_rgba_unmultiplied(255, 240, 200, 170);
     for (off, col) in [(vec2(0.0, w * 0.025), light), (vec2(0.0, 0.0), ink)] {
         let c = c0 + off;

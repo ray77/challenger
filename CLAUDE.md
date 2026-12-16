@@ -10,6 +10,7 @@ Repo: https://github.com/ray77/challenger (private, branch `main`, tags `vX.Y.Z`
 ```sh
 cargo build                              # debug (deps optimised, see Cargo.toml)
 ./target/debug/Challenger [folder]       # start, optionally in a folder
+cargo run --example lab                  # the lab: try out looks and motion without building Challenger
 ./scripts/bundle-macos.sh                # release → dist/Challenger.app (signed, stable local cert)
 ./scripts/dmg-macos.sh                   # → dist/Challenger-<version>.dmg
 ./scripts/publish-update.sh [notes.txt]  # upload the DMG + latest.txt to the update server (SFTP, password from keychain)
@@ -48,6 +49,13 @@ Every release goes to GitHub **and** to the update server (installed copies only
   transparent in frame 0 (eframe shows it after the first frame), hidden in frame 1, repaints until frame 31 so the frame-30
   jobs run; quits if Challenger is already open
 - `src/desktop.rs` – event tap + Accessibility: double-click on a desktop folder opens Challenger (setting `desktop_folders`, one process holds `desktop.lock`)
+- `src/desktop_drop.rs` – items dragged from a window to the desktop are copied / moved by Challenger (own progress window,
+  ⌘-Z), not by Finder: during our own drag an invisible window per screen lies one level above the desktop icons (widgets
+  are above it) and takes the drop. Over folders, drives, apps, aliases and stacks on the desktop it ignores the mouse, so
+  Finder gets the drop (places from `desktop::container_icons`, Accessibility, asked once per drag on a thread; switched
+  in `draggingSession:movedToPoint:`). Finder does all of it without the permission, when it does not answer, with ⌥⌘
+  (alias) and for items that are on the desktop already. Test: `CHALLENGER_DESKTOP_DIR=dir` (drops go there, logs
+  `DESKTOP …`; always set it in tests) + `CHALLENGER_SHOT_DESKTOP_DROP="x,y;/path/a|/path/b"` (screen point, frames 40–160)
 - `src/admin.rs` – deleting items Challenger may not delete (they belong to the system / another user) with an
   administrator password: `osascript` with `do shell script … with administrator privileges` (macOS's own password
   dialog), one `/bin/mv -n` into the volume's trash or `/bin/rm -rf` per item; paths only as arguments, shell-quoted by
@@ -60,6 +68,25 @@ Every release goes to GitHub **and** to the update server (installed copies only
   item's place in the trash; `put_back` never overwrites; items moved there as root go back via `admin::put_back`, macOS
   asks for the password again). Test on a volume of your own, not the real trash: `hdiutil create -fs APFS` + attach,
   `CHALLENGER_SHOT_PRESS="down;delete;enter" CHALLENGER_SHOT_UNDO=130` (frame of the ⌘-Z, default 90).
+  Also copies (they go to the trash; that is no new undo step) and moves (`copyjob::start_back`, never over an item),
+  from `Outcome::done`; not while a job runs. What Finder does (drag into a Finder window, paste on the Desktop) is Finder's
+  own undo. Test: `CHALLENGER_SHOT_DROP` + `CHALLENGER_SHOT_UNDO=200`.
+- Volumes without a trash (network drives: NSFileManager error 3328, `ErrorKind::Unsupported`): `deleted` asks "Auf „x“
+  gibt es keinen Papierkorb … endgültig löschen?" and remembers the volume (`no_trash`), the next delete there asks that
+  right away. Never decide it beforehand: `URLForDirectory:NSTrashDirectory` also gives 3328 on a volume whose trash was
+  not made yet. Enter counts only when pressed anew. Test on a WebDAV server on 127.0.0.1 (`mount_webdav -S`).
+- `src/copyjob.rs` – copying / moving (paste, drop) and deleting for good (`JobKind`) on a thread of its own: same-volume moves are renames,
+  the rest is counted, then copied file by file with copyfile(3) (`fsops::copy_tree` / `move_with` with a `CopyWatch`:
+  clone on APFS, else bytes reported while writing, stop half-way; a stopped item is removed, a stopped move keeps the
+  original). One job at a time, the next ones wait (`copy_queue`); `copy_dialogs` reloads and selects when done;
+  quitting stops it (`cancel_jobs`, packing and unpacking too). `CHALLENGER_SLOW_COPY=ms` waits before every file. Never copy or delete on the UI thread (the window would hang).
+  Another volume: `CHALLENGER_TEST_VOLUME=/Volumes/x cargo test -- --ignored copy_to_volume` (small APFS image; never FAT: macOS's
+  driver hung with it and took Finder and every Challenger along until a restart)
+- File names: shown, searched, sorted and compared composed (NFC: `fsops::shown_name` / `shown_path`, `Entry::name`; `tf`
+  composes its result), since egui draws a lone combining mark ("u" + U+0308) as a box. Paths (`Entry::path`) keep the
+  stored spelling; never build a path to an existing file from a shown name (typed paths go through `mac::disk_path`).
+  Characters egui's fonts lack (CJK, Vietnamese, "ẞ" …) come from the Mac's own fonts (`mac::fallback_fonts`, mapped, added
+  last in `fonts()`). egui has no text shaping: Arabic and Hebrew run left to right, Arabic letters are not joined.
 - `src/fsops.rs` – file operations, type names by extension (`FORMATS`, German; English pairs in i18n, test checks them
   against the format list); `src/compress.rs` – ZIP / 7-Zip
 - `src/extract.rs` – unpacking ZIP / 7z / RAR built in (`zip`, `sevenz-rust`, `unrar` = UnRAR source compiled in), background
@@ -79,6 +106,42 @@ Every release goes to GitHub **and** to the update server (installed copies only
 - `src/app/picture.rs` – picture in the preview / details pane (background thread, one at a time) and `Thumbs`:
   thumbnails in the picture area of the file icon for large / extra large icons (only visible items are queued,
   3 worker threads, LRU texture cache). Files only in iCloud are never read (would download them).
+- `src/app/windows.rs` – all windows live in one process and under one Dock icon: each is a `ChallengerApp`; the first
+  (`win` 0) is egui's root viewport and only ever hidden, the others are deferred viewports shown from the root's pass
+  (`Windows::update`). `new_window` / the Dock menu ask for one (`mac::request_window`), `open_next` opens it. Threads must
+  repaint their own window (`request_repaint_of`), panel ids carry the window number (`own_id`: egui keeps panel state per
+  id for the whole program). Settings, pins and servers are shared through `COMMON` (`common_rev`), cut items through `CUT`.
+  A window closed while it works is hidden until the work is done and comes back if that ends with an error or question.
+  Dock: `mac::open_windows` at the top of the menu with "•  " (the Dock draws no item images), badge = number of open
+  windows from 2 on (`show_window_count`). Tests: `CHALLENGER_WINDOWS="/a|/b"` opens more windows at frame 10,
+  `CHALLENGER_SHOT_WINDOW=n` takes the picture of window n (and prints the Dock menu and badge),
+  `CHALLENGER_WINDOWS_DO="new;copy:1:/item:/dir;close:1;pick:0;pack:0:/item;unpack:0:/zip;quit"` does one step a second and
+  prints the open windows.
+- `src/app/progress_ui.rs` – the progress window: one macOS window of its own for the jobs of all Challenger windows
+  (copying, moving, deleting, packing, unpacking, server / image transfers). Every window hands in its jobs each frame
+  (`ChallengerApp::progress` → `post`, after 0.3 s) and gets back what to stop; `Board` is the shared state. Of each kind but
+  transfers one job runs (full size alone, smaller below each other), waiting ones are rows with a cross (`Queue`: jobs
+  keep their number, running ones are told apart by `started`, so a click never stops the job that came next). Folded
+  (`MINI`, setting `progress_mini`): a bar per running job. Speed = last 4 s, shown anew twice a second (`Meter`).
+  The window (a deferred viewport, opened with the first job, then only hidden and shown) is sized to its content
+  (`mac::size_panel`, after the frame), never takes the keyboard by itself, floats above Challenger's windows only while
+  Challenger is active, lies below a window that shows a question (`mac::float_panel`). Its close button hides it
+  until all jobs are done; the status bar then shows the progress (`status`, click = back). Its background drags it
+  (`StartDrag`), so buttons need `on_button()`: pressing a bare `Sense::click` would drag the window and lose the click.
+  `mac::enter_window` / `enter_panel` tell new NSWindows apart because only one is opened at a time (`all_known`).
+  `circle_stroke` draws outside its radius: the ring's track is a path like the blue part. Test:
+  `CHALLENGER_SHOT_PROGRESS=copy|move|delete|pack|finish|unpack|upload|count|cancel|queue|server|all` (made-up numbers;
+  the picture is the progress window's; `CHALLENGER_SHOT_FRAME=300` for a speed, at most about 560; `=closed` pictures
+  the status bar), `CHALLENGER_SHOT_MINI=1` folded; `CHALLENGER_WINDOWS_DO` steps `fold`, `closepanel`, `reopen`,
+  `click:x:y` / `hold:x:y` (AppKit mouse events into it; it prints `PROGRESS …`)
+- `src/app/settings_ui.rs` – settings window (app menu "Einstellungen …" ⌘-, from `mac::install`, File menu) with the tabs
+  Kompression, Systemintegration, Sprache, fstool; the ribbon's "Optionen" keeps only what belongs to the view. While a
+  window opened from it (or the update window) is in front it is not `interactable`, so a click cannot raise it. Test:
+  `CHALLENGER_SHOT_SETTINGS=compression|integration|language|fstool` opens a tab, `=menu` presses ⌘-, in the menu bar
+  (both print the app menu's titles)
+- `src/app/licenses.rs` – fstool's link in the About window and the window with the licenses of everything built in, from
+  `assets/licenses/third-party.txt`. After any change of `Cargo.lock` run `python3 scripts/licenses.py` (offline; a test
+  compares the versions); C code or fonts inside a new crate go into `VENDORED` there. Test: `CHALLENGER_SHOT_ABOUT=licenses`
 - `src/app/remote_ui.rs` – server UI (manager dialog, nav section, file actions, transfers); child module of `app`
 - `src/remote/image.rs` – disk images and drives read (and image files written) with fstool; with `device.rs` the
   only files that use fstool, and only its general entry points (`block::open_image_read_only_with_password` /
@@ -112,7 +175,7 @@ Every release goes to GitHub **and** to the update server (installed copies only
   picker, drives in the navigation pane and on "Dieser Rechner", eject; "Schreiben erlauben …" (question with backup
   checkbox, `WriteAsk`) and "Schreibschutz einschalten" eject the image's drives and open it again
   (`reopen_image`, refused while transfers run) at the same folder (`drive_path`); "Sicherungskopien anzeigen".
-- fstool updates: read its CHANGELOG for "breaking" since the version in `Cargo.lock`, `cargo update -p fstool`,
+- fstool updates: read its CHANGELOG for "breaking" since the version in `Cargo.lock`, `cargo update -p fstool`, `python3 scripts/licenses.py`,
   `cargo test` (plus `cargo test -- --ignored attached_device`), compare the release binary size (with fstool 0.6.1:
   19.9 MB, 13.8 MB without). New formats come with the update (feature groups `filesystems`, `containers`, `codecs`).
   Sample images: `CHALLENGER_MAKE_IMAGES=<dir> cargo test -- --ignored make_test_images`.
@@ -125,6 +188,24 @@ Every release goes to GitHub **and** to the update server (installed copies only
   `CHALLENGER_UPDATE_URL=file:///dir/` (local feed), `CHALLENGER_SHOT_UPDATE=1|install` (with `CHALLENGER_SHOT_FRAME=500`
   for installs; screenshot runs never relaunch). Test with copies of the bundle signed by `scripts/sign-macos.sh`.
 - `src/icons.rs` – icons painted with egui `Painter`
+- `src/app/motion.rs` – side panes coming and going (`motion::Pane::show` instead of `egui::SidePanel::show`, used by
+  `ChallengerApp::side_panes`: `Effect::Cascade`, 530 ms, none with macOS's "Reduce motion" and on server tabs). Needs only
+  egui; the lab shows all its effects. A moving pane is drawn in its final width into a layer of its own (not clickable),
+  its shapes are taken back and added again shifted, faded or, via `Context::tessellate`, bent. `pane_shown` remembers what
+  a closing pane shows. Test: `CHALLENGER_SHOT_PANES_AT=0..1` holds the panes there.
+- `src/app/switch.rs` – files changing from one view to another (`Effect::Fly`, 340 ms, none with "Reduce motion"; used in
+  `ChallengerApp::content`). Every view draws as always and notes between `Items::start` and `done` which shapes belong to
+  which file (`unseen` = only its place, for files just outside); `show` keeps the last picture and mixes it file by file with
+  the new view, which can be clicked at once. A new view must note its files, else they only fade. Another folder
+  (`folder_key`) or a frame without the view ends it. `keep_in_view` scrolls the new view to the files that were in sight.
+  Views draw only what is in the clip rect (`small_item` too: 20000 files). Test: `CHALLENGER_SHOT_VIEW_AT=0..1` holds it there,
+  change the view with `CHALLENGER_SHOT_CLICK` on the ribbon's "Ansicht" tab.
+- `examples/lab/` – the lab, a small window for trying out effects before they go into Challenger (builds in 2 s; shares
+  `src/icons.rs`, `src/app/motion.rs` and `src/app/switch.rs` by `#[path]`). `main.rs`: frame, frame times, `Timing`, list of experiments
+  (`trait Experiment`); `look.rs`: Challenger's colours and ribbon buttons; `window.rs`: made-up Challenger window with all
+  panes and views, same sizes as in `src/app.rs`; `panes.rs` / `views.rs`: the experiments. Tests: `LAB_TAB=0|1` (panes, views), `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
+  there), `LAB_FROM` / `LAB_TO` (views in ribbon order), `LAB_RIGHT=details`, `LAB_LIGHT=1`; `LAB_BENCH=1` plays every
+  effect and prints the frame times.
 - `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows; `docs/logo.png` (original) for the README
 - `src/i18n.rs` – translations
 
@@ -140,7 +221,7 @@ Every release goes to GitHub **and** to the update server (installed copies only
   `CHALLENGER_SHOT_PANE=details|preview` opens a pane, `CHALLENGER_SHOT_VIEW=xl|large|medium|tiles|content` sets the view, `CHALLENGER_SHOT_SIZE=WxH` sets the window size (the screen may
   limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 …
   (`r` before a point = right-click), `CHALLENGER_SHOT_PRESS="down;shift+down;…"` presses keys every 5 frames from frame 80
-  (down, up, home, end, enter, delete), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,
+  (down, up, home, end, enter, delete, escape), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,
   `CHALLENGER_SHOT_IMAGE=path` opens a disk image in Challenger at frame 10 (`CHALLENGER_SHOT_IMAGE_PASS` = its password;
   `CHALLENGER_SHOT_IMAGE_WRITE=1` opens it to write after a backup, `=ask` shows "Schreiben erlauben" at frame 120),
   `CHALLENGER_SHOT_DEVICES` opens the "Laufwerk mit Challenger lesen" picker (list after ~200 frames; test a device with

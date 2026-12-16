@@ -28,6 +28,8 @@ don't need this again.
 - Address bar with breadcrumbs; type a path (or a server address) to go there; back / forward with a history list
 - Search in the open folder and its subfolders
 - Details, List, Icons (four sizes), Tiles and Content views; large and extra large icons show pictures as thumbnails; file icons show the kind of file (e.g. a note for audio, a film reel for video)
+- Changing the view lets every file fly to its new place, panes slide in entry by entry (not with macOS's "Reduce motion");
+  the files that were in sight stay in sight
 - Sortable, movable and resizable columns (Name, Status, Size, Date modified, Type, Date created)
 - "This Computer" (Dieser Rechner) with drives and free-space bars (blue, red when less than 10 % free), eject, live drive updates
 - Preview pane for pictures, text and source files; details pane with file information and,
@@ -39,16 +41,21 @@ don't need this again.
 
 **Files**
 - Copy, cut, paste, rename, delete to trash or permanently (Option-⌘-Delete), new folder / text file; items go to the
-  trash of their own drive; items that belong to the system (e.g. an app from the App Store) can be deleted with an
-  administrator password, which macOS asks for itself; ⌘-Z puts items moved to the trash back
+  trash of their own drive (a network drive without a trash: Challenger asks whether to delete for good); items that belong
+  to the system (e.g. an app from the App Store) can be deleted with an administrator password, which macOS asks for
+  itself; ⌘-Z puts items moved to the trash back and undoes copying (the copy goes to the trash) and moving
 - Copied files go on the system clipboard: paste them in Finder or on the Desktop, and paste files copied in Finder here
 - Drag & drop like Finder: drag items to Finder, the Desktop, other apps or the Trash in the Dock; drop on a folder in the
   list, the navigation pane or the open folder (same volume = move, other volume = copy, ⌥ copies, ⌘ moves), also files
-  dragged in from Finder. Holding the button to rename gives way as soon as the mouse moves
+  dragged in from Finder. What lands on the desktop is copied by Challenger, with its own progress window and ⌘-Z (needs
+  Accessibility, otherwise Finder copies). Holding the button to rename gives way as soon as the mouse moves
 - Select with Shift-click or Shift-↑/↓ (also Home / End), ⌘-click to add single items
 - Move to / Copy to a folder of choice; select all, select none, invert selection; copy path
 - Batch rename like Finder (add text, replace text, format with index / counter / date), undo with ⌘-Z
 - Rename by holding the mouse button on an item for a second (with visual progress)
+- One progress window for copying, moving, deleting, packing, unpacking and server transfers, from all Challenger windows:
+  percentage, amount, speed and time left; several jobs stand below each other, waiting ones can be cancelled one by one.
+  It can be moved anywhere and folded to a small bar per job; closed, the status bar shows the progress
 - Compress to ZIP or 7-Zip, optionally Windows-compatible (without macOS system files) and with a question before
 - Extract ZIP, 7-Zip and RAR with built-in code (no extra program): double-click or "Extract" unpacks `name.zip` into a
   folder `name` next to it – with progress, password prompt, and the download quarantine kept on the unpacked files
@@ -76,12 +83,15 @@ don't need this again.
   Computer" lists them; macOS asks for an administrator password (Apple's `authopen`), Challenger never runs as root
 
 **macOS**
-- Optional: double-clicking a folder on the desktop opens it in Challenger instead of Finder (needs Accessibility; hold Option for Finder), and "Show in Finder" in other programs and in the Dock can open Challenger (macOS integration dialog; not for Challenger's own Dock icon, macOS sends nothing there)
-- Optional: start at login without a window, as after clicking the close button; the Dock icon opens it (macOS integration dialog, installed app only)
+- Optional: double-clicking a folder on the desktop opens it in Challenger instead of Finder (needs Accessibility; hold Option for Finder), and "Show in Finder" in other programs and in the Dock can open Challenger (Settings → System Integration; not for Challenger's own Dock icon, macOS sends nothing there)
+- Optional: start at login without a window, as after clicking the close button; the Dock icon opens it (Settings → System Integration, installed app only)
 - Helps to grant Full Disk Access
 - Closing the window keeps Challenger running like Finder (click the Dock icon to get it back, ⌘-Q quits)
-- Dock menu (right-click the Dock icon) with the last three folders, "New Window" and "Connect to Server"
-- Light and dark mode; German and English (follows the system language or chosen in the File menu)
+- Several windows under one Dock icon: the Dock menu (right-click the icon) lists the open ones with a dot, then recent
+  folders, "New Window" and "Connect to Server"; from two windows on, a badge on the icon shows how many are open
+- Light and dark mode; German and English (follows the system language or chosen in the settings)
+- Settings window in the app menu (Challenger → Settings …, ⌘-,) with tabs for compression, system integration, language and fstool
+- The About window lists every built-in library with its license
 - Remembers layout, columns, sort order and window size
 - Built-in updates: checks for a new version at launch and with "Check for Updates …" (app menu, File menu, About window); downloads the DMG, checks its checksum and that the app in it carries the same signature, replaces the app, removes the DMG and restarts
 

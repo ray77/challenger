@@ -74,7 +74,7 @@ fn remote_entry(conn: u32, dir: &str, e: RemoteEntry) -> Entry {
     Entry {
         path: remote::vpath(conn, &remote::join(dir, &e.name)),
         hidden: e.name.starts_with('.'),
-        name: e.name,
+        name: crate::mac::nfc(&e.name),
         is_dir: e.is_dir,
         size: e.size,
         modified: e.modified,
@@ -117,7 +117,7 @@ impl ChallengerApp {
         }
     }
 
-    fn conn(&self, id: u32) -> Option<&Conn> {
+    pub(super) fn conn(&self, id: u32) -> Option<&Conn> {
         self.conns.iter().find(|c| c.id == id)
     }
 
@@ -447,7 +447,8 @@ impl ChallengerApp {
                 }
             }
             Some((src, items)) if src == conn && clip.cut => {
-                let mut taken: HashSet<String> = self.tab().entries.iter().map(|e| e.name.clone()).collect();
+                // The stored spelling, not the shown one (`Entry::name`).
+                let mut taken: HashSet<String> = self.tab().entries.iter().filter_map(|e| Some(e.path.file_name()?.to_string_lossy().to_string())).collect();
                 for it in items {
                     if remote::parent(&it.path).as_deref() == Some(dir.as_str()) {
                         continue;
@@ -667,83 +668,11 @@ impl ChallengerApp {
 
     // ------------------------------------------------------------ transfers
 
-    /// Progress window for uploads / downloads, and what happens when one ends.
-    pub(super) fn transfers_ui(&mut self, ctx: &egui::Context) {
-        let mut finished = vec![];
-        for (i, j) in self.transfers.iter().enumerate() {
-            if j.snapshot().finished {
-                finished.push(i);
-            }
-        }
-        for i in finished.into_iter().rev() {
+    /// What happens when an upload / download ends (`progress` shows the running ones).
+    pub(super) fn transfers_done(&mut self) {
+        while let Some(i) = self.transfers.iter().position(|j| j.snapshot().finished) {
             let job = self.transfers.remove(i);
             self.transfer_done(job);
-        }
-        // Opening a single small file needs no window.
-        let shown: Vec<usize> = self
-            .transfers
-            .iter()
-            .enumerate()
-            .filter(|(_, j)| {
-                let p = j.snapshot();
-                !(j.open_after && p.total < 2_000_000)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if self.transfers.is_empty() {
-            return;
-        }
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        if shown.is_empty() {
-            return;
-        }
-        let mut stop = vec![];
-        egui::Window::new(t("Übertragungen"))
-            .id(egui::Id::new("transfers"))
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -40.0))
-            .fixed_size(vec2(380.0, 0.0))
-            .show(ctx, |ui| {
-                for (n, &i) in shown.iter().enumerate() {
-                    let j = &self.transfers[i];
-                    let p = j.snapshot();
-                    if n > 0 {
-                        ui.separator();
-                    }
-                    let server = self.conn(j.conn).map(|c| c.title()).unwrap_or_default();
-                    let what = if j.upload { tf("Hochladen auf \"{}\"", &[&server]) } else { tf("Herunterladen von \"{}\"", &[&server]) };
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                        icons::arrow(ui.painter(), r.shrink(3.0), if j.upload { Dir::Up } else { Dir::Down }, ACCENT);
-                        ui.add(egui::Label::new(egui::RichText::new(what).strong()).truncate());
-                    });
-                    ui.add(egui::Label::new(egui::RichText::new(&p.current).color(c_muted()).size(12.0)).truncate());
-                    let frac = if p.total > 0 { (p.done as f64 / p.total as f64) as f32 } else { 0.0 };
-                    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-                    glass_progress(ui, bar, frac.clamp(0.0, 0.999), false);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(tf(
-                                "{} von {} Dateien · {} von {}",
-                                &[&fsops::group_thousands(p.files_done as u64), &fsops::group_thousands(p.files_total as u64), &fsops::size_human(p.done), &fsops::size_human(p.total)],
-                            ))
-                            .color(c_muted())
-                            .size(12.0),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if j.cancelling() {
-                                ui.add(egui::Spinner::new().size(14.0));
-                            } else if ui.button(t("Abbrechen")).clicked() {
-                                stop.push(i);
-                            }
-                        });
-                    });
-                }
-            });
-        for i in stop {
-            self.transfers[i].cancel();
         }
     }
 
@@ -922,7 +851,8 @@ impl ChallengerApp {
         self.mgr_select(next);
     }
 
-    fn save_servers(&self) -> std::io::Result<()> {
+    fn save_servers(&mut self) -> std::io::Result<()> {
+        self.share_common();
         if self.screenshot.is_some() {
             return Ok(());
         }

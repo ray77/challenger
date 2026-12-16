@@ -272,7 +272,7 @@ impl ChallengerApp {
                 }
                 icons::eject(ui.painter(), eject.shrink(3.0), c_muted());
             }
-            let resp = resp.on_hover_text(d.image.display().to_string());
+            let resp = resp.on_hover_text(fsops::shown_path(&d.image));
             if resp.clicked() {
                 if on_eject {
                     self.eject_image(d.id);

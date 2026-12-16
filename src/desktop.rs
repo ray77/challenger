@@ -46,6 +46,8 @@ extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> u8;
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     fn AXUIElementCopyElementAtPosition(element: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef) -> i32;
     fn AXUIElementCopyAttributeValue(element: CFTypeRef, attribute: CFTypeRef, out: *mut CFTypeRef) -> i32;
@@ -62,6 +64,10 @@ extern "C" {
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFURLGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(array: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CFTypeRef, i: isize) -> CFTypeRef;
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFDictionaryCreate(
         alloc: CFTypeRef,
         keys: *const CFTypeRef,
@@ -260,6 +266,76 @@ unsafe fn string_attr(element: CFTypeRef, name: &str) -> Option<String> {
     }
     // SAFETY: CFString is toll-free bridged with NSString.
     Some((*(v.0 as *const NSString)).to_string())
+}
+
+/// A rectangle on the screen, from the top left of the main one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Place {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+}
+
+unsafe fn children(element: CFTypeRef) -> Vec<Cf> {
+    let Some(list) = copy_attr(element, "AXChildren") else { return vec![] };
+    if CFGetTypeID(list.0) != CFArrayGetTypeID() {
+        return vec![];
+    }
+    (0..CFArrayGetCount(list.0)).map(|i| Cf(CFRetain(CFArrayGetValueAtIndex(list.0, i)))).collect()
+}
+
+unsafe fn place_of(element: CFTypeRef) -> Option<Place> {
+    const POINT: u32 = 1;
+    const SIZE: u32 = 2;
+    let (at, size) = (copy_attr(element, "AXPosition")?, copy_attr(element, "AXSize")?);
+    let (mut p, mut s) = (CGPoint { x: 0.0, y: 0.0 }, CGPoint { x: 0.0, y: 0.0 });
+    // CGSize is two doubles as well.
+    let ok = AXValueGetValue(at.0, POINT, &mut p as *mut _ as *mut c_void) != 0 && AXValueGetValue(size.0, SIZE, &mut s as *mut _ as *mut c_void) != 0;
+    ok.then_some(Place { x: p.x, y: p.y, w: s.x, h: s.y })
+}
+
+/// Where desktop icons are that take a drop themselves: folders, drives, apps, aliases, stacks.
+/// None: not allowed to ask, or Finder did not answer. Takes about 50 ms; not for the UI thread.
+pub fn container_icons() -> Option<Vec<Place>> {
+    use objc2_foundation::NSArray;
+    if !is_trusted() {
+        return None;
+    }
+    // SAFETY: AppKit's list of running programs may be read on any thread; Accessibility too.
+    unsafe {
+        let id = NSString::from_str("com.apple.finder");
+        let finder: Retained<NSArray<objc2::runtime::AnyObject>> = msg_send_id![objc2::class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: &*id];
+        let pid: i32 = msg_send![finder.first()?, processIdentifier];
+        let app = Cf(AXUIElementCreateApplication(pid));
+        AXUIElementSetMessagingTimeout(app.0, 0.5);
+        let is_desktop = |e: &Cf| string_attr(e.0, "AXSubrole").as_deref() == Some("AXDesktop");
+        let area = children(app.0).into_iter().find(is_desktop)?;
+        let group = children(area.0).into_iter().find(is_desktop)?;
+        let mut out = vec![];
+        for icon in children(group.0) {
+            // Widgets are groups here: nothing can be dropped into them.
+            if string_attr(icon.0, "AXRole").as_deref() != Some("AXImage") {
+                continue;
+            }
+            let path = copy_attr(icon.0, "AXURL").filter(|u| CFGetTypeID(u.0) == CFURLGetTypeID()).and_then(|u| {
+                let url: &NSURL = &*(u.0 as *const NSURL);
+                let file: Option<Retained<NSURL>> = msg_send_id![url, filePathURL];
+                Some(PathBuf::from(file?.path()?.to_string()))
+            });
+            let plain_file = path.is_some_and(|p| !p.is_dir() && !crate::fsops::is_alias_file(&p));
+            if !plain_file {
+                out.push(place_of(icon.0)?);
+            }
+        }
+        Some(out)
+    }
 }
 
 /// The folder whose desktop icon is at `p` (global screen coordinates), or

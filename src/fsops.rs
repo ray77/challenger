@@ -222,16 +222,55 @@ pub fn is_local(path: &Path) -> bool {
     }
 }
 
+/// A file's name as Challenger shows it: composed ("ü" as one character). Names
+/// can be stored decomposed ("u" + U+0308, common for files from older Macs, ZIP
+/// files and Git); egui would draw the lone mark as a box, and a search for "ü"
+/// would miss them. Only for showing, searching and comparing, never to reach the
+/// file: a server or a case-sensitive volume may tell the two spellings apart.
+pub fn shown_name(path: &Path) -> String {
+    path.file_name().map(|n| crate::mac::nfc(&n.to_string_lossy())).unwrap_or_default()
+}
+
+/// The whole path as Challenger shows it (see `shown_name`).
+pub fn shown_path(path: &Path) -> String {
+    crate::mac::nfc(&path.to_string_lossy())
+}
+
+/// A shown name for sorting: lower case, "ä" next to "a" like in Finder instead of after "z".
+pub fn sort_key(name: &str) -> String {
+    let low = name.to_lowercase();
+    if low.is_ascii() {
+        return low;
+    }
+    low.chars()
+        .map(|c| match c {
+            'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+            'ď' | 'đ' => 'd',
+            'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+            'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+            'ł' | 'ĺ' | 'ļ' | 'ľ' => 'l',
+            'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+            'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+            'ŕ' | 'ŗ' | 'ř' => 'r',
+            'ß' | 'ś' | 'ŝ' | 'ş' | 'š' => 's',
+            'ţ' | 'ť' => 't',
+            'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            c => c,
+        })
+        .collect()
+}
+
 pub fn entry_from(path: PathBuf) -> Entry {
     let local = is_local(&path);
     entry_from_ext(path, local)
 }
 
 fn entry_from_ext(path: PathBuf, local: bool) -> Entry {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let name = if path.file_name().is_some() { shown_name(&path) } else { shown_path(&path) };
     let meta = fs::metadata(&path).or_else(|_| fs::symlink_metadata(&path));
     let (is_dir, size, modified, created) = match &meta {
         Ok(m) => (m.is_dir(), if m.is_dir() { 0 } else { m.len() }, m.modified().ok(), m.created().ok()),
@@ -290,19 +329,19 @@ pub fn subdirs(path: &Path, show_hidden: bool) -> Vec<PathBuf> {
             .collect(),
         Err(_) => vec![],
     };
-    v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
+    v.sort_by_cached_key(|p| sort_key(&shown_name(p)));
     v
 }
 
 /// Recursive name search below `root`, limited in count and depth.
 pub fn search(root: &Path, query: &str, show_hidden: bool, limit: usize) -> Vec<Entry> {
-    let q = query.to_lowercase();
+    let q = crate::mac::nfc(query).to_lowercase();
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for item in rd.flatten() {
-            let name = item.file_name().to_string_lossy().to_string();
+            let name = crate::mac::nfc(&item.file_name().to_string_lossy());
             if !show_hidden && name.starts_with('.') {
                 continue;
             }
@@ -358,7 +397,42 @@ pub fn unique_new(dir: &Path, base: &str, ext: &str) -> PathBuf {
     unreachable!()
 }
 
+/// The folder all `paths` are in, if it is the same one.
+pub fn common_folder<'a>(mut paths: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    let dir = paths.next()?.parent()?;
+    paths.all(|p| p.parent() == Some(dir)).then(|| dir.to_path_buf())
+}
+
+/// Follows a copy (`copy_tree`, `move_with`): the file being copied, bytes as
+/// they are written, and whether to stop. Called on the copying thread; `bytes`
+/// also from inside copyfile(3), so it must not panic or block.
+pub trait CopyWatch {
+    fn file(&self, _path: &Path) {}
+    fn bytes(&self, _n: u64) {}
+    fn file_done(&self) {}
+    fn stopped(&self) -> bool {
+        false
+    }
+}
+
+/// Copies without anyone watching.
+pub struct NoWatch;
+impl CopyWatch for NoWatch {}
+
+/// The error a stopped copy ends with.
+pub fn stopped_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
+
 pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_tree(src, dst, &NoWatch)
+}
+
+/// `copy_recursive` that reports to `w` and stops when it says so.
+pub fn copy_tree(src: &Path, dst: &Path, w: &dyn CopyWatch) -> io::Result<()> {
+    if w.stopped() {
+        return Err(stopped_error());
+    }
     let meta = fs::symlink_metadata(src)?;
     // A link stays a link (app bundles: Frameworks/…/Versions/Current → A);
     // following it would copy a folder twice or fail on a link to a folder.
@@ -372,15 +446,91 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         fs::create_dir_all(dst)?;
         for item in fs::read_dir(src)? {
             let item = item?;
-            copy_recursive(&item.path(), &dst.join(item.file_name()))?;
+            copy_tree(&item.path(), &dst.join(item.file_name()), w)?;
         }
         Ok(())
     } else {
-        fs::copy(src, dst).map(|_| ())
+        w.file(src);
+        copy_file(src, dst, meta.len(), w)?;
+        w.file_done();
+        Ok(())
+    }
+}
+
+/// One file with copyfile(3), like `fs::copy` (clone on APFS, data,
+/// permissions, extended attributes), but reporting the bytes as they are
+/// written so a big file moves the progress bar, and able to stop half-way.
+fn copy_file(src: &Path, dst: &Path, size: u64, w: &dyn CopyWatch) -> io::Result<()> {
+    use libc::{c_char, c_int, c_void, copyfile_state_t};
+    use std::os::unix::ffi::OsStrExt;
+    struct Ctx<'a> {
+        w: &'a dyn CopyWatch,
+        seen: u64,
+    }
+    extern "C" fn status(what: c_int, stage: c_int, state: copyfile_state_t, _: *const c_char, _: *const c_char, ctx: *mut c_void) -> c_int {
+        // SAFETY: ctx is the `Ctx` below, alive for the whole copyfile call.
+        let ctx = unsafe { &mut *(ctx as *mut Ctx) };
+        if stage == libc::COPYFILE_ERR {
+            // A data error must end the copy (CONTINUE would write again and
+            // again into a full disk); a missing extended attribute does not,
+            // as without a callback.
+            return if what == libc::COPYFILE_COPY_XATTR { libc::COPYFILE_CONTINUE } else { libc::COPYFILE_QUIT };
+        }
+        if what == libc::COPYFILE_COPY_DATA && stage == libc::COPYFILE_PROGRESS {
+            let mut copied: libc::off_t = 0;
+            // SAFETY: COPYFILE_STATE_COPIED is an off_t.
+            if unsafe { libc::copyfile_state_get(state, libc::COPYFILE_STATE_COPIED as u32, &mut copied as *mut _ as *mut c_void) } == 0 {
+                let c = copied.max(0) as u64;
+                if c > ctx.seen {
+                    ctx.w.bytes(c - ctx.seen);
+                    ctx.seen = c;
+                }
+            }
+            if ctx.w.stopped() {
+                return libc::COPYFILE_QUIT;
+            }
+        }
+        libc::COPYFILE_CONTINUE
+    }
+    let from = std::ffi::CString::new(src.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(dst.as_os_str().as_bytes())?;
+    let mut ctx = Ctx { w, seen: 0 };
+    // SAFETY: plain copyfile(3) calls; the state is freed below, `ctx` outlives it.
+    let res = unsafe {
+        let state = libc::copyfile_state_alloc();
+        let cb: libc::copyfile_callback_t = Some(status);
+        libc::copyfile_state_set(state, libc::COPYFILE_STATE_STATUS_CB as u32, cb.map_or(std::ptr::null(), |f| f as *const c_void));
+        libc::copyfile_state_set(state, libc::COPYFILE_STATE_STATUS_CTX as u32, &mut ctx as *mut Ctx as *const c_void);
+        let r = libc::copyfile(from.as_ptr(), to.as_ptr(), state, libc::COPYFILE_CLONE | libc::COPYFILE_METADATA | libc::COPYFILE_DATA);
+        let err = io::Error::last_os_error();
+        libc::copyfile_state_free(state);
+        if r == 0 { Ok(()) } else { Err(err) }
+    };
+    match res {
+        // A clone (or a small file) reports no progress: count what is left.
+        Ok(()) => {
+            w.bytes(size.saturating_sub(ctx.seen));
+            Ok(())
+        }
+        // Not ours (copyfile never writes over an item that is there).
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Err(e),
+        Err(e) if e.raw_os_error() == Some(libc::ECANCELED) || w.stopped() => {
+            let _ = fs::remove_file(dst);
+            Err(stopped_error())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(dst);
+            Err(e)
+        }
     }
 }
 
 pub fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
+    move_with(src, dst, &NoWatch)
+}
+
+/// `move_path` that reports a copy to another volume to `w`.
+pub fn move_with(src: &Path, dst: &Path, w: &dyn CopyWatch) -> io::Result<()> {
     if dst.starts_with(src) {
         return Err(io::Error::other(t("Ein Ordner kann nicht in sich selbst verschoben werden.")));
     }
@@ -390,7 +540,7 @@ pub fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
         // (e.g. no permission) is the real answer – copying would not help.
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
             let existed = fs::symlink_metadata(dst).is_ok();
-            if let Err(e) = copy_recursive(src, dst) {
+            if let Err(e) = copy_tree(src, dst, w) {
                 if !existed {
                     let _ = remove_permanently(dst);
                 }
@@ -411,10 +561,57 @@ pub fn remove_permanently(p: &Path) -> io::Result<()> {
     }
 }
 
-/// Moves an item to the trash of its volume, like Finder (no copying
-/// across volumes). Items Challenger may not move give `PermissionDenied`
-/// (see `mac::recycle_with_finder`).
-/// Moves an item to the trash of its volume; returns where it is now (undo).
+/// `remove_permanently` that reports each file to `w` and stops when it says
+/// so (what is deleted by then stays deleted). Links are deleted, not followed.
+pub fn remove_tree(p: &Path, w: &dyn CopyWatch) -> io::Result<()> {
+    if w.stopped() {
+        return Err(stopped_error());
+    }
+    if !fs::symlink_metadata(p)?.is_dir() {
+        w.file(p);
+        fs::remove_file(p)?;
+        w.file_done();
+        return Ok(());
+    }
+    // The whole list first: some file servers skip entries while deleting.
+    let items = fs::read_dir(p)?.collect::<io::Result<Vec<_>>>()?;
+    for item in items {
+        match remove_tree(&item.path(), w) {
+            // "._name" disappears together with "name" (FAT, file servers).
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            r => r?,
+        }
+    }
+    fs::remove_dir(p)
+}
+
+/// The device `p` is on (a link itself, not where it points to).
+pub fn device(p: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(p).ok().map(|m| m.dev())
+}
+
+/// The volume `p` is on: what is mounted where (tells volumes apart), and its
+/// name. Asks the folder around `p`, so a link is not followed.
+pub fn volume_of(p: &Path) -> Option<(String, String)> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::ffi::CString::new(p.parent().unwrap_or(p).as_os_str().as_bytes()).ok()?;
+    // SAFETY: statfs fills the struct; the names in it end with a NUL.
+    let (from, on) = unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        if libc::statfs(dir.as_ptr(), &mut s) != 0 {
+            return None;
+        }
+        let text = |c: &[libc::c_char]| std::ffi::CStr::from_ptr(c.as_ptr()).to_string_lossy().to_string();
+        (text(&s.f_mntfromname), text(&s.f_mntonname))
+    };
+    let name = Path::new(&on).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| on.clone());
+    Some((format!("{from} on {on}"), name))
+}
+
+/// Moves an item to the trash of its volume, like Finder (no copying across
+/// volumes); returns where it is now (undo). Items Challenger may not move give
+/// `PermissionDenied`, volumes without a trash `Unsupported`.
 pub fn move_to_trash(p: &Path) -> io::Result<PathBuf> {
     crate::mac::trash_item(p)
 }
@@ -505,7 +702,7 @@ pub fn drives() -> Vec<Drive> {
                 if real == Path::new("/") {
                     continue;
                 }
-                v.push(Drive { name: e.file_name().to_string_lossy().to_string(), path: p, space: None });
+                v.push(Drive { name: shown_name(&p), path: p, space: None });
             }
         }
     }
@@ -697,6 +894,30 @@ mod nas_bench {
 }
 
 #[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    /// "Müll" stored as "u" + U+0308: shown and found as one character, the path keeps its spelling.
+    #[test]
+    fn decomposed_names_are_shown_composed() {
+        let dir = std::env::temp_dir().join(format!("challenger-names-{}", std::process::id()));
+        let stored = dir.join("Mu\u{308}ll");
+        fs::create_dir_all(stored.join("A\u{308}pfel")).unwrap();
+        let list = read_dir(&dir).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "M\u{fc}ll");
+        assert_eq!(list[0].path, stored);
+        assert_eq!(shown_path(&stored), format!("{}/M\u{fc}ll", dir.display()));
+        for q in ["m\u{fc}ll", "MU\u{308}LL"] {
+            let hits = search(&dir, q, false, 10);
+            assert_eq!(hits.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![stored.clone()], "{q:?}");
+        }
+        assert_eq!(crate::i18n::tf("\"{}\" komprimieren", &[&"Mu\u{308}ll"]).matches('\u{308}').count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod move_tests {
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -770,6 +991,83 @@ mod move_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
         assert!(fs::symlink_metadata(&dst).is_err(), "a copy was left behind");
         assert!(locked.join("App.app/Contents/x").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Copies to another volume (no clone, so copyfile reports progress):
+    /// the bytes come in parts, stopping half-way through a file removes it,
+    /// a stopped move keeps the original, a full disk is an error, not a hang.
+    /// Needs a small mounted test volume (e.g. 64 MB FAT):
+    /// CHALLENGER_TEST_VOLUME=/Volumes/x cargo test -- --ignored copy_to_volume
+    #[test]
+    #[ignore]
+    fn copy_to_volume() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        struct W {
+            calls: AtomicU64,
+            bytes: AtomicU64,
+            stop_at: u64,
+        }
+        impl super::CopyWatch for W {
+            fn bytes(&self, n: u64) {
+                self.calls.fetch_add(1, Relaxed);
+                self.bytes.fetch_add(n, Relaxed);
+            }
+            fn stopped(&self) -> bool {
+                self.stop_at > 0 && self.bytes.load(Relaxed) >= self.stop_at
+            }
+        }
+        let w = |stop_at| W { calls: AtomicU64::new(0), bytes: AtomicU64::new(0), stop_at };
+        let Ok(vol) = std::env::var("CHALLENGER_TEST_VOLUME") else { return };
+        let vol = PathBuf::from(vol);
+        let d = temp("vol");
+        let data: Vec<u8> = (0..20_000_000u32).map(|i| (i % 253) as u8).collect();
+        fs::write(d.join("big.bin"), &data).unwrap();
+
+        let dst = vol.join("cj-big.bin");
+        let watch = w(0);
+        super::copy_tree(&d.join("big.bin"), &dst, &watch).unwrap();
+        assert!(watch.calls.load(Relaxed) > 2, "no progress while copying");
+        assert_eq!(watch.bytes.load(Relaxed), 20_000_000);
+        assert_eq!(fs::read(&dst).unwrap(), data);
+        // There is one: not overwritten, not deleted.
+        let err = super::copy_tree(&d.join("big.bin"), &dst, &w(0)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST), "{err}");
+        assert_eq!(fs::metadata(&dst).unwrap().len(), 20_000_000);
+        fs::remove_file(&dst).unwrap();
+
+        let half = vol.join("cj-half.bin");
+        let err = super::copy_tree(&d.join("big.bin"), &half, &w(5_000_000)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "{err}");
+        assert!(fs::symlink_metadata(&half).is_err(), "half file left");
+
+        let tree = d.join("Ordner");
+        fs::create_dir_all(&tree).unwrap();
+        for i in 0..4 {
+            fs::write(tree.join(format!("{i}.bin")), &data[..4_000_000]).unwrap();
+        }
+        let moved = vol.join("cj-Ordner");
+        let err = super::move_with(&tree, &moved, &w(9_000_000)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "{err}");
+        assert!(fs::symlink_metadata(&moved).is_err(), "half folder left");
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 4);
+
+        // Fills the volume: an error after a while, never a hang.
+        let t0 = std::time::Instant::now();
+        let mut full = None;
+        for i in 0..20 {
+            if let Err(e) = super::copy_tree(&d.join("big.bin"), &vol.join(format!("cj-fill{i}.bin")), &w(0)) {
+                full = Some((i, e));
+                break;
+            }
+        }
+        let (i, e) = full.expect("volume never full");
+        assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}");
+        assert!(fs::symlink_metadata(vol.join(format!("cj-fill{i}.bin"))).is_err(), "half file left");
+        assert!(t0.elapsed().as_secs() < 60);
+        for i in 0..i {
+            fs::remove_file(vol.join(format!("cj-fill{i}.bin"))).unwrap();
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 

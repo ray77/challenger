@@ -437,7 +437,7 @@ fn backup_dir_in(base: &Path, image: &Path) -> PathBuf {
 }
 
 /// Backups kept per image.
-const BACKUPS: usize = 5;
+pub const BACKUPS: usize = 5;
 
 /// Copies the image before it is written to ("2026-12-13 20.45.10.123 Name.adf";
 /// on APFS a clone, which costs no space until the image changes) and keeps

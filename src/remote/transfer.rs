@@ -43,6 +43,7 @@ pub struct Job {
     pub conn: u32,
     pub upload: bool,
     pub open_after: bool,
+    pub started: std::time::Instant,
     state: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
 }
@@ -78,7 +79,7 @@ pub fn start(conn: u32, source: Source, kind: Kind) -> Job {
             crate::mac::wake_ui();
         })
         .expect("thread");
-    Job { conn, upload, open_after, state, cancel }
+    Job { conn, upload, open_after, started: std::time::Instant::now(), state, cancel }
 }
 
 enum Step {
@@ -132,7 +133,7 @@ fn run(b: &mut dyn Backend, kind: Kind, st: &Mutex<Progress>, cancel: &AtomicBoo
             Step::LocalDir(d) => std::fs::create_dir_all(&d).map_err(|e| Error::Other(tf("\"{}\": {}", &[&d.display(), &e])))?,
             Step::RemoteDir(d) => b.mkdir(&d)?,
             Step::Get { from, to, size } => {
-                st.lock().unwrap().current = super::file_name(&from).to_string();
+                st.lock().unwrap().current = crate::mac::nfc(super::file_name(&from));
                 let mut f = std::fs::File::create(&to).map_err(|e| Error::Other(tf("\"{}\": {}", &[&to.display(), &e])))?;
                 let r = b.download(&from, &mut f, &mut |n| {
                     st.lock().unwrap().done = base + n;
@@ -149,7 +150,7 @@ fn run(b: &mut dyn Backend, kind: Kind, st: &Mutex<Progress>, cancel: &AtomicBoo
                 p.done = base;
             }
             Step::Put { from, to, size } => {
-                st.lock().unwrap().current = from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                st.lock().unwrap().current = crate::fsops::shown_name(&from);
                 let mut f = std::fs::File::open(&from).map_err(|e| Error::Other(tf("\"{}\": {}", &[&from.display(), &e])))?;
                 let r = b.upload(&mut f, size, &to, &mut |n| {
                     st.lock().unwrap().done = base + n;

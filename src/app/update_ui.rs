@@ -8,7 +8,7 @@ use crate::update::{self, State as UpdState, Updater};
 pub(super) struct UpdateUi {
     updater: Updater,
     /// The window is shown (a quiet check opens it only for a new version).
-    visible: bool,
+    pub(super) visible: bool,
     /// Started at launch, not by the user: errors and "up to date" stay quiet.
     quiet: bool,
     relaunching: bool,
@@ -29,12 +29,13 @@ impl ChallengerApp {
 
     /// Launch check (once, shortly after start) and the app menu item.
     pub(super) fn poll_update(&mut self, ctx: &egui::Context) {
-        if crate::mac::take_update_request() {
+        if self.is_front() && crate::mac::take_update_request() {
             self.check_for_update(false);
         }
         // Quiet check at launch: only in the installed app (or with a test feed),
         // never in screenshot runs.
-        if self.frame_count == 30
+        if self.win == 0
+            && self.frame_count == 30
             && self.screenshot.is_none()
             && (update::installed_app().is_some() || std::env::var_os("CHALLENGER_UPDATE_URL").is_some())
         {
@@ -86,6 +87,8 @@ impl ChallengerApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            // In front of every other window, also the settings.
+            .order(egui::Order::Tooltip)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .min_width(380.0)
             .max_width(460.0)

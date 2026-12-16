@@ -29,6 +29,13 @@ declare_class!(
             show_window();
         }
 
+        /// App menu "Einstellungen …" (⌘-,).
+        #[method(showSettings:)]
+        fn show_settings(&self, _sender: Option<&AnyObject>) {
+            SETTINGS_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            show_window();
+        }
+
         /// App menu "Nach Updates suchen …".
         #[method(checkUpdates:)]
         fn check_updates(&self, _sender: Option<&AnyObject>) {
@@ -55,17 +62,24 @@ declare_class!(
             show_window();
         }
 
-        /// Dock menu "Neues Fenster": another Challenger window – or this
-        /// one again, if it was only closed (hidden).
+        /// Dock menu "Neues Fenster": another Challenger window – or the
+        /// closed (hidden) one again, if none is open.
         #[method(newWindow:)]
         fn new_window(&self, _sender: Option<&AnyObject>) {
-            if window_hidden() {
+            if open_windows().is_empty() {
                 show_window();
-                return;
+            } else {
+                request_window(None);
             }
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).spawn();
-            }
+        }
+
+        /// Dock menu: one of the open windows.
+        #[method(pickWindow:)]
+        fn pick_window(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender else { return };
+            // SAFETY: our Dock menu items carry the window's number as their tag.
+            let tag: isize = unsafe { msg_send![item, tag] };
+            bring_forward(tag as u32);
         }
     }
 );
@@ -88,6 +102,64 @@ static UPDATE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 pub fn take_update_request() -> bool {
     UPDATE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// "Einstellungen …" was chosen in the app menu.
+static SETTINGS_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn take_settings_request() -> bool {
+    SETTINGS_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Challenger's own items of the app menu in the language chosen now.
+pub fn sync_menu_titles() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // SAFETY: AppKit calls on the main thread.
+    unsafe {
+        let Some(menu) = NSApplication::sharedApplication(mtm).mainMenu().and_then(|m| m.itemAtIndex(0)).and_then(|i| i.submenu()) else { return };
+        for item in (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)) {
+            let title = match item.action() {
+                Some(a) if a == sel!(checkUpdates:) => "Nach Updates suchen …",
+                Some(a) if a == sel!(showSettings:) => "Einstellungen …",
+                _ => continue,
+            };
+            item.setTitle(&NSString::from_str(crate::i18n::t(title)));
+        }
+    }
+}
+
+/// Test aid: the titles in the app menu.
+pub fn app_menu_titles() -> Vec<String> {
+    let Some(mtm) = MainThreadMarker::new() else { return vec![] };
+    // SAFETY: AppKit calls on the main thread.
+    unsafe {
+        let Some(menu) = NSApplication::sharedApplication(mtm).mainMenu().and_then(|m| m.itemAtIndex(0)).and_then(|i| i.submenu()) else { return vec![] };
+        (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).map(|i| i.title().to_string()).collect()
+    }
+}
+
+/// Test aid: ⌘-, as the menu bar gets it; true if a menu item took it.
+pub fn press_settings_key() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let comma = NSString::from_str(",");
+    // SAFETY: a key event (NSEventTypeKeyDown, Command, key code 43) made and used on the main thread.
+    unsafe {
+        let Some(menu) = NSApplication::sharedApplication(mtm).mainMenu() else { return false };
+        let ev: Option<Retained<AnyObject>> = msg_send_id![
+            class!(NSEvent),
+            keyEventWithType: 10usize,
+            location: objc2_foundation::NSPoint::new(0.0, 0.0),
+            modifierFlags: 1usize << 20,
+            timestamp: 0f64,
+            windowNumber: 0isize,
+            context: std::ptr::null::<AnyObject>(),
+            characters: &*comma,
+            charactersIgnoringModifiers: &*comma,
+            isARepeat: false,
+            keyCode: 43u16
+        ];
+        ev.is_some_and(|ev| msg_send![&menu, performKeyEquivalent: &*ev])
+    }
 }
 
 /// Test aid: chooses the app menu's first item ("About Challenger") as a click would.
@@ -135,6 +207,16 @@ pub fn install() {
         );
         item.setTarget(Some(target));
         app_menu.insertItem_atIndex(&item, 1);
+        // "Einstellungen …" (⌘-,) in a group of its own below, where every Mac program has it.
+        app_menu.insertItem_atIndex(&objc2_app_kit::NSMenuItem::separatorItem(mtm), 2);
+        let item = objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(crate::i18n::t("Einstellungen …")),
+            Some(sel!(showSettings:)),
+            &NSString::from_str(","),
+        );
+        item.setTarget(Some(target));
+        app_menu.insertItem_atIndex(&item, 3);
         // Menu targets are weak references: keep the handler alive for the whole run.
         std::mem::forget(handler);
     }
@@ -227,10 +309,10 @@ pub fn make_alias(target: &std::path::Path, alias: &std::path::Path) -> bool {
 // Trash.
 
 /// Moves `p` to the trash of its own volume (NSFileManager), like Finder
-/// without asking for a password. "No permission" comes back as
-/// `PermissionDenied` (e.g. apps in /Applications that belong to the system;
-/// NSWorkspace recycleURLs does not ask for a password either).
-/// Moves an item to the trash of its volume; returns where it is now.
+/// without asking for a password; returns where it is now. "No permission"
+/// comes back as `PermissionDenied` (e.g. apps in /Applications that belong to
+/// the system; NSWorkspace recycleURLs does not ask for a password either), a
+/// volume without a trash (network drives) as `Unsupported`.
 pub fn trash_item(p: &std::path::Path) -> std::io::Result<PathBuf> {
     use objc2_foundation::NSURL;
     objc2::rc::autoreleasepool(|_| {
@@ -249,10 +331,12 @@ pub fn trash_item(p: &std::path::Path) -> std::io::Result<PathBuf> {
             let Some(err) = err.as_ref() else { return Err(std::io::Error::other("NSFileManager")) };
             let code: isize = msg_send![err, code];
             let text: Retained<NSString> = msg_send_id![err, localizedDescription];
-            // NSFileNoSuchFileError = 4, NSFileWriteNoPermissionError = 513, NSFileReadNoPermissionError = 257
+            // NSFileNoSuchFileError = 4, NSFileWriteNoPermissionError = 513, NSFileReadNoPermissionError = 257,
+            // NSFeatureUnsupportedError = 3328
             let kind = match code {
                 4 | 260 => std::io::ErrorKind::NotFound,
                 513 | 257 => std::io::ErrorKind::PermissionDenied,
+                3328 => std::io::ErrorKind::Unsupported,
                 _ => std::io::ErrorKind::Other,
             };
             Err(std::io::Error::new(kind, text.to_string()))
@@ -265,6 +349,7 @@ pub fn trash_item(p: &std::path::Path) -> std::io::Result<PathBuf> {
 // Challenger the default program for folders.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -429,9 +514,12 @@ pub fn pick_file(message: &str, dir: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
+/// Draws all windows again.
 pub fn wake_ui() {
-    if let Some(ctx) = EGUI_CTX.get() {
-        ctx.request_repaint();
+    let Some(ctx) = EGUI_CTX.get() else { return };
+    let all: Vec<ViewportId> = WINDOWS.lock().unwrap().iter().map(|w| w.viewport).collect();
+    for v in all {
+        ctx.request_repaint_of(v);
     }
 }
 
@@ -507,6 +595,12 @@ pub fn restore_finder() -> bool {
 // "Show in Finder" does nothing at all. So com.apple.dock gets Challenger's
 // path. The Dock reads the value only once per process.
 const DOCK: &str = "com.apple.dock";
+
+/// "Reduce motion" in the system settings (Accessibility → Display).
+pub fn reduce_motion() -> bool {
+    // SAFETY: NSWorkspace query, any thread.
+    unsafe { msg_send![&objc2_app_kit::NSWorkspace::sharedWorkspace(), accessibilityDisplayShouldReduceMotion] }
+}
 
 /// The Challenger.app the Dock should open: the copy macOS uses for the bundle
 /// id (usually /Applications), else the running one.
@@ -768,8 +862,8 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Dock menu (right-click on the Dock icon): the last folders, "Neues Fenster"
-// and "Mit Server verbinden …".
+// Dock menu (right-click on the Dock icon): the open windows, the last folders,
+// "Neues Fenster" and "Mit Server verbinden …".
 
 /// Target of the Dock menu's items (the AboutHandler, kept for the whole run).
 static DOCK_TARGET: std::sync::atomic::AtomicPtr<AnyObject> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
@@ -798,9 +892,11 @@ unsafe extern "C" fn dock_menu(_this: *mut AnyObject, _cmd: objc2::runtime::Sel,
     }
 }
 
-/// The Dock asks for its menu every time it opens it: the last folders, then
-/// "Neues Fenster". No file system access here – a folder on a sleeping NAS
-/// must not freeze the menu (a vanished one shows "not found" when chosen).
+/// The Dock asks for its menu every time it opens it: the open windows (with a
+/// dot; the Dock draws no pictures of other programs' items), the last folders
+/// no window shows, then "Neues Fenster". No file system access here – a folder
+/// on a sleeping NAS must not freeze the menu (a vanished one shows "not found"
+/// when chosen).
 fn build_dock_menu() -> Option<Retained<objc2_app_kit::NSMenu>> {
     use objc2_app_kit::{NSMenu, NSMenuItem};
     let mtm = MainThreadMarker::new()?;
@@ -812,7 +908,18 @@ fn build_dock_menu() -> Option<Retained<objc2_app_kit::NSMenu>> {
     unsafe {
         let target: &AnyObject = &*target;
         let menu = NSMenu::new(mtm);
-        let recent: Vec<(PathBuf, String)> = RECENT_FOLDERS.lock().unwrap().iter().take(DOCK_RECENT).cloned().collect();
+        let windows = open_windows();
+        for w in &windows {
+            let item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &NSString::from_str(&format!("•  {}", w.title)), Some(sel!(pickWindow:)), &NSString::from_str(""));
+            item.setTarget(Some(target));
+            let _: () = msg_send![&item, setTag: w.id as isize];
+            menu.addItem(&item);
+        }
+        if !windows.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+        let shown = |p: &PathBuf| windows.iter().any(|w| w.folder.as_ref() == Some(p));
+        let recent: Vec<(PathBuf, String)> = RECENT_FOLDERS.lock().unwrap().iter().filter(|(p, _)| !shown(p)).take(DOCK_RECENT).cloned().collect();
         let folder_icon: Option<Retained<AnyObject>> = msg_send_id![class!(NSImage), imageNamed: &*NSString::from_str("NSFolder")];
         for (path, name) in &recent {
             let item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &NSString::from_str(name), Some(sel!(openRecent:)), &NSString::from_str(""));
@@ -889,7 +996,8 @@ unsafe extern "C" fn should_handle_reopen(
     _app: *mut AnyObject,
     has_visible: objc2::runtime::Bool,
 ) -> objc2::runtime::Bool {
-    if has_visible.as_bool() || !window_hidden() {
+    // The progress window alone does not count.
+    if (has_visible.as_bool() && !panel_visible()) || !open_windows().is_empty() {
         // Visible, or only minimised: AppKit's default (un-minimise) is right.
         return objc2::runtime::Bool::YES;
     }
@@ -927,8 +1035,34 @@ fn give_program_file_icon() {
 // ordered out. The Dock icon, folders opened from elsewhere (also the desktop
 // double-click) and the Dock menu "Neues Fenster" bring it back; ⌘-Q quits.
 
-/// Runs `f` with winit's NSWindow (our main window). Main thread only.
-fn with_main_window<R>(f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+use eframe::egui::ViewportId;
+
+/// One of Challenger's windows. Number 0 is eframe's first window: it lives as
+/// long as the program and is only hidden when closed. The others
+/// (`app/windows.rs`) come and go.
+#[derive(Clone)]
+pub struct Win {
+    pub id: u32,
+    /// Its NSWindow – only compared with the program's windows, never used on its own.
+    ptr: usize,
+    viewport: ViewportId,
+    /// What the Dock menu shows: the name and path of the open folder.
+    pub title: String,
+    pub folder: Option<PathBuf>,
+    /// Not closed (hidden). Minimised windows and those of a hidden program are open.
+    open: bool,
+}
+
+static WINDOWS: Mutex<Vec<Win>> = Mutex::new(Vec::new());
+/// The window whose frame is being drawn.
+static CURRENT: AtomicU32 = AtomicU32::new(0);
+/// The window used last.
+static FRONT: AtomicU32 = AtomicU32::new(0);
+/// Windows to open (the folder to show), taken by `app/windows.rs`.
+static NEW_WINDOWS: Mutex<Vec<Option<PathBuf>>> = Mutex::new(Vec::new());
+
+/// Runs `f` with the program's windows of winit. Main thread only.
+fn with_winit_windows<R>(f: impl FnOnce(&[&AnyObject]) -> R) -> Option<R> {
     use objc2_foundation::NSArray;
     let mtm = MainThreadMarker::new()?;
     let app = NSApplication::sharedApplication(mtm);
@@ -936,33 +1070,161 @@ fn with_main_window<R>(f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
     unsafe {
         let windows: Retained<NSArray<AnyObject>> = msg_send_id![&app, windows];
         // Observed windows get a KVO subclass ("NSKVONotifying_WinitWindow").
-        let w = windows.iter().find(|w| w.class().name().ends_with("WinitWindow"))?;
-        Some(f(w))
+        let all: Vec<&AnyObject> = windows.iter().filter(|w| w.class().name().ends_with("WinitWindow")).collect();
+        Some(f(&all))
     }
 }
 
-/// The window was closed (ordered out) but Challenger keeps running.
-pub fn window_hidden() -> bool {
-    // SAFETY: NSWindow getters.
-    with_main_window(|w| unsafe {
-        let visible: bool = msg_send![w, isVisible];
-        let mini: bool = msg_send![w, isMiniaturized];
-        !visible && !mini
+/// Runs `f` with the NSWindow of window `id`. Main thread only.
+fn with_window<R>(id: u32, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    let ptr = WINDOWS.lock().unwrap().iter().find(|w| w.id == id)?.ptr;
+    with_winit_windows(|all| all.iter().copied().find(|w| *w as *const AnyObject as usize == ptr).map(f)).flatten()
+}
+
+/// … of the window whose frame is being drawn.
+fn with_current_window<R>(f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    with_window(CURRENT.load(Ordering::Relaxed), f)
+}
+
+/// Start of a frame of window `id`: in the first one its NSWindow becomes known –
+/// the only one not known yet, since windows are opened one at a time.
+pub fn enter_window(id: u32, viewport: ViewportId) {
+    CURRENT.store(id, Ordering::Relaxed);
+    let known: Vec<(u32, usize)> = WINDOWS.lock().unwrap().iter().map(|w| (w.id, w.ptr)).collect();
+    if known.iter().any(|(i, _)| *i == id) {
+        return;
+    }
+    let found = with_winit_windows(|all| {
+        let panel = PANEL.load(Ordering::Relaxed);
+        let w = all.iter().copied().find(|w| {
+            let ptr = *w as *const AnyObject as usize;
+            ptr != panel && !known.iter().any(|(_, p)| *p == ptr)
+        })?;
+        // The Dock menu lists the windows itself (`build_dock_menu`).
+        // SAFETY: NSWindow setter on the main thread.
+        let _: () = unsafe { msg_send![w, setExcludedFromWindowsMenu: true] };
+        Some(w as *const AnyObject as usize)
     })
-    .unwrap_or(false)
+    .flatten();
+    if let Some(ptr) = found {
+        WINDOWS.lock().unwrap().push(Win { id, ptr, viewport, title: String::new(), folder: None, open: true });
+        show_window_count();
+    }
+}
+
+/// Window `id` was opened and drew its first frame.
+pub fn window_known(id: u32) -> bool {
+    WINDOWS.lock().unwrap().iter().any(|w| w.id == id)
+}
+
+/// Window `id` is gone.
+pub fn forget_window(id: u32) {
+    WINDOWS.lock().unwrap().retain(|w| w.id != id);
+    show_window_count();
+}
+
+/// What window `id` shows (for the Dock menu).
+pub fn set_window_folder(id: u32, title: String, folder: Option<PathBuf>) {
+    if let Some(w) = WINDOWS.lock().unwrap().iter_mut().find(|w| w.id == id) {
+        (w.title, w.folder) = (title, folder);
+    }
+}
+
+/// The windows that are not closed, oldest first.
+pub fn open_windows() -> Vec<Win> {
+    WINDOWS.lock().unwrap().iter().filter(|w| w.open).cloned().collect()
+}
+
+/// Window `id` has the keyboard.
+pub fn window_focused(id: u32) {
+    FRONT.store(id, Ordering::Relaxed);
+}
+
+/// The window for what comes from outside (folders from Finder, menu items):
+/// the one used last, else another open one, else the first one.
+pub fn front_window() -> u32 {
+    let last = FRONT.load(Ordering::Relaxed);
+    let open = open_windows();
+    if open.iter().any(|w| w.id == last) {
+        return last;
+    }
+    open.last().map(|w| w.id).unwrap_or(0)
+}
+
+/// Opens another window (with this folder) at the next frame.
+pub fn request_window(folder: Option<PathBuf>) {
+    NEW_WINDOWS.lock().unwrap().push(folder);
+    if let Some(ctx) = EGUI_CTX.get() {
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+}
+
+/// The next window to open, if any.
+pub fn take_window_request() -> Option<Option<PathBuf>> {
+    let mut v = NEW_WINDOWS.lock().unwrap();
+    (!v.is_empty()).then(|| v.remove(0))
+}
+
+/// The Dock icon's badge: the number of open windows, from two on.
+fn show_window_count() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let n = open_windows().len();
+    let label = (n > 1).then(|| NSString::from_str(&n.to_string()));
+    // SAFETY: NSDockTile setter on the main thread; nil removes the badge.
+    unsafe {
+        let app = NSApplication::sharedApplication(mtm);
+        let tile: Retained<AnyObject> = msg_send_id![&app, dockTile];
+        let label: *const NSString = label.as_deref().map_or(std::ptr::null(), |l| l);
+        let _: () = msg_send![&tile, setBadgeLabel: label];
+    }
+}
+
+/// Test aid: what choosing this item of the Dock menu does.
+pub fn dock_action(action: &str, id: u32) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let target = DOCK_TARGET.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the target lives for the whole run; both actions take a menu item.
+    unsafe {
+        let item = objc2_app_kit::NSMenuItem::new(mtm);
+        let _: () = msg_send![&item, setTag: id as isize];
+        if action == "pickWindow" {
+            let _: () = msg_send![target, pickWindow: &*item];
+        } else {
+            let _: () = msg_send![target, newWindow: &*item];
+        }
+    }
+}
+
+/// Test aid: presses the close button of window `id`.
+pub fn press_close(id: u32) {
+    // SAFETY: NSWindow action on the main thread.
+    with_window(id, |w| unsafe {
+        let _: () = msg_send![w, performClose: std::ptr::null::<AnyObject>()];
+    });
+}
+
+/// Test aid: the Dock icon's badge.
+pub fn badge() -> Option<String> {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new()?);
+    // SAFETY: NSDockTile getter on the main thread.
+    unsafe {
+        let tile: Retained<AnyObject> = msg_send_id![&app, dockTile];
+        let label: Option<Retained<NSString>> = msg_send_id![&tile, badgeLabel];
+        label.map(|l| l.to_string())
+    }
 }
 
 pub fn set_window_alpha(alpha: f64) {
     // SAFETY: NSWindow setter on the main thread.
-    with_main_window(|w| unsafe {
+    with_current_window(|w| unsafe {
         let _: () = msg_send![w, setAlphaValue: alpha];
     });
 }
 
-/// Test aid (`CHALLENGER_WINDOW_LOG`): "visible=… minimized=… alpha=…" of the main window.
+/// Test aid (`CHALLENGER_WINDOW_LOG`): "visible=… minimized=… alpha=…" of the window being drawn.
 pub fn window_state() -> String {
     // SAFETY: NSWindow getters.
-    with_main_window(|w| unsafe {
+    with_current_window(|w| unsafe {
         let visible: bool = msg_send![w, isVisible];
         let mini: bool = msg_send![w, isMiniaturized];
         let alpha: f64 = msg_send![w, alphaValue];
@@ -971,23 +1233,284 @@ pub fn window_state() -> String {
     .unwrap_or_else(|| "no window".into())
 }
 
-/// "Closes" the window: hides it, Challenger stays running.
-pub fn hide_window() {
+fn set_open(id: u32, open: bool) {
+    if let Some(w) = WINDOWS.lock().unwrap().iter_mut().find(|w| w.id == id) {
+        w.open = open;
+    }
+    show_window_count();
+}
+
+/// "Closes" window `id`: hides it, Challenger stays running.
+pub fn hide_window(id: u32) {
+    set_open(id, false);
     // SAFETY: NSWindow call on the main thread.
-    with_main_window(|w| unsafe {
+    with_window(id, |w| unsafe {
+        let _: () = msg_send![w, orderOut: std::ptr::null::<AnyObject>()];
+    });
+    // The keyboard goes to the next window, not to the progress window lying above it.
+    // SAFETY: NSWindow calls on the main thread.
+    let panel_has_it: bool = with_panel(|w| unsafe { msg_send![w, isKeyWindow] }).unwrap_or(false);
+    if panel_has_it && !open_windows().is_empty() {
+        with_window(front_window(), |w| unsafe {
+            let _: () = msg_send![w, makeKeyWindow];
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The progress window (`app/progress_ui.rs`): one for all jobs of all windows.
+// It is opened with the first job and from then on only hidden and shown.
+
+/// Its NSWindow (only compared, like `Win::ptr`); 0 = not opened yet.
+static PANEL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Upper left corner where `show_panel` put it; elsewhere = moved by the user.
+static PANEL_PLACE: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+/// How it lies now (see `float_panel`).
+static PANEL_LIES: Mutex<Option<(bool, Option<u32>)>> = Mutex::new(None);
+
+fn with_panel<R>(f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    let ptr = PANEL.load(Ordering::Relaxed);
+    with_winit_windows(|all| all.iter().copied().find(|w| *w as *const AnyObject as usize == ptr).map(f)).flatten()
+}
+
+fn frame_of(w: &AnyObject) -> NSRect {
+    // SAFETY: NSWindow getter on the main thread.
+    unsafe { msg_send![w, frame] }
+}
+
+/// Start of a frame of the progress window: whether its NSWindow is known. In the first frame it
+/// is the only unknown one (no other window is opened meanwhile).
+pub fn enter_panel() -> bool {
+    if panel_known() {
+        return true;
+    }
+    let known: Vec<usize> = WINDOWS.lock().unwrap().iter().map(|w| w.ptr).collect();
+    with_winit_windows(|all| {
+        let Some(w) = all.iter().copied().find(|w| !known.contains(&(*w as *const AnyObject as usize))) else { return };
+        // On the space the user is on, also beside a full-screen window
+        // (moveToActiveSpace, fullScreenAuxiliary).
+        // SAFETY: NSWindow setters on the main thread.
+        unsafe {
+            let _: () = msg_send![w, setExcludedFromWindowsMenu: true];
+            let _: () = msg_send![w, setCollectionBehavior: (1usize << 1) | (1 << 8)];
+            // Only the close button: the other two would be grey anyway.
+            for button in [1usize, 2] {
+                let b: *const AnyObject = msg_send![w, standardWindowButton: button];
+                if let Some(b) = b.as_ref() {
+                    let _: () = msg_send![b, setHidden: true];
+                }
+            }
+        }
+        PANEL.store(w as *const AnyObject as usize, Ordering::Relaxed);
+    });
+    panel_known()
+}
+
+pub fn panel_known() -> bool {
+    PANEL.load(Ordering::Relaxed) != 0
+}
+
+pub fn panel_visible() -> bool {
+    // SAFETY: NSWindow getter on the main thread.
+    with_panel(|w| unsafe { msg_send![w, isVisible] }).unwrap_or(false)
+}
+
+/// Height of its title bar, which the content lies under.
+pub fn panel_title_height() -> Option<f32> {
+    // SAFETY: NSWindow getter on the main thread.
+    with_panel(|w| {
+        let inside: NSRect = unsafe { msg_send![w, contentLayoutRect] };
+        (frame_of(w).size.height - inside.size.height) as f32
+    })
+    .filter(|h| (20.0..60.0).contains(h))
+}
+
+/// Shows it without taking the keyboard: in the middle of window `over`, or where the user moved
+/// it to; None: where it was last.
+pub fn show_panel(over: Option<u32>) {
+    let parent = with_window(over.unwrap_or(0), |w| {
+        // SAFETY: NSWindow getter on the main thread.
+        let visible: bool = unsafe { msg_send![w, isVisible] };
+        visible.then(|| (frame_of(w), screen_of(w)))
+    })
+    .flatten();
+    *PANEL_LIES.lock().unwrap() = None;
+    // SAFETY: NSWindow / NSScreen calls on the main thread.
+    with_panel(|w| unsafe {
+        let f = frame_of(w);
+        let screen: *const AnyObject = msg_send![w, screen];
+        let mut place = PANEL_PLACE.lock().unwrap();
+        let untouched = place.is_none_or(|p| p == (f.origin.x, f.origin.y + f.size.height));
+        if (over.is_some() && untouched) || screen.is_null() {
+            match parent {
+                Some((p, seen)) => {
+                    let x = p.origin.x + (p.size.width - f.size.width) / 2.0;
+                    let y = p.origin.y + (p.size.height - f.size.height) / 2.0;
+                    let at = within(seen, NSRect::new(NSPoint::new(x.round(), y.round()), f.size));
+                    let _: () = msg_send![w, setFrame: at, display: false];
+                }
+                None => {
+                    let _: () = msg_send![w, center];
+                }
+            }
+            let f = frame_of(w);
+            *place = Some((f.origin.x, f.origin.y + f.size.height));
+        }
+        let _: () = msg_send![w, orderFront: std::ptr::null::<AnyObject>()];
+    });
+}
+
+pub fn hide_panel() {
+    // SAFETY: NSWindow call on the main thread.
+    with_panel(|w| unsafe {
         let _: () = msg_send![w, orderOut: std::ptr::null::<AnyObject>()];
     });
 }
 
-/// Brings the window back (also from the Dock or minimised) and to the front.
+/// The part of the screen window `w` is on that windows may use.
+fn screen_of(w: &AnyObject) -> Option<NSRect> {
+    // SAFETY: NSWindow / NSScreen getters on the main thread.
+    unsafe {
+        let screen: *const AnyObject = msg_send![w, screen];
+        screen.as_ref().map(|s| msg_send![s, visibleFrame])
+    }
+}
+
+/// `rect` moved into `seen`.
+fn within(seen: Option<NSRect>, mut rect: NSRect) -> NSRect {
+    let Some(seen) = seen else { return rect };
+    // Higher than the screen: the upper edge stays visible.
+    let top = (rect.origin.y + rect.size.height).min(seen.origin.y + seen.size.height).max(seen.origin.y + rect.size.height.min(seen.size.height));
+    let x = rect.origin.x.min(seen.origin.x + seen.size.width - rect.size.width).max(seen.origin.x);
+    rect.origin = NSPoint::new(x, top - rect.size.height);
+    rect
+}
+
+/// Gives it this size: the upper edge stays, and the right one (`keep_right`) or the left one.
+/// Done after the frame being drawn, whose picture has the old size.
+pub fn size_panel(width: f32, height: f32, keep_right: bool) {
+    extern "C" {
+        static _dispatch_main_q: std::ffi::c_void;
+        fn dispatch_async_f(queue: *const std::ffi::c_void, context: *mut std::ffi::c_void, work: extern "C" fn(*mut std::ffi::c_void));
+    }
+    extern "C" fn work(p: *mut std::ffi::c_void) {
+        // SAFETY: the box made below, used once.
+        let (width, height, keep_right) = *unsafe { Box::from_raw(p as *mut (f64, f64, bool)) };
+        with_panel(|w| {
+            let f = frame_of(w);
+            let x = if keep_right { f.origin.x + f.size.width - width } else { f.origin.x };
+            let rect = NSRect::new(NSPoint::new(x, f.origin.y + f.size.height - height), NSSize::new(width, height));
+            // SAFETY: NSWindow getter / setter on the main thread.
+            unsafe {
+                let visible: bool = msg_send![w, isVisible];
+                let _: () = msg_send![w, setFrame: if visible { within(screen_of(w), rect) } else { rect }, display: false];
+            }
+        });
+    }
+    let args = Box::new((width as f64, height as f64, keep_right));
+    // SAFETY: libdispatch runs `work` once on the main thread and hands it the box.
+    unsafe { dispatch_async_f(&_dispatch_main_q, Box::into_raw(args) as *mut std::ffi::c_void, work) };
+}
+
+/// While Challenger is the active program it lies above Challenger's windows, or below window
+/// `asks`, which shows a question. Otherwise it is an ordinary window just above them, so it
+/// never covers another program.
+pub fn float_panel(asks: Option<u32>) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: NSApplication getter on the main thread.
+    let active: bool = unsafe { msg_send![&app, isActive] };
+    if PANEL_LIES.lock().unwrap().replace((active, asks)) == Some((active, asks)) {
+        return;
+    }
+    let float = active && asks.is_none();
+    let (beside, order): (u32, isize) = match asks {
+        Some(id) => (id, -1),
+        None => (front_window(), 1),
+    };
+    // SAFETY: NSWindow calls on the main thread.
+    unsafe {
+        let number = with_window(beside, |w| {
+            let visible: bool = msg_send![w, isVisible];
+            let n: isize = msg_send![w, windowNumber];
+            visible.then_some(n)
+        });
+        with_panel(|w| {
+            // NSFloatingWindowLevel / NSNormalWindowLevel
+            let level: isize = if float { 3 } else { 0 };
+            let _: () = msg_send![w, setLevel: level];
+            if let Some(n) = number.flatten().filter(|_| !float) {
+                let _: () = msg_send![w, orderWindow: order, relativeTo: n];
+            }
+        });
+    }
+}
+
+/// Test aid: shown?, left, top, width, height, level of the progress window.
+pub fn panel_state() -> String {
+    with_panel(|w| {
+        let f = frame_of(w);
+        // SAFETY: NSWindow getters on the main thread.
+        let (visible, key, level): (bool, bool, isize) = unsafe { (msg_send![w, isVisible], msg_send![w, isKeyWindow], msg_send![w, level]) };
+        format!("visible {visible}, key {key}, level {level}, x {}, top {}, {}x{}", f.origin.x, f.origin.y + f.size.height, f.size.width, f.size.height)
+    })
+    .unwrap_or_else(|| "none".into())
+}
+
+/// Test aid: the mouse button pressed (and released) at this point of it, from the upper left
+/// corner, handed out by AppKit like a real click.
+pub fn click_panel(x: f64, y: f64, release: bool) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: events made and queued on the main thread.
+    with_panel(|w| unsafe {
+        let at = NSPoint::new(x, frame_of(w).size.height - y);
+        let number: isize = msg_send![w, windowNumber];
+        // Mouse moved, left down, left up.
+        for (kind, clicks) in [(5usize, 0isize), (1, 1), (2, 1)].into_iter().take(if release { 3 } else { 2 }) {
+            let e: Option<Retained<AnyObject>> = msg_send_id![
+                class!(NSEvent),
+                mouseEventWithType: kind,
+                location: at,
+                modifierFlags: 0usize,
+                timestamp: 0.0f64,
+                windowNumber: number,
+                context: std::ptr::null::<AnyObject>(),
+                eventNumber: 0isize,
+                clickCount: clicks,
+                pressure: if kind == 1 { 1.0f32 } else { 0.0 }
+            ];
+            if let Some(e) = e {
+                let _: () = msg_send![&app, postEvent: &*e, atStart: false];
+            }
+        }
+    });
+}
+
+/// Test aid: its close button.
+pub fn close_panel() {
+    // SAFETY: NSWindow action on the main thread.
+    with_panel(|w| unsafe {
+        let _: () = msg_send![w, performClose: std::ptr::null::<AnyObject>()];
+    });
+}
+
+/// Brings the window used last back (see `front_window`) and to the front.
 pub fn show_window() {
+    bring_forward(front_window());
+}
+
+/// Brings window `id` back (also from the Dock or minimised) and to the front.
+pub fn bring_forward(id: u32) {
+    set_open(id, true);
     // SAFETY: AppKit calls on the main thread.
-    with_main_window(|w| unsafe {
+    with_window(id, |w| unsafe {
         let mini: bool = msg_send![w, isMiniaturized];
         if mini {
             let _: () = msg_send![w, deminiaturize: std::ptr::null::<AnyObject>()];
         }
         let _: () = msg_send![w, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        FRONT.store(id, Ordering::Relaxed);
     });
     if let Some(mtm) = MainThreadMarker::new() {
         // SAFETY: main thread; `activate` exists from macOS 14 on, where
@@ -1005,9 +1528,9 @@ pub fn show_window() {
     wake_ui();
 }
 
-/// No other Challenger process (window) runs: closing the window should then
-/// keep this one alive. A second window from the Dock menu is a process of
-/// its own – that one really quits when it is closed.
+/// No other Challenger process runs: closing the last window should then keep
+/// this one alive. A second process (started in the Terminal, another copy of
+/// the app) really quits with its last window.
 pub fn is_only_instance() -> bool {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSArray, NSURL};
@@ -1142,6 +1665,33 @@ fn files_from(pb: &AnyObject) -> Vec<PathBuf> {
     out
 }
 
+/// Fonts every Mac has, for characters egui's own fonts lack (in this order): accented Latin
+/// and "ẞ", nearly every script of Unicode 2.1 (Chinese, Japanese, Korean, Thai …), rare Chinese, symbols.
+const FALLBACK_FONTS: [&str; 4] = [
+    "/System/Library/Fonts/SFNS.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/Apple Symbols.ttf",
+];
+
+/// (name, file content) of the fallback fonts that are there. Mapped, not read: only the parts
+/// that are used take memory. They stay mapped until Challenger quits.
+pub fn fallback_fonts() -> Vec<(&'static str, &'static [u8])> {
+    FALLBACK_FONTS.iter().filter_map(|p| Some((*p, map_file(p)?))).collect()
+}
+
+fn map_file(path: &str) -> Option<&'static [u8]> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(f.metadata().ok()?.len()).ok().filter(|n| *n > 0)?;
+    // SAFETY: a private read-only mapping of the whole file that is never unmapped; only used for
+    // files on the sealed system volume, which nobody can change or shorten.
+    unsafe {
+        let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0);
+        (at != libc::MAP_FAILED).then(|| std::slice::from_raw_parts(at as *const u8, len))
+    }
+}
+
 /// NFC form of a string.
 pub fn nfc(s: &str) -> String {
     if s.is_ascii() {
@@ -1187,7 +1737,7 @@ pub fn modifier_keys() -> (bool, bool) {
 
 /// Mouse position in the window's content, in points from the top left.
 pub fn mouse_in_view() -> Option<(f32, f32)> {
-    with_main_window(|w| unsafe {
+    with_current_window(|w| unsafe {
         let view: Option<Retained<AnyObject>> = msg_send_id![w, contentView];
         let view = view?;
         let p: NSPoint = msg_send![w, mouseLocationOutsideOfEventStream];
@@ -1200,6 +1750,8 @@ pub fn mouse_in_view() -> Option<(f32, f32)> {
     .flatten()
 }
 
+/// The window the drag of our items started in.
+static DRAG_FROM: AtomicU32 = AtomicU32::new(0);
 static DRAG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DRAG_ENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static DROP_OP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DRAG_COPY);
@@ -1229,8 +1781,14 @@ declare_class!(
             }
         }
 
+        #[method(draggingSession:movedToPoint:)]
+        fn moved(&self, _session: &AnyObject, at: NSPoint) {
+            crate::desktop_drop::moved(at);
+        }
+
         #[method(draggingSession:endedAtPoint:operation:)]
         fn ended(&self, _session: &AnyObject, _at: NSPoint, op: usize) {
+            crate::desktop_drop::end();
             DRAG_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
             DRAG_ENDED.store(op, std::sync::atomic::Ordering::Relaxed);
             wake_ui();
@@ -1243,8 +1801,12 @@ pub fn drag_active() -> bool {
     DRAG_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The operation of a finished drag of our items (DRAG_*), once.
-pub fn take_drag_ended() -> Option<usize> {
+/// The operation of a finished drag of our items (DRAG_*), once, for the
+/// window `id` it started in.
+pub fn take_drag_ended(id: u32) -> Option<usize> {
+    if DRAG_FROM.load(Ordering::Relaxed) != id {
+        return None;
+    }
     let op = DRAG_ENDED.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed);
     (op != usize::MAX).then_some(op)
 }
@@ -1258,15 +1820,20 @@ pub fn set_drop_operation(op: usize) {
 
 /// `draggingUpdated:` for winit's view (winit only implements draggingEntered,
 /// which always answers "copy"). Also wakes the UI so it can follow the pointer.
-unsafe extern "C" fn dragging_updated(_this: *mut AnyObject, _cmd: objc2::runtime::Sel, _info: *mut AnyObject) -> usize {
-    wake_ui();
+unsafe extern "C" fn dragging_updated(this: *mut AnyObject, _cmd: objc2::runtime::Sel, _info: *mut AnyObject) -> usize {
+    // Only the window under the pointer.
+    let window: *const AnyObject = msg_send![this, window];
+    let over = WINDOWS.lock().unwrap().iter().find(|w| w.ptr == window as usize).map(|w| w.viewport);
+    if let (Some(ctx), Some(v)) = (EGUI_CTX.get(), over) {
+        ctx.request_repaint_of(v);
+    }
     DROP_OP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Adds `draggingUpdated:` to the window's view. Call once on the main thread
 /// after the window exists.
 pub fn install_drop_updates() {
-    with_main_window(|w| unsafe {
+    with_current_window(|w| unsafe {
         let view: Option<Retained<AnyObject>> = msg_send_id![w, contentView];
         let Some(view) = view else { return };
         let cls = objc2::ffi::object_getClass(Retained::as_ptr(&view) as *const objc2::ffi::objc_object);
@@ -1300,7 +1867,7 @@ pub fn start_drag(paths: &[PathBuf]) -> bool {
             p
         }
     };
-    let started = with_main_window(|w| unsafe {
+    let started = with_current_window(|w| unsafe {
         let view: Option<Retained<AnyObject>> = msg_send_id![w, contentView];
         let view = view?;
         let win_pt: NSPoint = msg_send![w, mouseLocationOutsideOfEventStream];
@@ -1360,7 +1927,9 @@ pub fn start_drag(paths: &[PathBuf]) -> bool {
     .flatten()
     .is_some();
     if started {
+        DRAG_FROM.store(CURRENT.load(Ordering::Relaxed), Ordering::Relaxed);
         DRAG_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::desktop_drop::begin(paths);
     }
     started
 }

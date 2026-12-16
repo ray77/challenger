@@ -153,6 +153,10 @@ pub struct Job {
     pub state: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
     pub target: PathBuf,
+    /// For the window: the folder all items come from, and their number.
+    pub from: Option<PathBuf>,
+    pub count: usize,
+    pub started: std::time::Instant,
 }
 
 impl Job {
@@ -194,6 +198,7 @@ pub fn start(sources: Vec<PathBuf>, target: PathBuf, format: Format, win: bool) 
     let state = Arc::new(Mutex::new(Progress::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let (st, cn, tgt) = (state.clone(), cancel.clone(), target.clone());
+    let (from, count) = (crate::fsops::common_folder(sources.iter()), sources.len());
     std::thread::spawn(move || {
         let mut skipped = 0;
         let items = collect(&sources, win, &mut skipped);
@@ -216,7 +221,7 @@ pub fn start(sources: Vec<PathBuf>, target: PathBuf, format: Format, win: bool) 
         };
         st.lock().unwrap().finished = Some(res);
     });
-    Job { state, cancel, target }
+    Job { state, cancel, target, from, count, started: std::time::Instant::now() }
 }
 
 fn zip_time(p: &Path) -> zip::DateTime {
@@ -297,7 +302,7 @@ fn write_zip(items: &[Item], target: &Path, win: bool, st: &Arc<Mutex<Progress>>
         if cn.load(Ordering::Relaxed) {
             return Err(io::Error::other("cancelled"));
         }
-        st.lock().unwrap().current = it.name.clone();
+        st.lock().unwrap().current = crate::mac::nfc(&it.name);
         w.start_file(it.name.clone(), zip_options(it, win)).map_err(io::Error::other)?;
         let f = File::open(&it.path)?;
         let mut r = Counting { inner: io::BufReader::with_capacity(1 << 20, f), state: st.clone(), cancel: cn.clone(), pending: 0 };
@@ -397,7 +402,7 @@ fn write_7z(items: &[Item], target: &Path, st: &Arc<Mutex<Progress>>, cn: &Arc<A
         if cn.load(Ordering::Relaxed) {
             return Err(io::Error::other("cancelled"));
         }
-        st.lock().unwrap().current = it.name.clone();
+        st.lock().unwrap().current = crate::mac::nfc(&it.name);
         let entry = SevenZArchiveEntry::from_path(&it.path, it.name.clone());
         if it.is_dir {
             w.push_archive_entry::<File>(entry, None).map_err(io::Error::other)?;
@@ -548,7 +553,7 @@ fn write_7z_tool(tool: &Path, items: &[Item], target: &Path, st: &Arc<Mutex<Prog
                             for line in txt.lines() {
                                 let l = line.trim();
                                 if let Some(name) = l.split_once("+ ").map(|x| x.1) {
-                                    st.lock().unwrap().current = name.trim().to_string();
+                                    st.lock().unwrap().current = crate::mac::nfc(name.trim());
                                 } else if l.contains("ERROR") || l.contains("WARNING") {
                                     errors.lock().unwrap().push_str(&format!("{l}\n"));
                                 }

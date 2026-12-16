@@ -6,7 +6,9 @@ mod admin;
 mod app;
 mod compress;
 mod desktop;
+mod desktop_drop;
 mod extract;
+mod copyjob;
 mod fsops;
 mod i18n;
 mod imageinfo;
@@ -89,9 +91,10 @@ fn main() -> eframe::Result<()> {
         "Challenger",
         options,
         Box::new(move |cc| {
-            let mut app = app::ChallengerApp::new(cc, start, screenshot);
-            app.start_hidden = hidden;
-            Ok(Box::new(app))
+            app::ChallengerApp::setup(&cc.egui_ctx);
+            let mut first = app::ChallengerApp::new(0, start, screenshot);
+            first.start_hidden = hidden;
+            Ok(Box::new(app::Windows::new(first)))
         }),
     )
 }

@@ -151,8 +151,8 @@ impl Conn {
             Source::Server { server, .. } => server.title(),
             Source::Image { spec, volume } => match (&volume.label, volume.partition) {
                 (Some(l), _) => l.clone(),
-                (None, Some(i)) => format!("{} ({})", spec.origin.name(), i + 1),
-                (None, None) => spec.origin.name(),
+                (None, Some(i)) => format!("{} ({})", crate::mac::nfc(&spec.origin.name()), i + 1),
+                (None, None) => crate::mac::nfc(&spec.origin.name()),
             },
         }
     }

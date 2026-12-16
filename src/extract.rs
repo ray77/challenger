@@ -264,7 +264,7 @@ impl<'a> Out<'a> {
     }
 
     fn set_current(&self, name: &str) {
-        self.st.lock().unwrap().current = name.to_string();
+        self.st.lock().unwrap().current = crate::mac::nfc(name);
     }
 
     fn dir(&mut self, name: &str, mode: Option<u32>, time: Option<SystemTime>) -> Result<(), Fail> {

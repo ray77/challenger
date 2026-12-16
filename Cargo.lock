@@ -334,6 +334,7 @@ dependencies = [
 name = "challenger"
 version = "0.7.0"
 dependencies = [
+ "ab_glyph",
  "chrono",
  "core-foundation 0.10.1",
  "dirs",

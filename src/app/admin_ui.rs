@@ -26,7 +26,7 @@ pub(super) struct AdminAsk {
 }
 
 fn name(p: &Path) -> String {
-    p.file_name().unwrap_or_default().to_string_lossy().to_string()
+    fsops::shown_name(p)
 }
 
 fn start(f: impl FnOnce() -> Result<Vec<(PathBuf, PathBuf)>, AdminError> + Send + 'static) -> mpsc::Receiver<Result<Vec<(PathBuf, PathBuf)>, AdminError>> {
@@ -42,14 +42,27 @@ fn start(f: impl FnOnce() -> Result<Vec<(PathBuf, PathBuf)>, AdminError> + Send 
 }
 
 impl ChallengerApp {
+    /// The volume of every one of `paths` is known to have no trash: says so.
+    pub(super) fn known_no_trash(&self, paths: &[PathBuf]) -> Option<String> {
+        let known = |p: &PathBuf| fsops::volume_of(p).is_some_and(|(id, _)| self.no_trash.contains(&id));
+        (!self.no_trash.is_empty() && paths.iter().all(known)).then(|| no_trash_text(paths))
+    }
+
     /// After deleting: makes the moved items undoable, shows the other errors
-    /// and asks about the items that need an administrator.
-    pub(super) fn deleted(&mut self, errors: Vec<String>, denied: Vec<PathBuf>, moved: Vec<(PathBuf, PathBuf)>, how: Removal) {
+    /// and asks about the items whose volume has no trash (delete for good?)
+    /// and those that need an administrator.
+    pub(super) fn deleted(&mut self, d: Deleted, how: Removal) {
+        let Deleted { errors, denied, moved, no_trash } = d;
         if !moved.is_empty() {
             self.undo.push(UndoStep::Trash(moved));
         }
         if !errors.is_empty() {
             self.error = Some(errors.join("\n"));
+        }
+        if !no_trash.is_empty() {
+            self.no_trash.extend(no_trash.iter().filter_map(|p| fsops::volume_of(p)).map(|(id, _)| id));
+            let why = no_trash_text(&no_trash);
+            self.confirm = Some(Confirm { paths: no_trash, permanent: true, no_trash: Some(why), shown: false });
         }
         if !denied.is_empty() {
             self.admin_ask = Some(AdminAsk { paths: denied, task: Task::Delete(how), shown: false, job: None });
@@ -69,9 +82,9 @@ impl ChallengerApp {
         self.admin_ask = Some(AdminAsk { paths, task: Task::PutBack(items), shown: false, job: Some(job) });
     }
 
-    /// The question (after any error message) and the running job.
+    /// The question (after any error message and delete question) and the running job.
     pub(super) fn admin_dialog(&mut self, ctx: &egui::Context) {
-        if self.error.is_some() {
+        if self.error.is_some() || self.confirm.is_some() {
             return;
         }
         let Some(ask) = self.admin_ask.as_mut() else { return };

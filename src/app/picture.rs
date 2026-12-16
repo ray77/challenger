@@ -85,11 +85,11 @@ impl ChallengerApp {
         let pic = pics.shown.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
         if pic.tex.is_none() && !pic.failed && pics.busy.is_none() {
             pics.busy = Some(key.clone());
-            let (tx, ctx2) = (pics.tx.clone(), ctx.clone());
+            let (tx, ctx2, window) = (pics.tx.clone(), ctx.clone(), ctx.viewport_id());
             let started = std::thread::Builder::new().name("picture".into()).spawn(move || {
                 let res = imageinfo::load(&key.0, MAX_PX);
                 let _ = tx.send((key, res));
-                ctx2.request_repaint();
+                ctx2.request_repaint_of(window);
             });
             if started.is_err() {
                 pics.busy = None;
@@ -235,6 +235,7 @@ const THUMB_WORKERS: usize = 3;
 struct ThumbQueue {
     todo: Mutex<VecDeque<Key>>,
     ready: Condvar,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 /// Thumbnails of the pictures in the large icon views.
@@ -260,7 +261,7 @@ impl Default for Thumbs {
             pending: HashSet::new(),
             wanted: HashSet::new(),
             pass: 0,
-            queue: Arc::new(ThumbQueue { todo: Mutex::new(VecDeque::new()), ready: Condvar::new() }),
+            queue: Arc::new(ThumbQueue { todo: Mutex::new(VecDeque::new()), ready: Condvar::new(), closed: Default::default() }),
             tx,
             rx,
             started: false,
@@ -331,13 +332,16 @@ impl Thumbs {
         }
         self.started = true;
         for i in 0..THUMB_WORKERS {
-            let (queue, tx, ctx) = (self.queue.clone(), self.tx.clone(), ctx.clone());
+            let (queue, tx, ctx, window) = (self.queue.clone(), self.tx.clone(), ctx.clone(), ctx.viewport_id());
             let _ = std::thread::Builder::new().name(format!("thumbs-{i}")).spawn(move || loop {
                 let key = {
                     let mut todo = queue.todo.lock().unwrap();
                     loop {
                         if let Some(k) = todo.pop_front() {
                             break k;
+                        }
+                        if queue.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
                         }
                         todo = queue.ready.wait(todo).unwrap();
                     }
@@ -346,9 +350,22 @@ impl Thumbs {
                 if tx.send((key, pv)).is_err() {
                     return;
                 }
-                ctx.request_repaint();
+                ctx.request_repaint_of(window);
             });
         }
+    }
+}
+
+impl Drop for Thumbs {
+    /// The window is gone: its threads end.
+    fn drop(&mut self) {
+        {
+            // Under the lock: no thread is between looking and waiting.
+            let mut todo = self.queue.todo.lock().unwrap();
+            todo.clear();
+            self.queue.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.queue.ready.notify_all();
     }
 }
 
