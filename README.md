@@ -128,4 +128,8 @@ keychain), so macOS keeps Full Disk Access and folder permissions across rebuild
 
 Requires macOS and Rust (stable).
 
-(c) 2026 by Synthetic Development
+## License
+
+[MIT](LICENSE), (c) 2026 by Synthetic Development. The built-in libraries keep their own licenses, listed in
+[third-party.txt](assets/licenses/third-party.txt) and in the About window; the UnRAR source may not be used to
+re-create the RAR compression.

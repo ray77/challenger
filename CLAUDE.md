@@ -3,7 +3,7 @@
 Explorer-style file manager for macOS, written in Rust with egui/eframe (glow).
 macOS only (`main.rs` has a `compile_error!` for other targets).
 
-Repo: https://github.com/ray77/challenger (private, branch `main`, tags `vX.Y.Z`).
+Repo: https://github.com/ray77/challenger (public, branch `main`, tags `vX.Y.Z`).
 
 ## Build & run
 
