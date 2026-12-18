@@ -33,7 +33,7 @@ pub struct RemoteItem {
 }
 
 pub enum Kind {
-    /// Server → Mac. `open_after`: open the (single) file afterwards, replacing an older copy.
+    /// Server → Mac. `open_after`: to open the files afterwards (the window does it), replacing older copies.
     Download { items: Vec<RemoteItem>, dest: PathBuf, cut: bool, open_after: bool },
     /// Mac → server.
     Upload { items: Vec<PathBuf>, dest: String, cut: bool },
@@ -182,11 +182,6 @@ fn run(b: &mut dyn Backend, kind: Kind, st: &Mutex<Progress>, cancel: &AtomicBoo
         _ => {}
     }
     st.lock().unwrap().created = created;
-    if let Kind::Download { open_after: true, dest, items, .. } = &kind {
-        if let Some(it) = items.first() {
-            let _ = open::that_detached(dest.join(super::file_name(&it.path)));
-        }
-    }
     Ok(())
 }
 

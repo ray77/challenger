@@ -6,6 +6,7 @@
 //! Passwords live in the macOS keychain (`keychain`), never in a file.
 
 pub mod backend;
+pub mod c64;
 pub mod config;
 pub mod conn;
 pub mod ftp;

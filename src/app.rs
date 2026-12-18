@@ -6,6 +6,7 @@ use crate::i18n::{t, tf};
 use crate::copyjob::JobKind;
 use crate::fsops::{self, Entry, Kind};
 use crate::icons::{self, Dir, ACCENT};
+use crate::volumes;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, PointerButton, Rect, Sense,
     Stroke, StrokeKind, Ui,
@@ -22,14 +23,17 @@ mod licenses;
 mod long_name;
 #[allow(dead_code)] // the lab uses all of it
 mod motion;
+mod open_ui;
 mod glass;
 mod picture;
+mod pointer;
 mod popup;
 mod progress_ui;
 mod remote_ui;
 mod settings_ui;
 #[allow(dead_code)] // the lab uses all of it
 mod switch;
+mod unfold;
 mod update_ui;
 mod windows;
 pub use windows::Windows;
@@ -449,8 +453,14 @@ enum Action {
     /// Opens a disk image as a drive in Challenger ("In Challenger einbinden").
     MountImage(PathBuf),
     Open(PathBuf),
-    /// Open with the default program, even archives (which "Open" unpacks).
-    OpenWithApp(PathBuf),
+    /// The marked files together (`marked_files`).
+    OpenAll(Vec<PathBuf>),
+    /// Open with this or the default program, even archives (which "Open" unpacks).
+    OpenWithApp(Vec<PathBuf>, Option<PathBuf>),
+    /// "Andere App …": asks for the app.
+    OpenWithOther(Vec<PathBuf>),
+    /// "Standard-App ändern …": Eigenschaften with the list of apps unfolded.
+    ChangeApp,
     /// Unpack these archives, each into a folder next to it.
     Extract(Vec<PathBuf>),
     Back,
@@ -610,6 +620,16 @@ pub struct ChallengerApp {
     /// closes the error it caused in the same frame, unseen).
     error_shown: Option<String>,
     props: Option<(Entry, Vec<PathBuf>, SizeJob)>,
+    /// "Öffnen mit:" in the Eigenschaften window (files only).
+    app_row: Option<open_ui::AppRow>,
+    opening: open_ui::Opening,
+    /// Branches of the navigation pane opening and closing.
+    unfolding: unfold::Unfolding,
+    /// The mouse pointer over the files of an old computer's disk, and where the files are.
+    pointer: pointer::Pointer,
+    files_rect: Rect,
+    /// Volumes being ejected: the error, if it did not work.
+    ejecting: Vec<(PathBuf, std::sync::mpsc::Receiver<Option<String>>)>,
     recent: Vec<PathBuf>,
     /// The folder noted last in the list for the Dock menu (`RECENT_DIRS`).
     noted_dir: Option<PathBuf>,
@@ -635,7 +655,7 @@ pub struct ChallengerApp {
     /// Next reload may use dir_cache (navigation); own changes always re-read.
     prefer_cache: bool,
     shot_requested: bool,
-    /// Open server connections ("Server" in the navigation pane).
+    /// Open server connections and image drives ("Server, Images und USB" in the navigation pane).
     conns: Vec<crate::remote::conn::Conn>,
     /// Image drive to show in the tab once it is open (see `on_connected`).
     drive_to_show: Option<u32>,
@@ -775,6 +795,12 @@ impl ChallengerApp {
             error: None,
             error_shown: None,
             props: None,
+            app_row: None,
+            opening: Default::default(),
+            ejecting: vec![],
+            unfolding: unfold::Unfolding::new(unfold::Effect::Cascade, 0.28),
+            pointer: pointer::Pointer::new(pointer::POINTER),
+            files_rect: Rect::NOTHING,
             recent: vec![],
             noted_dir: None,
             recent_files: vec![],
@@ -812,7 +838,7 @@ impl ChallengerApp {
             thumbs: Default::default(),
         };
         app.expanded.insert(PathBuf::from("::quick"));
-        app.expanded.insert(PathBuf::from("::servers"));
+        app.expanded.insert(PathBuf::from(remote_ui::MOUNTED));
         app.apply_settings(&saved);
         app.saved_settings = app.settings_text();
         app.common_seen = app.common_settings();
@@ -1327,15 +1353,7 @@ impl ChallengerApp {
             // Challenger; one Challenger cannot read opens with its app.
             self.mount_image(path, None, true);
         } else {
-            self.open_with_app(path);
-        }
-    }
-
-    fn open_with_app(&mut self, path: PathBuf) {
-        self.recent.retain(|p| p != &path);
-        self.recent.insert(0, path.clone());
-        if let Err(e) = open::that_detached(&path) {
-            self.error = Some(tf("\"{}\" konnte nicht geöffnet werden: {}", &[&path.display(), &e]));
+            self.open_files(vec![path], None);
         }
     }
 
@@ -1390,7 +1408,15 @@ impl ChallengerApp {
                 self.reload(a);
             }
             Action::Open(p) => self.open_entry(p),
-            Action::OpenWithApp(p) => self.open_with_app(p),
+            Action::OpenAll(v) => self.open_all(v),
+            Action::OpenWithApp(v, app) => self.open_files(v, app),
+            Action::OpenWithOther(v) => self.open_with_other(v),
+            Action::ChangeApp => {
+                self.handle(Action::Properties);
+                if let Some(row) = &mut self.app_row {
+                    row.unfold();
+                }
+            }
             Action::Extract(v) => self.start_extract(v),
             Action::Reveal(items, here) => self.reveal(items, here),
             Action::MountImage(p) => self.mount_image(p, None, false),
@@ -1590,6 +1616,7 @@ impl ChallengerApp {
                     let e = fsops::entry_from(first);
                     let job = SizeJob::start(paths.clone());
                     self.props_delta = None;
+                    self.app_row = self.app_row_for(&paths);
                     self.props = Some((e, paths, job));
                 }
             }
@@ -1717,19 +1744,7 @@ impl ChallengerApp {
                 }
             }
             Action::NewWindow => new_window(self.tab().loc.path()),
-            Action::Eject(p) => {
-                let res = std::process::Command::new("diskutil").arg("eject").arg(&p).output();
-                match res {
-                    Ok(o) if o.status.success() => {
-                        // Force the next poll to run now.
-                        self.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(5);
-                    }
-                    Ok(o) => {
-                        self.error = Some(tf("\"{}\" konnte nicht ausgeworfen werden.\n{}", &[&display_name(&p), &String::from_utf8_lossy(&o.stderr).trim()]))
-                    }
-                    Err(e) => self.error = Some(tf("Auswerfen fehlgeschlagen: {}", &[&e])),
-                }
-            }
+            Action::Eject(p) => self.eject(p),
             Action::Sort(c) => {
                 if self.sort.0 == c {
                     self.sort.1 = !self.sort.1;
@@ -1883,7 +1898,7 @@ impl ChallengerApp {
 
     fn keyboard(&mut self, ctx: &egui::Context) {
         let typing = ctx.wants_keyboard_input();
-        let dialog = self.confirm.is_some() || self.error.is_some() || self.props.is_some() || self.extract_pw.is_some() || self.show_settings;
+        let dialog = self.confirm.is_some() || self.error.is_some() || self.props.is_some() || self.extract_pw.is_some() || self.show_settings || self.asks_to_open();
         let mut acts = vec![];
         let mut toggle_ribbon = false;
         let mut close = false;
@@ -1946,9 +1961,7 @@ impl ChallengerApp {
             if (m.alt && i.key_pressed(Key::Enter)) || (m.command && i.key_pressed(Key::I)) {
                 acts.push(Action::Properties);
             } else if i.key_pressed(Key::Enter) {
-                if let Some(p) = self.selected_paths().into_iter().next() {
-                    acts.push(Action::Open(p));
-                }
+                acts.push(Action::OpenAll(self.marked_files(None)));
             }
             // Held down it does not undo one step after the other.
             let z = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Z, pressed: true, repeat: false, .. }));
@@ -2279,9 +2292,7 @@ impl ChallengerApp {
             }
             ui.vertical(|ui| {
                 if small_btn(ui, t("Öffnen"), has_sel, |p, r| icons::file(p, r, Kind::Other)).clicked() {
-                    if let Some(p) = self.selected_paths().into_iter().next() {
-                        self.pending.push(Action::Open(p));
-                    }
+                    self.pending.push(Action::OpenAll(self.marked_files(None)));
                 }
                 if small_btn(ui, t("Im Terminal öffnen"), local, |p, r| icons::pc(p, r)).clicked() {
                     if let Some(p) = self.tab().loc.path() {
@@ -2322,11 +2333,8 @@ impl ChallengerApp {
                 self.pending.push(Action::CopyPath);
             }
             if big_btn(ui, t("Mit App\nöffnen"), has_sel && in_dir, false, |p, r| icons::file(p, r, Kind::Program)).clicked() {
-                for p in self.selected_paths() {
-                    if !p.is_dir() {
-                        self.pending.push(Action::OpenWithApp(p));
-                    }
-                }
+                let files = self.selected_paths().into_iter().filter(|p| !p.is_dir()).collect();
+                self.pending.push(Action::OpenWithApp(files, None));
             }
         });
     }
@@ -2621,27 +2629,21 @@ impl ChallengerApp {
     }
 
     fn nav_pane(&mut self, ui: &mut Ui) {
+        self.unfolding.effect = if crate::mac::reduce_motion() { unfold::Effect::Cut } else { unfold::Effect::Cascade };
+        // Test aid: CHALLENGER_SHOT_TREE_AT=0..1 holds the branch opened or closed last there.
+        self.unfolding.held = std::env::var("CHALLENGER_SHOT_TREE_AT").ok().and_then(|v| v.parse().ok());
         egui::ScrollArea::vertical().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(8.0);
             let cur = self.tab().loc.clone();
-            let qa_key = PathBuf::from("::quick");
-            let qa_open = self.expanded.contains(&qa_key);
-            let (chev, resp) = nav_row(ui, 0, Some(qa_open), cur == Loc::Home, t("Schnellzugriff"), |p, r| {
+            let quick = self.nav_branch(ui, 0, Path::new("::quick"), cur == Loc::Home, t("Schnellzugriff"), |p, r| {
                 icons::star_filled(p, r, Color32::from_rgb(30, 144, 230))
             });
-            if chev {
-                if qa_open {
-                    self.expanded.remove(&qa_key);
-                } else {
-                    self.expanded.insert(qa_key);
-                }
-            }
-            if resp.clicked() {
+            if quick.row.clicked() {
                 self.pending.push(Action::Navigate(Loc::Home));
             }
-            if qa_open {
-                for p in self.pinned.clone() {
+            self.nav_inside(ui, quick, |this, ui| {
+                for p in this.pinned.clone() {
                     let name = display_name(&p);
                     let selected = cur == Loc::Dir(p.clone());
                     let badge = name.clone();
@@ -2650,15 +2652,15 @@ impl ChallengerApp {
                         icons::folder_badge(pa, r, &badge);
                     });
                     let r = resp.rect;
-                    self.drop_zone(ui, r, nav_icon(r, 1), DropDest::Dir(p.clone()));
+                    this.drop_zone(ui, r, nav_icon(r, 1), DropDest::Dir(p.clone()));
                     icons::pin(ui.painter(), Rect::from_center_size(pos2(r.max.x - 18.0, r.center().y), vec2(13.0, 13.0)), c_muted());
                     if resp.clicked() {
-                        self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
+                        this.pending.push(Action::Navigate(Loc::Dir(p.clone())));
                     }
                     let pp = p.clone();
                     resp.context_menu(|ui| {
                         if ui.button(t("Öffnen")).clicked() {
-                            self.pending.push(Action::Navigate(Loc::Dir(pp.clone())));
+                            this.pending.push(Action::Navigate(Loc::Dir(pp.clone())));
                             ui.close();
                         }
                         if ui.button(t("In neuem Fenster öffnen")).clicked() {
@@ -2666,27 +2668,18 @@ impl ChallengerApp {
                             ui.close();
                         }
                         if ui.button(t("Vom Schnellzugriff lösen")).clicked() {
-                            self.pending.push(Action::TogglePin(pp.clone()));
+                            this.pending.push(Action::TogglePin(pp.clone()));
                             ui.close();
                         }
                     });
                 }
-            }
+            });
             ui.add_space(10.0);
-            let pc_key = PathBuf::from("::thispc");
-            let open = self.expanded.contains(&pc_key);
-            let (chev, resp) = nav_row(ui, 0, Some(open), cur == Loc::ThisPc, t("Dieser Rechner"), |p, r| icons::pc(p, r));
-            if chev {
-                if open {
-                    self.expanded.remove(&pc_key);
-                } else {
-                    self.expanded.insert(pc_key);
-                }
-            }
-            if resp.clicked() {
+            let pc = self.nav_branch(ui, 0, Path::new("::thispc"), cur == Loc::ThisPc, t("Dieser Rechner"), icons::pc);
+            if pc.row.clicked() {
                 self.pending.push(Action::Navigate(Loc::ThisPc));
             }
-            resp.context_menu(|ui| {
+            pc.row.context_menu(|ui| {
                 if ui.button(t("Öffnen")).clicked() {
                     self.pending.push(Action::Navigate(Loc::ThisPc));
                     ui.close();
@@ -2697,7 +2690,7 @@ impl ChallengerApp {
                     ui.close();
                 }
             });
-            if open {
+            self.nav_inside(ui, pc, |this, ui| {
                 for (name, p) in known_folders() {
                     let selected = cur == Loc::Dir(p.clone());
                     let (_, resp) = nav_row(ui, 1, None, selected, name, |pa, r| {
@@ -2705,19 +2698,15 @@ impl ChallengerApp {
                         icons::folder_badge(pa, r, name);
                     });
                     if resp.clicked() {
-                        self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
+                        this.pending.push(Action::Navigate(Loc::Dir(p.clone())));
                     }
-                    self.drop_zone(ui, resp.rect, nav_icon(resp.rect, 1), DropDest::Dir(p.clone()));
-                    self.dir_context_menu(&resp, &p);
+                    this.drop_zone(ui, resp.rect, nav_icon(resp.rect, 1), DropDest::Dir(p.clone()));
+                    this.dir_context_menu(&resp, &p);
                 }
-                let drives: Vec<(String, PathBuf)> = self.drives.iter().map(|d| (d.name.clone(), d.path.clone())).collect();
-                for (name, p) in drives {
-                    self.tree_node_icon(ui, &p, &name, 1, &cur, true);
-                }
-                self.nav_image_drives(ui, &cur);
-            }
+                this.nav_volumes(ui, &cur, &[volumes::Kind::Internal]);
+            });
             ui.add_space(10.0);
-            self.nav_servers(ui, &cur);
+            self.nav_mounted(ui, &cur);
             ui.add_space(10.0);
             if let Some(home) = dirs::home_dir() {
                 let name = fsops::shown_name(&home);
@@ -2739,43 +2728,115 @@ impl ChallengerApp {
         });
     }
 
-    fn tree_node(&mut self, ui: &mut Ui, path: &Path, name: &str, depth: usize, cur: &Loc) {
-        self.tree_node_icon(ui, path, name, depth, cur, false)
+    /// The row of a branch; `key` stands for it in `expanded`. What is in it: `nav_inside`.
+    fn nav_branch(&mut self, ui: &mut Ui, depth: usize, key: &Path, selected: bool, label: &str, paint: impl FnOnce(&egui::Painter, Rect)) -> Branch {
+        // The same folder can be in the tree twice: the place counts, only the clicked one moves.
+        let id = ui.id().with(("branch", key));
+        let open = self.expanded.contains(key);
+        let (turned, row) = nav_row(ui, depth, Some((open, self.unfolding.at(id, open))), selected, label, paint);
+        Branch { row, id, key: key.to_path_buf(), depth, turned }
     }
 
-    fn tree_node_icon(&mut self, ui: &mut Ui, path: &Path, name: &str, depth: usize, cur: &Loc, drive: bool) {
-        let open = self.expanded.contains(path);
+    /// Opens or closes a branch that was clicked and draws its rows, also while it closes.
+    fn nav_inside(&mut self, ui: &mut Ui, branch: Branch, add: impl FnOnce(&mut Self, &mut Ui)) {
+        if branch.turned && !self.expanded.remove(&branch.key) {
+            self.expanded.insert(branch.key.clone());
+        }
+        let x = self.unfolding.step(ui.ctx(), branch.id, self.expanded.contains(&branch.key), branch.turned);
+        let rows = unfold::Rows { height: NAV_ROW, fill: c_bg(), arrow: nav_arrow(branch.row.rect, branch.depth).center() };
+        unfold::show(ui, branch.id, self.unfolding.effect, x, rows, |ui| add(self, ui));
+    }
+
+    fn tree_node(&mut self, ui: &mut Ui, path: &Path, name: &str, depth: usize, cur: &Loc) {
+        self.tree_node_of(ui, path, name, depth, cur, None)
+    }
+
+    /// The mounted volumes of these kinds, with their folders.
+    fn nav_volumes(&mut self, ui: &mut Ui, cur: &Loc, kinds: &[volumes::Kind]) {
+        for kind in kinds {
+            let drives: Vec<(String, PathBuf)> = self.drives.iter().filter(|d| d.kind == *kind).map(|d| (d.name.clone(), d.path.clone())).collect();
+            for (name, p) in drives {
+                self.tree_node_of(ui, &p, &name, 1, cur, Some(*kind));
+            }
+        }
+    }
+
+    /// `volume`: it is a mounted volume, else a folder.
+    fn tree_node_of(&mut self, ui: &mut Ui, path: &Path, name: &str, depth: usize, cur: &Loc, volume: Option<volumes::Kind>) {
         let selected = *cur == Loc::Dir(path.to_path_buf());
-        let (chev, resp) = nav_row(ui, depth, Some(open), selected, name, |p, r| {
-            if drive {
-                icons::drive(p, r)
-            } else {
+        let branch = self.nav_branch(ui, depth, path, selected, name, |p, r| match volume {
+            Some(kind) => volume_icon(p, r, kind),
+            None => {
                 icons::folder(p, r);
                 icons::folder_badge(p, r, name);
             }
         });
-        if chev {
-            if open {
-                self.expanded.remove(path);
-            } else {
-                self.expanded.insert(path.to_path_buf());
-            }
+        let row = &branch.row;
+        // Built-in ones stay (the context menu still has it).
+        if volume.is_some_and(|k| k != volumes::Kind::Internal) && eject_button(ui, row, selected) {
+            self.pending.push(Action::Eject(path.to_path_buf()));
+            return;
         }
-        if resp.clicked() {
+        if row.clicked() {
             self.pending.push(Action::Navigate(Loc::Dir(path.to_path_buf())));
         }
-        self.drop_zone(ui, resp.rect, nav_icon(resp.rect, depth), DropDest::Dir(path.to_path_buf()));
-        self.dir_context_menu(&resp, path);
-        if open && depth < 30 {
-            let show_hidden = self.show_hidden;
-            let kids = self
+        self.drop_zone(ui, row.rect, nav_icon(row.rect, depth), DropDest::Dir(path.to_path_buf()));
+        self.dir_context_menu(row, path);
+        if depth >= 30 {
+            return;
+        }
+        self.nav_inside(ui, branch, |this, ui| {
+            let show_hidden = this.show_hidden;
+            let kids = this
                 .tree_cache
                 .entry(path.to_path_buf())
                 .or_insert_with(|| fsops::subdirs(path, show_hidden))
                 .clone();
             for k in kids.iter().take(400) {
                 let n = fsops::shown_name(k);
-                self.tree_node(ui, k, &n, depth + 1, cur);
+                this.tree_node(ui, k, &n, depth + 1, cur);
+            }
+        });
+    }
+
+    /// On a thread of its own: a server can take long to let go.
+    fn eject(&mut self, path: PathBuf) {
+        if self.ejecting.iter().any(|(p, _)| *p == path) {
+            return;
+        }
+        let network = self.drives.iter().any(|d| d.path == path && d.kind == volumes::Kind::Network);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let volume = path.clone();
+        std::thread::spawn(move || {
+            let how = if network { "unmount" } else { "eject" };
+            let failed = match std::process::Command::new("/usr/sbin/diskutil").arg(how).arg(&volume).output() {
+                Ok(o) if o.status.success() => None,
+                Ok(o) => {
+                    let why = if o.stderr.is_empty() { o.stdout } else { o.stderr };
+                    Some(tf("\"{}\" konnte nicht ausgeworfen werden.\n{}", &[&display_name(&volume), &String::from_utf8_lossy(&why).trim()]))
+                }
+                Err(e) => Some(tf("Auswerfen fehlgeschlagen: {}", &[&e])),
+            };
+            let _ = tx.send(failed);
+            crate::mac::wake_ui();
+        });
+        self.ejecting.push((path, rx));
+    }
+
+    fn poll_ejecting(&mut self) {
+        let mut done = vec![];
+        self.ejecting.retain(|(_, rx)| match rx.try_recv() {
+            Ok(failed) => {
+                done.push(failed);
+                false
+            }
+            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+        });
+        for failed in done {
+            match failed {
+                Some(_) => self.error = failed,
+                // Look at the drives now.
+                None => self.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(5),
             }
         }
     }
@@ -3045,6 +3106,10 @@ impl ChallengerApp {
                 tab.anchor = Some(k);
                 tab.cursor = Some(k);
             } else if !(resp.secondary_clicked() && tab.selected.contains(&path)) {
+                if resp.clicked() {
+                    self.note_click(&path, resp.double_clicked());
+                }
+                let tab = &mut self.tabs[self.active];
                 tab.selected.clear();
                 tab.selected.insert(path.clone());
                 tab.anchor = Some(k);
@@ -3057,7 +3122,7 @@ impl ChallengerApp {
             }
         }
         if resp.double_clicked() {
-            self.pending.push(Action::Open(path));
+            self.double_click(path);
         }
     }
 
@@ -3082,13 +3147,12 @@ impl ChallengerApp {
                     self.pending.push(Action::Extract(list));
                     ui.close();
                 }
-                if ui.button(t("Mit App öffnen")).clicked() {
-                    self.pending.push(Action::OpenWithApp(path.to_path_buf()));
-                    ui.close();
-                }
             } else if ui.button(egui::RichText::new(t("Öffnen")).strong()).clicked() {
-                self.pending.push(Action::Open(path.to_path_buf()));
+                self.pending.push(Action::OpenAll(self.marked_files(Some(path))));
                 ui.close();
+            }
+            if !is_dir {
+                self.open_with_menu(ui, path);
             }
             if !is_dir && crate::remote::image::is_image_name(&path.file_name().unwrap_or_default().to_string_lossy()) && ui.button(t("In Challenger einbinden")).clicked() {
                 self.pending.push(Action::MountImage(path.to_path_buf()));
@@ -4018,14 +4082,14 @@ impl ChallengerApp {
             ui.add_space(14.0);
             section_title(ui, t("Geräte und Laufwerke"));
             // Drives of the Mac, then disk images opened in Challenger.
-            let mut drives: Vec<(String, PathBuf, Option<(u64, u64)>, Option<image_ui::DriveRow>)> =
-                self.drives.iter().map(|d| (d.name.clone(), d.path.clone(), d.space, None)).collect();
-            drives.extend(self.image_drives().into_iter().map(|d| (d.title.clone(), d.image.clone(), d.space, Some(d))));
+            let mut drives: Vec<(String, PathBuf, Option<(u64, u64)>, volumes::Kind, Option<image_ui::DriveRow>)> =
+                self.drives.iter().map(|d| (d.name.clone(), d.path.clone(), d.space, d.kind, None)).collect();
+            drives.extend(self.image_drives().into_iter().map(|d| (d.title.clone(), d.image.clone(), d.space, d.volume(), Some(d))));
             let tile = vec2(330.0, 72.0);
             let per_row = ((width - 20.0) / (tile.x + 8.0)).floor().max(1.0) as usize;
             let rows = drives.len().div_ceil(per_row);
             let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (tile.y + 6.0)), Sense::hover());
-            for (k, (name, p, space, image)) in drives.iter().enumerate() {
+            for (k, (name, p, space, kind, image)) in drives.iter().enumerate() {
                 let r = Rect::from_min_size(area.min + vec2(16.0 + (k % per_row) as f32 * (tile.x + 8.0), (k / per_row) as f32 * (tile.y + 6.0)), tile);
                 let resp = ui.interact(r, ui.id().with(("drv", k)), Sense::click());
                 if image.is_none() {
@@ -4035,11 +4099,7 @@ impl ChallengerApp {
                     ui.painter().rect_filled(r, CornerRadius::same(6), c_hover());
                 }
                 let icon = Rect::from_center_size(pos2(r.min.x + 30.0, r.center().y), vec2(40.0, 40.0));
-                if image.as_ref().is_some_and(|d| d.file) {
-                    icons::disk_image(ui.painter(), icon);
-                } else {
-                    icons::drive(ui.painter(), icon);
-                }
+                volume_icon(ui.painter(), icon, *kind);
                 ui.painter().text(pos2(r.min.x + 62.0, r.min.y + 16.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), c_text());
                 let bar = Rect::from_min_size(pos2(r.min.x + 62.0, r.min.y + 30.0), vec2(r.width() - 80.0, 14.0));
                 draw_usage_bar(ui.painter(), bar, *space);
@@ -4938,6 +4998,7 @@ impl ChallengerApp {
         self.image_password_dialog(ctx);
         self.device_picker_dialog(ctx);
         self.admin_dialog(ctx);
+        self.open_many_dialog(ctx);
         self.write_dialog(ctx);
         self.batch_rename_dialog(ctx);
         self.settings_window(ctx);
@@ -5044,6 +5105,8 @@ impl ChallengerApp {
                 // Keep the numbers counting up while the calculation runs.
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
+            let app_row = &mut self.app_row;
+            let mut app_pick = None;
             let title = if multi { tf("Eigenschaften von {} Elementen", &[&paths.len()]) } else { tf("Eigenschaften von {}", &[&e.name]) };
             // Dark shade behind, like a dialog.
             let screen = ctx.content_rect();
@@ -5116,6 +5179,9 @@ impl ChallengerApp {
                                 ui.add(egui::Label::new(s).wrap());
                             };
                             prop_row(ui, t("Dateityp:"), |ui| text(ui, if multi { t("Mehrere Typen").to_string() } else { e.type_name() }));
+                            if let Some(row) = app_row {
+                                prop_row(ui, t("Öffnen mit:"), |ui| app_pick = row.show(ui));
+                            }
                             if !multi && e.link != fsops::Link::None {
                                 let target = fsops::link_target(&e.path, e.link)
                                     .map(|p| fsops::shown_path(&p))
@@ -5219,6 +5285,9 @@ impl ChallengerApp {
                 if let Some((_, _, job)) = self.props.take() {
                     job.cancel();
                 }
+                self.app_row = None;
+            } else if let Some(pick) = app_pick {
+                self.change_app(pick);
             }
         }
     }
@@ -6012,6 +6081,7 @@ impl ChallengerApp {
                 crate::set_mac_app_icon();
                 crate::mac::set_ctx(ctx);
                 crate::mac::install_drop_updates();
+                crate::mac::with_current_window(pointer::install);
             } else if self.screenshot.is_none() {
                 crate::mac::bring_forward(self.win);
             }
@@ -6081,6 +6151,8 @@ impl ChallengerApp {
         self.note_recent_dir();
         self.poll_remote();
         self.poll_mounting();
+        self.poll_opening();
+        self.poll_ejecting();
         if front && crate::mac::take_connect_request() {
             self.open_server_manager();
         }
@@ -6159,6 +6231,7 @@ impl ChallengerApp {
             .show(ctx, |ui| self.content(ui))
             .response
             .rect;
+        self.files_rect = central;
         self.maybe_start_drag(ctx);
         // The window our drag came from watches for the right mouse button (it calls the drag off).
         if crate::mac::drag_active() && !self.drag_paths.is_empty() {
@@ -6280,6 +6353,7 @@ impl ChallengerApp {
         for a in acts {
             self.handle(a);
         }
+        self.show_pointer(ctx);
     }
 }
 
@@ -6466,7 +6540,7 @@ fn paint_loc_icon(p: &egui::Painter, r: Rect, loc: &Loc) {
         // Always the server / drive symbol: long paths push the name out of the bar.
         Loc::Remote { kind: RemoteKind::Server, .. } => icons::server(p, r),
         Loc::Remote { kind: RemoteKind::Image, .. } => icons::disk_image(p, r),
-        Loc::Remote { kind: RemoteKind::Device, .. } => icons::drive(p, r),
+        Loc::Remote { kind: RemoteKind::Device, .. } => icons::usb(p, r),
         Loc::Dir(path) => {
             if path.parent().is_none() {
                 icons::drive(p, r)
@@ -6569,17 +6643,30 @@ fn menu_item(ui: &mut Ui, label: &str, shortcut: &str, paint: impl FnOnce(&egui:
     resp.clicked()
 }
 
-/// One row of the navigation pane. Returns (chevron clicked, row response).
+/// A branch of the navigation pane whose row is drawn.
+struct Branch {
+    row: egui::Response,
+    id: egui::Id,
+    key: PathBuf,
+    depth: usize,
+    /// It was clicked to open or close.
+    turned: bool,
+}
+
+const NAV_ROW: f32 = 28.0;
+
+/// One row of the navigation pane, `expand` = it is a branch: open?, how far its arrow has
+/// turned. Returns (chevron clicked, row response).
 fn nav_row(
     ui: &mut Ui,
     depth: usize,
-    expand: Option<bool>,
+    expand: Option<(bool, f32)>,
     selected: bool,
     label: &str,
     paint: impl FnOnce(&egui::Painter, Rect),
 ) -> (bool, egui::Response) {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, NAV_ROW), Sense::click());
     let r = rect.shrink2(vec2(2.0, 1.0));
     if selected {
         ui.painter().rect_filled(r, CornerRadius::same(4), c_sel());
@@ -6587,13 +6674,12 @@ fn nav_row(
         ui.painter().rect_filled(r, CornerRadius::same(4), c_hover());
     }
     let x = rect.min.x + 4.0 + depth as f32 * 14.0;
-    // Generous hit area for the arrow (easy to hit for everyone).
-    let chev_rect = Rect::from_center_size(pos2(x + 9.0, rect.center().y), vec2(26.0, 28.0));
     let mut chev_clicked = false;
-    if let Some(open) = expand {
+    if let Some((open, at)) = expand {
+        let chev_rect = nav_arrow(rect, depth);
         let cr = ui.interact(chev_rect, resp.id.with("chev"), Sense::click());
         let color = if cr.hovered() { c_text() } else { c_muted() };
-        icons::chevron(ui.painter(), chev_rect.center(), 8.0, if open { Dir::Down } else { Dir::Right }, color);
+        unfold::arrow(ui.painter(), chev_rect.center(), 8.0, at, color);
         chev_clicked = cr.clicked();
         // Clicking the name opens the branch too (and closes it when it is
         // already open and shown) – not only the small arrow.
@@ -6613,10 +6699,39 @@ enum Over {
     Drop { at: egui::Pos2, land: drag::Land },
 }
 
+/// Where the arrow of a row at this depth is clicked: a generous area, easy to hit for everyone.
+fn nav_arrow(row: Rect, depth: usize) -> Rect {
+    Rect::from_center_size(pos2(row.min.x + 13.0 + depth as f32 * 14.0, row.center().y), vec2(26.0, NAV_ROW))
+}
+
 /// Where `nav_row` draws the icon of a row at this depth.
 fn nav_icon(row: Rect, depth: usize) -> Rect {
     let x = row.min.x + 4.0 + depth as f32 * 14.0;
     Rect::from_center_size(pos2(x + 30.0, row.center().y), vec2(16.0, 16.0))
+}
+
+/// The icon of a mounted volume.
+fn volume_icon(p: &egui::Painter, r: Rect, kind: volumes::Kind) {
+    match kind {
+        volumes::Kind::Internal => icons::drive(p, r),
+        volumes::Kind::External => icons::usb(p, r),
+        volumes::Kind::Image => icons::disk_image(p, r),
+        volumes::Kind::Network => icons::server(p, r),
+    }
+}
+
+/// The eject symbol at the end of a row in the navigation pane; true when it was clicked (then the
+/// click does not mean the row).
+fn eject_button(ui: &Ui, row: &egui::Response, selected: bool) -> bool {
+    let at = Rect::from_center_size(pos2(row.rect.max.x - 18.0, row.rect.center().y), vec2(18.0, 18.0));
+    let on_it = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| at.contains(p));
+    if row.hovered() || selected {
+        if on_it {
+            ui.painter().rect_filled(at.expand(2.0), CornerRadius::same(3), c_hover());
+        }
+        icons::eject(ui.painter(), at.shrink(3.0), c_muted());
+    }
+    on_it && row.clicked()
 }
 
 fn nav_sep(ui: &mut Ui) {

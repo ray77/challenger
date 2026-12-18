@@ -348,6 +348,7 @@ dependencies = [
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
  "open",
+ "sector64",
  "security-framework",
  "security-framework-sys",
  "sevenz-rust",
@@ -2473,6 +2474,11 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sector64"
+version = "1.0.22"
+source = "git+https://github.com/gsargent70/Sector64?tag=v1.0.22#d5a84a350d2af256c39cdf5c1108170e36fb38e3"
 
 [[package]]
 name = "security-framework"

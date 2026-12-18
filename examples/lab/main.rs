@@ -18,8 +18,10 @@ mod dragging;
 mod look;
 mod names;
 mod panes;
+mod pointers;
 mod popups;
 mod ribbon;
+mod tree;
 mod views;
 mod window;
 
@@ -34,6 +36,9 @@ mod fold;
 mod long_name;
 #[path = "../../src/app/glass.rs"]
 mod glass;
+#[path = "../../src/app/pointer.rs"]
+#[allow(dead_code)]
+mod pointer;
 #[path = "../../src/app/popup.rs"]
 #[allow(dead_code)]
 mod popup;
@@ -43,6 +48,9 @@ mod motion;
 #[path = "../../src/app/switch.rs"]
 #[allow(dead_code)]
 mod switch;
+#[path = "../../src/app/unfold.rs"]
+#[allow(dead_code)]
+mod unfold;
 #[path = "../../src/icons.rs"]
 #[allow(dead_code, float_literal_f32_fallback)]
 mod icons;
@@ -101,6 +109,8 @@ fn experiments(window: &mut Window, chosen: usize) -> Vec<Box<dyn Experiment>> {
         Box::new(ribbon::Ribbon::new(window, chosen == 3)),
         Box::new(dragging::Dragging::new(window, chosen == 4)),
         Box::new(popups::Popups::new(window, chosen == 5)),
+        Box::new(tree::Branches::new(window, chosen == 6)),
+        Box::new(pointers::Pointers::new(window, chosen == 7)),
     ]
 }
 
@@ -303,9 +313,12 @@ impl eframe::App for Lab {
         });
         // Only there the files have long names.
         self.window.long = self.chosen == 2;
+        self.window.disk = None;
+        self.window.card_moving = false;
         self.all[self.chosen].before(ctx, &mut self.window);
         let moved = self.window.show(ctx);
-        let moving = moved.panes || moved.views || moved.ribbon || moved.drag || moved.pops;
+        let pointer = pointers::show(ctx, &mut self.window) || self.window.card_moving;
+        let moving = pointer || moved.panes || moved.views || moved.ribbon || moved.drag || moved.pops || moved.tree;
         if moving && !self.moving {
             self.frames = Frames::default();
         }
@@ -336,7 +349,7 @@ fn main() -> eframe::Result {
     let shot = std::env::var("LAB_SHOT").ok();
     let bench = std::env::var_os("LAB_BENCH").is_some();
     look::DARK.store(std::env::var_os("LAB_LIGHT").is_none(), Relaxed);
-    let chosen = var("LAB_TAB").unwrap_or(5usize).min(5);
+    let chosen = var("LAB_TAB").unwrap_or(7usize).min(7);
     let viewport = egui::ViewportBuilder::default().with_title("Challenger – Labor").with_inner_size([1180.0, 900.0]).with_min_inner_size([900.0, 560.0]).with_active(shot.is_none() && !bench);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(

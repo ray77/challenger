@@ -7,7 +7,8 @@
 //! This file (and `device.rs`, which hands fstool a drive) is the only place
 //! that uses fstool, and only its general entry points, so a new fstool
 //! version rarely needs a change here:
-//! - `block::open_image_read_only_with_password` / `block::open_image` open the container,
+//! - `block::open_image_read_only_with_password` / `block::open_image` open the container
+//!   (`MemoryBackend` holds the small images `c64.rs` reads),
 //! - `inspect::detect_partition_table` + `part::slice_partition` pick a partition,
 //! - `inspect::summary` and `inspect::AnyFs` (`open` / `open_writable`) find the
 //!   filesystem: `list`, `getattr`, `read_symlink`, `open_body_reader`, `statfs`,
@@ -25,8 +26,9 @@
 //! small volumes are checked after every change (`Writer`).
 
 use super::backend::{Backend, Error, Progress, RemoteEntry, Result};
+use super::c64;
 use crate::i18n::{t, tf};
-use fstool::block::BlockDevice;
+use fstool::block::{BlockDevice, MemoryBackend};
 use fstool::fs::{EntryKind, FileAttrs};
 use fstool::inspect::AnyFs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -63,7 +65,12 @@ fn ext_of(name: &str) -> Option<String> {
 
 /// The file name looks like a disk image Challenger can try to open.
 pub fn is_image_name(name: &str) -> bool {
-    ext_of(name).is_some_and(|e| EXTENSIONS.contains(&e.as_str()))
+    ext_of(name).is_some_and(|e| EXTENSIONS.contains(&e.as_str())) || is_commodore(name)
+}
+
+/// An image of a Commodore disk or tape: `c64.rs` reads it, not fstool.
+fn is_commodore(name: &str) -> bool {
+    ext_of(name).is_some_and(|e| c64::EXTENSIONS.contains(&e.as_str()))
 }
 
 /// An Amiga floppy image. Without an AmigaDOS filesystem (game disks with
@@ -75,7 +82,7 @@ pub fn amiga_floppy(name: &str) -> bool {
 
 /// A double-click opens it in Challenger (images macOS cannot mount).
 pub fn opens_in_challenger(name: &str) -> bool {
-    ext_of(name).is_some_and(|e| EXTENSIONS.contains(&e.as_str()) && !MAC_MOUNTS.contains(&e.as_str()))
+    is_image_name(name) && !ext_of(name).is_some_and(|e| MAC_MOUNTS.contains(&e.as_str()))
 }
 
 /// Where the bytes come from.
@@ -153,6 +160,22 @@ impl Disk {
             Err(_) => return Err(OpenError::Failed(damaged())),
         };
         Ok(Disk { size: dev.total_size(), block: dev.block_size(), writable: true, dev: Arc::new(Mutex::new(dev)) })
+    }
+
+    /// A small image as a whole, in memory (`c64.rs`).
+    fn load(path: &Path) -> std::result::Result<Disk, OpenError> {
+        let failed = |e: std::io::Error| OpenError::Failed(tf("Lesefehler: {}", &[&e]));
+        let mut bytes = vec![];
+        std::fs::File::open(path).map_err(failed)?.take(c64::MAX_SIZE).read_to_end(&mut bytes).map_err(failed)?;
+        let dev = MemoryBackend::from_bytes(bytes);
+        Ok(Disk { size: dev.total_size(), block: dev.block_size(), writable: false, dev: Arc::new(Mutex::new(Box::new(dev))) })
+    }
+
+    /// All its bytes.
+    pub fn bytes(&self) -> std::result::Result<Vec<u8>, OpenError> {
+        let mut bytes = vec![];
+        self.reader().read_to_end(&mut bytes).map_err(|e| OpenError::Failed(tf("Lesefehler: {}", &[&e])))?;
+        Ok(bytes)
     }
 
     fn reader(&self) -> DiskReader {
@@ -406,6 +429,13 @@ fn unknown_fs() -> OpenError {
 /// Opens an image and finds its volumes: one per readable partition, or the
 /// whole image.
 pub fn probe(origin: &Origin, password: Option<&str>) -> std::result::Result<(Disk, Vec<Volume>), OpenError> {
+    if let Origin::File(path) = origin {
+        if is_commodore(&origin.name()) {
+            let disk = Disk::load(path)?;
+            let volume = c64::volume(&disk.bytes()?)?;
+            return Ok((disk, vec![volume]));
+        }
+    }
     let disk = Disk::open(origin, password)?;
     let vols = catch_unwind(AssertUnwindSafe(|| volumes(&disk))).unwrap_or_else(|_| Err(OpenError::Failed(damaged())))?;
     Ok((disk, vols))
@@ -1340,7 +1370,7 @@ mod tests {
     /// Sample images for trying it in the app:
     /// CHALLENGER_MAKE_IMAGES=dir cargo test -- --ignored make_test_images
     /// root.img (ext4 like a Linux system), disk.img (MBR: FAT32 "EFI" + ext4),
-    /// secret.img (LUKS, password "challenger-test-only"), broken.img.
+    /// secret.img (LUKS, password "challenger-test-only"), disk.adf (empty), broken.img.
     #[test]
     #[ignore]
     fn make_test_images() {
@@ -1363,6 +1393,9 @@ mod tests {
         let mut w = fstool::Image::builder().open(&root).unwrap();
         w.write("/home/pi/notizen.txt", b"Hallo aus dem ext4-Image\n").unwrap();
         w.write("/var/log/syslog", pattern(150_000)).unwrap();
+        // Two at the top, to open together.
+        w.write("/eins.txt", b"eins").unwrap();
+        w.write("/zwei.txt", b"zwei").unwrap();
         w.close().unwrap();
 
         let fat = d.join("efi.tmp");
@@ -1375,6 +1408,7 @@ mod tests {
         fs::write(d.join("disk.img"), disk).unwrap();
         fs::remove_file(&fat).unwrap();
 
+        make_adf(&d.join("disk.adf"));
         let secret = d.join("secret.img");
         let _ = fs::remove_file(&secret);
         make_ext4(&secret, Some("challenger-test-only"));
@@ -1418,6 +1452,7 @@ mod tests {
         assert!(!is_image_name("notes.txt"));
         assert!(!is_image_name(".img"));
         assert!(opens_in_challenger("vm.qcow2"));
+        assert!(is_image_name("Spiele.D64") && opens_in_challenger("Spiele.t64"));
         assert!(!opens_in_challenger("Installer.dmg"));
         assert!(!opens_in_challenger("ubuntu.iso"));
     }

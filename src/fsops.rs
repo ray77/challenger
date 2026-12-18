@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use crate::i18n::{t, tf};
+use crate::volumes;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -153,6 +154,9 @@ pub fn type_name_for_ext(ext: &str) -> String {
         "xz" => t("XZ-Archiv"),
         "app" => t("Programm"),
         "sh" => t("Anwendung"),
+        "d64" | "g64" | "x64" | "d71" | "d81" | "d80" | "d82" | "d2m" => t("Commodore-Diskettenabbild"),
+        "t64" => t("C64-Kassettenabbild"),
+        "prg" => t("C64-Programm"),
         _ => "",
     };
     if known.is_empty() {
@@ -687,6 +691,7 @@ pub fn fmt_time(t: Option<SystemTime>) -> String {
 pub struct Drive {
     pub name: String,
     pub path: PathBuf,
+    pub kind: volumes::Kind,
     /// (total, free) bytes, if known.
     pub space: Option<(u64, u64)>,
 }
@@ -694,7 +699,8 @@ pub struct Drive {
 pub fn drives() -> Vec<Drive> {
     let mut v = Vec::new();
     {
-        v.push(Drive { name: "Macintosh HD (/)".into(), path: PathBuf::from("/"), space: None });
+        let kinds = volumes::kinds();
+        v.push(Drive { name: "Macintosh HD (/)".into(), path: PathBuf::from("/"), kind: volumes::Kind::Internal, space: None });
         if let Ok(rd) = fs::read_dir("/Volumes") {
             for e in rd.flatten() {
                 let p = e.path();
@@ -702,7 +708,7 @@ pub fn drives() -> Vec<Drive> {
                 if real == Path::new("/") {
                     continue;
                 }
-                v.push(Drive { name: shown_name(&p), path: p, space: None });
+                v.push(Drive { name: shown_name(&p), kind: volumes::kind_of(&kinds, &p), path: p, space: None });
             }
         }
     }
@@ -723,13 +729,13 @@ pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c = CString::new(p.as_os_str().as_bytes()).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+    // Not `statvfs`: it counts blocks in 32 bits, a NAS of 7 TB shows up as 3 TB.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    let frag = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
-    let total = st.f_blocks as u64 * frag;
-    let free = st.f_bavail as u64 * frag;
+    let total = st.f_blocks * st.f_bsize as u64;
+    let free = st.f_bavail * st.f_bsize as u64;
     if total == 0 {
         None
     } else {

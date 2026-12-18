@@ -90,6 +90,12 @@ Every release goes to GitHub **and** to the update server (installed copies only
   stored spelling; never build a path to an existing file from a shown name (typed paths go through `mac::disk_path`).
   Characters egui's fonts lack (CJK, Vietnamese, "ẞ" …) come from the Mac's own fonts (`mac::fallback_fonts`, mapped, added
   last in `fonts()`). egui has no text shaping: Arabic and Hebrew run left to right, Arabic letters are not joined.
+- `src/volumes.rs` – what kind of drive a volume is (`Kind`: Internal, External, Image, Network): mount table without
+  waiting for servers, Disk Arbitration for disks. The navigation pane shows Internal ones under "Dieser Rechner", all others
+  under "Server, Images und USB" (`remote_ui::nav_mounted`: servers, NAS, USB, DMGs, then image drives); the page
+  "Dieser Rechner" has them all. Ejecting runs on a thread (`ChallengerApp::eject`): `diskutil eject` does not know network
+  volumes, they need `unmount`. Sizes come from `statfs`, as `statvfs` counts blocks in 32 bits (wrong from 4 TB on).
+  What the Mac has now: `cargo test -- --ignored list_drives --nocapture`
 - `src/fsops.rs` – file operations, type names by extension (`FORMATS`, German; English pairs in i18n, test checks them
   against the format list); `src/compress.rs` – ZIP / 7-Zip
 - `src/extract.rs` – unpacking ZIP / 7z / RAR built in (`zip`, `sevenz-rust`, `unrar` = UnRAR source compiled in), background
@@ -137,6 +143,16 @@ Every release goes to GitHub **and** to the update server (installed copies only
   the picture is the progress window's; `CHALLENGER_SHOT_FRAME=300` for a speed, at most about 560; `=closed` pictures
   the status bar), `CHALLENGER_SHOT_MINI=1` folded; `CHALLENGER_WINDOWS_DO` steps `fold`, `closepanel`, `reopen`,
   `click:x:y` / `hold:x:y` (AppKit mouse events into it; it prints `PROGRESS …`)
+- `src/apps.rs` – which apps open a file (NSWorkspace): default app, all apps for it (one per bundle id, without
+  Challenger), opening (`open`: grouped by app, every app gets all its files in ONE call, so VLC makes a playlist; on a
+  thread) and setting the default for one file (attribute `com.apple.LaunchServices.OpenWith`) or its whole type.
+  macOS reports success even when it keeps the old app (e.g. apps in a temporary folder), so `check_new_app` looks again.
+  Tests change the app of files of their own only; setting one for a whole type changes the Mac: never in a test.
+- `src/app/open_ui.rs` – opening the marked files together (`marked_files`: folders stay out, a click on an unmarked item
+  means only that one; double-click on a marked one brings the selection back, `before_click`), question from 100 files on,
+  "Öffnen mit" in the context menu, "Öffnen mit:" in the Eigenschaften window (`AppRow`). Several server files are one
+  download, opened together at its end (`transfer_done`). Test: `CHALLENGER_OPEN_DRY=1` prints `OPEN [files] with app`
+  instead of starting apps; `CHALLENGER_TEST_APP=/x.app CHALLENGER_TEST_LOG=/log cargo test -- --ignored opens_files_together`
 - `src/app/settings_ui.rs` – settings window (app menu "Einstellungen …" ⌘-, from `mac::install`, File menu) with the tabs
   Kompression, Systemintegration, Sprache, fstool; the ribbon's "Optionen" keeps only what belongs to the view. While a
   window opened from it (or the update window) is in front it is not `interactable`, so a click cannot raise it. Test:
@@ -171,6 +187,10 @@ Every release goes to GitHub **and** to the update server (installed copies only
   `~/Library/Caches/Challenger/image-backups/<name> <FNV hash of the path>/`, last 5 kept (`CHALLENGER_BACKUP_DIR`
   in tests). Check an ADF the way AmigaDOS reads it (checksums, hash buckets, bitmap) after UI tests, and only ever
   write to copies of the user's images.
+- `src/remote/c64.rs` – Commodore disk and tape images (D64, G64, D71, D81, T64 …) with Sector64, a git dependency (tag in
+  `Cargo.toml`; not on crates.io). `image::probe` hands them over by their extension, `Disk` holds them in memory, the volume's
+  kind begins with "Commodore " (`is_kind`). Read-only, though Sector64 could write. Sample images:
+  `CHALLENGER_MAKE_IMAGES=<dir> cargo test -- --ignored make_c64_images`. Update: change the tag, `python3 scripts/licenses.py`, `cargo test`.
 - `src/remote/device.rs` – drives macOS did not mount: `unmounted` (diskutil `-plist`, read with `imageinfo::plist`),
   `open` (the node directly if the user may read it, else `/usr/libexec/authopen -stdoutpipe`, descriptor via
   SCM_RIGHTS; macOS asks for an administrator password), `FdDevice` (whole-sector reads through a 256 KiB window).
@@ -209,6 +229,19 @@ Every release goes to GitHub **and** to the update server (installed copies only
   the pass, so the ribbon's buttons need no change. Nothing can be clicked while it folds, nor while it opens until the
   buttons are nearly there. Test: `CHALLENGER_SHOT_RIBBON_AT=0..1` holds it there. Two clicks within 0.3 s count as a
   double click anywhere in egui: on a tab that folds the ribbon again, so space test clicks on tabs.
+- `src/app/unfold.rs` – branches of the navigation pane opening and closing (`Effect::Cascade`, 280 ms, none with "Reduce
+  motion"). A branch is `ChallengerApp::nav_branch` (its row, the arrow turns along) and then `nav_inside` with its rows,
+  which are drawn as long as it still closes. Only a branch that was clicked moves; what opens by itself is simply there. The
+  same folder can be in the tree twice, so ids go by place. Rows are drawn where they belong, taken back and moved; a long
+  branch moves as if it ended at the edge of the window. Test: `CHALLENGER_SHOT_TREE_AT=0..1` holds the branch clicked last
+  (`CHALLENGER_SHOT_CLICK` on its arrow) there.
+- `src/app/pointer.rs` – over the files of an old computer's disk (`old_disk_here`: ADF = `Kind::Amiga`, Commodore images =
+  `Kind::C64`, a glowing crosshair) its pointer stands in for the arrow and turns into macOS's when the mouse leaves them
+  (`POINTER` = `Effect::Morph`, 300 ms; the lab has all effects; none of it with "Reduce motion"). Text fields and column edges keep theirs. Drawn dot
+  by dot for the screen: macOS enlarges every pointer by the setting `mouseDriverCursorSize`, so the picture is made that
+  much smaller and whole points large, else it is blurred. A real NSCursor: `install` puts `reset_cursor_rects` around winit's
+  `resetCursorRects`; outside the window `put` sets it directly while the change still runs. Pictures of the window do not
+  show pointers: `CHALLENGER_POINTER_LOG=1` prints them; `POINTER_PNG=<file> cargo test effects_meet` draws all effects.
 - `src/app/long_name.rs` – names too long for their room run out (more and more see-through) instead of being cut off;
   `NAMES` = `End::Extension`, 36 points: the extension stays whole (`ChallengerApp::kept_end`: not for folders, not with
   hidden extensions). Used for names in details, list, small icons, tiles, content, Quick access and the navigation pane.
@@ -249,14 +282,14 @@ Every release goes to GitHub **and** to the update server (installed copies only
 - Dark or light is Challenger's own setting (`dark`, dark by default), never macOS's appearance: `setup_style` sets egui's
   theme too (`set_theme`), else egui switches to its other, unstyled style when macOS changes (test `system_theme_does_not_win`).
 - `examples/lab/` – the lab, a small window for trying out effects before they go into Challenger (builds in 2 s; shares
-  `src/icons.rs`, `src/app/motion.rs`, `src/app/switch.rs`, `src/app/fold.rs`, `long_name.rs`, `drag.rs`, `popup.rs` and `glass.rs` by `#[path]`; their tests also run with
+  `src/icons.rs`, `src/app/motion.rs`, `src/app/switch.rs`, `src/app/fold.rs`, `unfold.rs`, `long_name.rs`, `drag.rs`, `popup.rs`, `pointer.rs` and `glass.rs` by `#[path]`; their tests also run with
   `cargo test --example lab`). `main.rs`: frame, frame times, `Timing`, list of experiments
   (`trait Experiment`); `look.rs`: Challenger's colours and ribbon buttons; `window.rs`: made-up Challenger window with all
   panes and views, same sizes as in `src/app.rs`; `panes.rs` / `views.rs` / `names.rs` (long names running out
   at the end of their column, `LAB_COMPARE=0` = in the list) / `ribbon.rs` / `dragging.rs` (dragging files with the real mouse onto
   the made-up folders, or a demo: `LAB_COUNT=1..5` files, `LAB_AT` holds the demo, played frame by frame up to there) /
-  `popups.rs` (windows opening: copy window, shortcuts, question, settings, made up in `dialogs.rs`;
-  `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. Tests: `LAB_TAB=0..5` (in this order, 5 by default), `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
+  `tree.rs` (branches of the navigation pane opening and closing), `popups.rs` (windows opening: copy window, shortcuts, question, settings, made up in `dialogs.rs`;
+  `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. `tree.rs` takes `LAB_LONG=1`; `pointers.rs` (the real mouse pointer, enlarged in a card; `LAB_KIND=c64`, `LAB_DOTS=n`). Tests: `LAB_TAB=0..7` (the order in `main.rs`, 7 by default), `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
   there), `LAB_FROM` / `LAB_TO` (views in ribbon order, or ribbon tabs), `LAB_RIGHT=details`, `LAB_LIGHT=1`; `LAB_BENCH=1` plays every
   effect and prints the frame times.
 - `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows; `docs/logo.png` (original) for the README

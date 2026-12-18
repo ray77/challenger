@@ -202,6 +202,23 @@ pub fn drive(p: &Painter, r: Rect) {
     );
 }
 
+/// Drive that is plugged in: a USB stick.
+pub fn usb(p: &Painter, r: Rect) {
+    let w = s(r);
+    let c = r.center();
+    let edge = Stroke::new(1.0_f32, Color32::from_rgb(120, 125, 130));
+    let plug = Rect::from_min_max(pos2(c.x + w * 0.16, c.y - w * 0.15), pos2(c.x + w * 0.46, c.y + w * 0.15));
+    p.rect_filled(plug, CornerRadius::same(1), Color32::from_rgb(225, 229, 234));
+    p.rect_stroke(plug, CornerRadius::same(1), edge, StrokeKind::Inside);
+    for y in [-0.06, 0.06] {
+        p.circle_filled(pos2(c.x + w * 0.33, c.y + w * y), w * 0.032, Color32::from_rgb(90, 95, 102));
+    }
+    let body = Rect::from_min_max(pos2(c.x - w * 0.48, c.y - w * 0.24), pos2(c.x + w * 0.18, c.y + w * 0.24));
+    p.rect_filled(body, CornerRadius::same(3), Color32::from_rgb(40, 130, 215));
+    p.rect_stroke(body, CornerRadius::same(3), Stroke::new(1.0_f32, Color32::from_rgb(24, 84, 148)), StrokeKind::Inside);
+    p.circle_filled(pos2(body.min.x + w * 0.15, c.y), w * 0.055, Color32::from_rgb(120, 240, 150));
+}
+
 /// Disk image opened in Challenger: a drive with a disc in front of it.
 pub fn disk_image(p: &Painter, r: Rect) {
     let w = s(r);

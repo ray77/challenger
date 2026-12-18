@@ -157,6 +157,7 @@ impl eframe::App for Windows {
             let gone = w.app.lock().unwrap().gone;
             if gone {
                 progress_ui::post(ctx, w.id, vec![], vec![], false);
+                crate::mac::with_window(w.id, pointer::forget);
                 crate::mac::forget_window(w.id);
             }
             !gone

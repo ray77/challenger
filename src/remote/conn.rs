@@ -48,6 +48,10 @@ impl Source {
 pub fn open(src: &Source) -> Result<Box<dyn Backend>> {
     match src {
         Source::Server { server, password, opts } => open_server(server, password, opts),
+        Source::Image { spec, volume } if super::c64::is_kind(&volume.kind) => {
+            let opened = spec.disk.bytes().and_then(super::c64::C64Backend::open);
+            opened.map(|b| Box::new(b) as Box<dyn Backend>).map_err(|e| Error::Other(e.to_string()))
+        }
         Source::Image { spec, .. } => match ImageBackend::open(spec) {
             Ok(b) => Ok(Box::new(b)),
             Err(e) => Err(Error::Other(e.to_string())),

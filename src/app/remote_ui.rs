@@ -1,5 +1,5 @@
 //! Servers in the window: server manager ("Mit Server verbinden"), the
-//! "Server" section of the navigation pane, server tabs (listing, new folder,
+//! "Server, Images und USB" section of the navigation pane, server tabs (listing, new folder,
 //! rename, delete, copy / paste, drag & drop from Finder) and the transfer
 //! progress window. Network work runs in `crate::remote`; this file only
 //! sends requests and shows the answers.
@@ -105,6 +105,9 @@ fn open_cache_dir(c: &Conn, remote_path: &str) -> PathBuf {
         .join(clean(&key))
         .join(format!("{:016x}", h.finish()))
 }
+
+/// Key of the navigation pane's section "Server, Images und USB" in `expanded`.
+pub(super) const MOUNTED: &str = "::mounted";
 
 impl ChallengerApp {
     // ------------------------------------------------------------ state
@@ -381,6 +384,28 @@ impl ChallengerApp {
         true
     }
 
+    /// Opens several server files: one download for all of them, then their apps get them together.
+    pub(super) fn remote_open_all(&mut self, paths: &[PathBuf]) {
+        let Some((conn, _)) = paths.iter().find_map(|p| remote::split_vpath(p)) else { return };
+        let files: Vec<PathBuf> = self.tab().entries.iter().filter(|e| !e.is_dir && paths.contains(&e.path)).map(|e| e.path.clone()).collect();
+        let mut by_folder: Vec<(PathBuf, Vec<RemoteItem>)> = vec![];
+        for item in self.remote_items(&files) {
+            let Some(c) = self.conn(conn) else { return };
+            let dest = open_cache_dir(c, &item.path);
+            match by_folder.iter_mut().find(|(d, _)| *d == dest) {
+                Some((_, v)) => v.push(item),
+                None => by_folder.push((dest, vec![item])),
+            }
+        }
+        for (dest, items) in by_folder {
+            if let Err(err) = std::fs::create_dir_all(&dest) {
+                self.error = Some(tf("\"{}\" konnte nicht geöffnet werden: {}", &[&dest.display(), &err]));
+                return;
+            }
+            self.start_transfer(conn, TransferKind::Download { items, dest, cut: false, open_after: true });
+        }
+    }
+
     /// Downloads the selected server items into a local folder (context menu "Herunterladen").
     pub(super) fn remote_download_to(&mut self, dest: PathBuf) {
         let Some((conn, _)) = self.remote_here() else { return };
@@ -534,26 +559,32 @@ impl ChallengerApp {
 
     // ------------------------------------------------------------ navigation pane
 
-    pub(super) fn nav_servers(&mut self, ui: &mut Ui, cur: &Loc) {
-        let key = PathBuf::from("::servers");
-        let open = self.expanded.contains(&key);
-        let (chev, resp) = nav_row(ui, 0, Some(open), false, t("Server"), |p, r| icons::server(p, r));
-        if chev {
-            if open {
-                self.expanded.remove(&key);
-            } else {
-                self.expanded.insert(key);
-            }
-        }
-        resp.context_menu(|ui| {
+    /// "Server, Images und USB": everything that is not built into the Mac – connected servers,
+    /// NAS, USB drives, mounted DMGs, images and drives opened in Challenger.
+    pub(super) fn nav_mounted(&mut self, ui: &mut Ui, cur: &Loc) {
+        let branch = self.nav_branch(ui, 0, Path::new(MOUNTED), false, t("Server, Images und USB"), icons::server);
+        branch.row.context_menu(|ui| {
             if ui.button(t("Mit Server verbinden …")).clicked() {
                 self.open_server_manager();
                 ui.close();
             }
+            if ui.button(t("Laufwerk mit Challenger lesen …")).clicked() {
+                self.open_device_picker();
+                ui.close();
+            }
         });
-        if !open {
-            return;
-        }
+        self.nav_inside(ui, branch, |this, ui| {
+            this.nav_servers(ui, cur);
+            this.nav_volumes(ui, cur, &[volumes::Kind::Network, volumes::Kind::External, volumes::Kind::Image]);
+            this.nav_image_drives(ui, cur);
+            if nav_row(ui, 1, None, false, t("Mit Server verbinden …"), |p, r| icons::plus(p, r, ACCENT)).1.clicked() {
+                this.open_server_manager();
+            }
+        });
+    }
+
+    /// Server connections.
+    fn nav_servers(&mut self, ui: &mut Ui, cur: &Loc) {
         let rows: Vec<(u32, String, bool, String)> = self
             .conns
             .iter()
@@ -564,20 +595,12 @@ impl ChallengerApp {
             let selected = matches!(cur, Loc::Remote { conn, .. } if *conn == id);
             let label = if ready { title.clone() } else { tf("{} (verbindet …)", &[&title]) };
             let (_, resp) = nav_row(ui, 1, None, selected, &label, |p, r| icons::server(p, r));
-            let eject = Rect::from_center_size(pos2(resp.rect.max.x - 18.0, resp.rect.center().y), vec2(18.0, 18.0));
-            let on_eject = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| eject.contains(p));
-            if resp.hovered() || selected {
-                if on_eject {
-                    ui.painter().rect_filled(eject.expand(2.0), CornerRadius::same(3), c_hover());
-                }
-                icons::eject(ui.painter(), eject.shrink(3.0), c_muted());
+            if eject_button(ui, &resp, selected) {
+                self.disconnect(id);
+                return;
             }
             let resp = resp.on_hover_text(&url);
             if resp.clicked() {
-                if on_eject {
-                    self.disconnect(id);
-                    return;
-                }
                 if let Some(loc) = self.conn_start(id).and_then(|p| self.remote_loc(id, p)) {
                     self.pending.push(Action::Navigate(loc));
                 }
@@ -600,9 +623,6 @@ impl ChallengerApp {
                 }
             });
         }
-        if nav_row(ui, 1, None, false, t("Mit Server verbinden …"), |p, r| icons::plus(p, r, ACCENT)).1.clicked() {
-            self.open_server_manager();
-        }
     }
 
     // ------------------------------------------------------------ context menu
@@ -613,7 +633,7 @@ impl ChallengerApp {
         resp.context_menu(|ui| {
             ui.set_min_width(220.0);
             if ui.button(egui::RichText::new(t("Öffnen")).strong()).clicked() {
-                self.pending.push(Action::Open(path.to_path_buf()));
+                self.pending.push(Action::OpenAll(self.marked_files(Some(path))));
                 ui.close();
             }
             if let Some(dl) = dirs::download_dir() {
@@ -684,6 +704,9 @@ impl ChallengerApp {
             }
         }
         if job.open_after {
+            if p.error.is_none() {
+                self.launch(p.created.iter().map(PathBuf::from).collect(), None);
+            }
             return;
         }
         if job.upload {

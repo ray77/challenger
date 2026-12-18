@@ -163,64 +163,65 @@ regex-syntax	0.8.12	MIT OR Apache-2.0	https://github.com/rust-lang/regex	8
 Rust standard library		MIT OR Apache-2.0	https://www.rust-lang.org	83
 rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://github.com/bytecodealliance/rustix	2
 scopeguard	1.2.0	MIT OR Apache-2.0	https://github.com/bluss/scopeguard	84
-security-framework	3.7.0	MIT OR Apache-2.0	https://github.com/kornelski/rust-security-framework	85
-security-framework-sys	2.17.0	MIT OR Apache-2.0	https://github.com/kornelski/rust-security-framework	85
+sector64	1.0.22	MIT OR Apache-2.0	https://github.com/gsargent70/Sector64	85
+security-framework	3.7.0	MIT OR Apache-2.0	https://github.com/kornelski/rust-security-framework	86
+security-framework-sys	2.17.0	MIT OR Apache-2.0	https://github.com/kornelski/rust-security-framework	86
 serde	1.0.230	MIT OR Apache-2.0	https://github.com/serde-rs/serde	2
 serde_core	1.0.230	MIT OR Apache-2.0	https://github.com/serde-rs/serde	2
 serde_json	1.0.157	MIT OR Apache-2.0	https://github.com/serde-rs/json	2
 sevenz-rust	0.6.1	Apache-2.0	https://github.com/dyz1990/sevenz-rust	83
-sha1	0.10.7	MIT OR Apache-2.0	https://github.com/RustCrypto/hashes	86
-sha2	0.10.9	MIT OR Apache-2.0	https://github.com/RustCrypto/hashes	86
-simd-adler32	0.3.10	MIT	https://github.com/mcountryman/simd-adler32	87
-smallvec	1.16.6	MIT OR Apache-2.0	https://github.com/smallvec/smallvec	88
+sha1	0.10.7	MIT OR Apache-2.0	https://github.com/RustCrypto/hashes	87
+sha2	0.10.9	MIT OR Apache-2.0	https://github.com/RustCrypto/hashes	87
+simd-adler32	0.3.10	MIT	https://github.com/mcountryman/simd-adler32	88
+smallvec	1.16.6	MIT OR Apache-2.0	https://github.com/smallvec/smallvec	89
 smol_str	0.2.2	MIT OR Apache-2.0	https://github.com/rust-analyzer/smol_str	2
 ssh2	0.9.7	MIT OR Apache-2.0	https://github.com/rust-lang/ssh2-rs	15
-stable_deref_trait	1.2.1	MIT OR Apache-2.0	https://github.com/storyyeller/stable_deref_trait	89
-static_assertions	1.1.0	MIT OR Apache-2.0	https://github.com/nvzqz/static-assertions-rs	90
-subtle	2.6.1	BSD-3-Clause	https://github.com/dalek-cryptography/subtle	91
+stable_deref_trait	1.2.1	MIT OR Apache-2.0	https://github.com/storyyeller/stable_deref_trait	90
+static_assertions	1.1.0	MIT OR Apache-2.0	https://github.com/nvzqz/static-assertions-rs	91
+subtle	2.6.1	BSD-3-Clause	https://github.com/dalek-cryptography/subtle	92
 suppaftp	13.1.0	MIT OR Apache-2.0	https://github.com/veeso/suppaftp	24
-sys-locale	0.3.2	MIT OR Apache-2.0	https://github.com/1Password/sys-locale	92
-tempfile	3.27.0	MIT OR Apache-2.0	https://github.com/Stebalien/tempfile	93
+sys-locale	0.3.2	MIT OR Apache-2.0	https://github.com/1Password/sys-locale	93
+tempfile	3.27.0	MIT OR Apache-2.0	https://github.com/Stebalien/tempfile	94
 thiserror	2.0.21	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	2
-tiff	0.11.3	MIT	https://github.com/image-rs/image-tiff	94
-time	0.3.55	MIT OR Apache-2.0	https://github.com/time-rs/time	95
-time-core	0.1.9	MIT OR Apache-2.0	https://github.com/time-rs/time	95
+tiff	0.11.3	MIT	https://github.com/image-rs/image-tiff	95
+time	0.3.55	MIT OR Apache-2.0	https://github.com/time-rs/time	96
+time-core	0.1.9	MIT OR Apache-2.0	https://github.com/time-rs/time	96
 tinystr	0.8.5	Unicode-3.0	https://github.com/unicode-org/icu4x	52
-tracing	0.1.44	MIT	https://github.com/tokio-rs/tracing	96
-tracing-core	0.1.36	MIT	https://github.com/tokio-rs/tracing	96
-ttf-parser	0.25.1	MIT OR Apache-2.0	https://github.com/harfbuzz/ttf-parser	97
-typenum	1.20.1	MIT OR Apache-2.0	https://github.com/paholg/typenum	98
-Ubuntu (font)		UFL-1.0	https://design.ubuntu.com/font	99
-unicode-segmentation	1.13.3	MIT OR Apache-2.0	https://github.com/unicode-rs/unicode-segmentation	100
-UnRAR		UnRAR license	https://www.rarlab.com	101
+tracing	0.1.44	MIT	https://github.com/tokio-rs/tracing	97
+tracing-core	0.1.36	MIT	https://github.com/tokio-rs/tracing	97
+ttf-parser	0.25.1	MIT OR Apache-2.0	https://github.com/harfbuzz/ttf-parser	98
+typenum	1.20.1	MIT OR Apache-2.0	https://github.com/paholg/typenum	99
+Ubuntu (font)		UFL-1.0	https://design.ubuntu.com/font	100
+unicode-segmentation	1.13.3	MIT OR Apache-2.0	https://github.com/unicode-rs/unicode-segmentation	101
+UnRAR		UnRAR license	https://www.rarlab.com	102
 unrar	0.5.8	MIT OR Apache-2.0	https://github.com/muja/unrar.rs	2
 unrar_sys	0.5.8	MIT OR Apache-2.0	https://github.com/muja/unrar.rs	24
 url	2.5.9	MIT OR Apache-2.0	https://github.com/servo/rust-url	53
-utf8_iter	1.1.0	Apache-2.0 OR MIT	https://github.com/hsivonen/utf8_iter	102
-utf_types	1.0.0	Apache-2.0 OR MIT	https://github.com/hsivonen/utf_types	102
-uuid	1.29.3	Apache-2.0 OR MIT	https://github.com/uuid-rs/uuid	103
-web-time	1.1.0	MIT OR Apache-2.0	https://github.com/daxpedda/web-time	104
-webbrowser	1.2.8	MIT OR Apache-2.0	https://github.com/amodm/webbrowser-rs	105
-weezl	0.1.12	MIT OR Apache-2.0	https://github.com/image-rs/weezl	106
+utf8_iter	1.1.0	Apache-2.0 OR MIT	https://github.com/hsivonen/utf8_iter	103
+utf_types	1.0.0	Apache-2.0 OR MIT	https://github.com/hsivonen/utf_types	103
+uuid	1.29.3	Apache-2.0 OR MIT	https://github.com/uuid-rs/uuid	104
+web-time	1.1.0	MIT OR Apache-2.0	https://github.com/daxpedda/web-time	105
+webbrowser	1.2.8	MIT OR Apache-2.0	https://github.com/amodm/webbrowser-rs	106
+weezl	0.1.12	MIT OR Apache-2.0	https://github.com/image-rs/weezl	107
 widestring	1.2.1	MIT OR Apache-2.0	https://github.com/VoidStarKat/widestring-rs	39
 winit	0.30.13	Apache-2.0	https://github.com/rust-windowing/winit	33
 writeable	0.6.4	Unicode-3.0	https://github.com/unicode-org/icu4x	52
 yoke	0.8.4	Unicode-3.0	https://github.com/unicode-org/icu4x	52
-zerocopy	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT	https://github.com/google/zerocopy	107
+zerocopy	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT	https://github.com/google/zerocopy	108
 zerofrom	0.1.8	Unicode-3.0	https://github.com/unicode-org/icu4x	52
-zeroize	1.9.1	Apache-2.0 OR MIT	https://github.com/RustCrypto/utils	108
+zeroize	1.9.1	Apache-2.0 OR MIT	https://github.com/RustCrypto/utils	109
 zerotrie	0.2.5	Unicode-3.0	https://github.com/unicode-org/icu4x	52
 zerovec	0.11.9	Unicode-3.0	https://github.com/unicode-org/icu4x	52
-zip	2.6.1	MIT	https://github.com/zip-rs/zip2.git	109
-zlib-rs	0.6.9	Zlib	https://github.com/trifectatechfoundation/zlib-rs	110
+zip	2.6.1	MIT	https://github.com/zip-rs/zip2.git	110
+zlib-rs	0.6.9	Zlib	https://github.com/trifectatechfoundation/zlib-rs	111
 zmij	1.0.23	MIT	https://github.com/dtolnay/zmij	2
-zopfli	0.8.4	Apache-2.0	https://github.com/zopfli-rs/zopfli	111
-Zstandard		BSD-3-Clause	https://github.com/facebook/zstd	112
-zstd	0.13.4	BSD-3-Clause	https://github.com/gyscos/zstd-rs	113
-zstd-safe	7.4.0	BSD-3-Clause	https://github.com/gyscos/zstd-rs	113
-zstd-sys	2.1.2+zstd.1.5.7	BSD-3-Clause	https://github.com/gyscos/zstd-rs	113,114
-zune-core	0.5.4	MIT OR Apache-2.0 OR Zlib	https://github.com/etemesi254/zune-image	115
-zune-jpeg	0.5.15	MIT OR Apache-2.0 OR Zlib	https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg	115
+zopfli	0.8.4	Apache-2.0	https://github.com/zopfli-rs/zopfli	112
+Zstandard		BSD-3-Clause	https://github.com/facebook/zstd	113
+zstd	0.13.4	BSD-3-Clause	https://github.com/gyscos/zstd-rs	114
+zstd-safe	7.4.0	BSD-3-Clause	https://github.com/gyscos/zstd-rs	114
+zstd-sys	2.1.2+zstd.1.5.7	BSD-3-Clause	https://github.com/gyscos/zstd-rs	114,115
+zune-core	0.5.4	MIT OR Apache-2.0 OR Zlib	https://github.com/etemesi254/zune-image	116
+zune-jpeg	0.5.15	MIT OR Apache-2.0 OR Zlib	https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg	116
 1
                                  Apache License
                            Version 2.0, January 2004
@@ -3785,6 +3786,28 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 85
+MIT License
+
+Copyright (c) 2026 Greg Sargent
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+86
 The MIT License (MIT)
 
 Copyright (c) 2015 Steven Fackler
@@ -3805,7 +3828,7 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-86
+87
 Copyright (c) 2006-2009 Graydon Hoare
 Copyright (c) 2009-2013 Mozilla Foundation
 Copyright (c) 2016 Artyom Pavlov
@@ -3833,7 +3856,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-87
+88
 MIT License
 
 Copyright (c) [2021] [Marvin Countryman]
@@ -3855,7 +3878,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-88
+89
 Copyright (c) 2018 The Servo Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -3881,7 +3904,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-89
+90
 Copyright (c) 2017 Robert Grosse
 
 Permission is hereby granted, free of charge, to any
@@ -3907,7 +3930,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-90
+91
 MIT License
 
 Copyright (c) 2017 Nikolai Vazquez
@@ -3929,7 +3952,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-91
+92
 Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
 Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
 
@@ -3959,7 +3982,7 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-92
+93
 MIT License
 
 Copyright (c) 2021 1Password
@@ -3981,7 +4004,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-93
+94
 Copyright (c) 2015 Steven Allen
 
 Permission is hereby granted, free of charge, to any
@@ -4007,7 +4030,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-94
+95
 MIT License
 
 Copyright (c) 2018 PistonDevelopers
@@ -4029,7 +4052,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-95
+96
 Copyright (c) Jacob Pratt et al.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -4049,7 +4072,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-96
+97
 Copyright (c) 2019 Tokio Contributors
 
 Permission is hereby granted, free of charge, to any
@@ -4075,7 +4098,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-97
+98
 Copyright (c) 2018 Yevhenii Reizner
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -4095,7 +4118,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-98
+99
 The MIT License (MIT)
 
 Copyright (c) 2014 Paho Lurie-Gregg
@@ -4117,7 +4140,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-99
+100
 -------------------------------
 UBUNTU FONT LICENCE Version 1.0
 -------------------------------
@@ -4214,7 +4237,7 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER
 DEALINGS IN THE FONT SOFTWARE.
-100
+101
 Copyright (c) 2015 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -4240,7 +4263,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-101
+102
  ******    *****   ******   UnRAR - free utility for RAR archives
  **   **  **   **  **   **  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
  ******   *******  ******    License for use and distribution of
@@ -4283,7 +4306,7 @@ DEALINGS IN THE SOFTWARE.
 
 
                                             Alexander L. Roshal
-102
+103
 Copyright Mozilla Foundation
 
 Permission is hereby granted, free of charge, to any
@@ -4309,7 +4332,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-103
+104
 Copyright (c) 2014 The Rust Project Developers
 Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
 
@@ -4336,7 +4359,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-104
+105
 MIT License
 
 Copyright (c) 2023 dAxpeDDa
@@ -4358,7 +4381,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-105
+106
 The MIT License (MIT)
 
 Copyright (c) 2015-2022 Amod Malviya
@@ -4386,7 +4409,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-106
+107
 The MIT License (MIT)
 
 Copyright (c) HeroicKatora 2020
@@ -4408,7 +4431,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-107
+108
 Copyright 2023 The Fuchsia Authors
 
 Permission is hereby granted, free of charge, to any
@@ -4434,7 +4457,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-108
+109
 Copyright (c) 2018-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -4460,7 +4483,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-109
+110
 The MIT License (MIT)
 
 Copyright (c) 2014 Mathijs van de Nes
@@ -4485,7 +4508,7 @@ SOFTWARE.
 
 Some files in the "tests/data" subdirectory of this repository are under other
 licences; see files named LICENSE.*.txt for details.
-110
+111
 (C) 2024 Trifecta Tech Foundation
 
 This software is provided 'as-is', without any express or implied
@@ -4505,7 +4528,7 @@ freely, subject to the following restrictions:
    misrepresented as being the original software.
 
 3. This notice may not be removed or altered from any source distribution.
-111
+112
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -4707,7 +4730,7 @@ freely, subject to the following restrictions:
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
-112
+113
 BSD License
 
 For Zstandard software
@@ -4738,7 +4761,7 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-113
+114
 BSD 3-Clause License
 
 Copyright (c) 2026, Alexandre Bury
@@ -4767,7 +4790,7 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-114
+115
 The auto-generated bindings are under the 3-clause BSD license:
 
 BSD License
@@ -4800,7 +4823,7 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-115
+116
 MIT License
 
 Copyright (c) zune-image developers

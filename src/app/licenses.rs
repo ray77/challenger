@@ -42,16 +42,19 @@ fn open_link(ui: &mut Ui, url: &str) {
 }
 
 impl ChallengerApp {
-    /// Part of the About window: fstool with its maker and link, and the way to all licenses.
+    /// Part of the About window: what reads disk images, with maker and link, and the way to all licenses.
     pub(super) fn about_libraries(&mut self, ui: &mut Ui) {
-        if let Some((n, c)) = components().iter().enumerate().find(|(_, c)| c.name == "fstool") {
-            ui.label(tf("Disk-Images mit {}", &[&format!("fstool {}", c.version)]));
-            let owner = c.texts.iter().flat_map(|t| t.lines()).find(|l| l.starts_with("Copyright")).unwrap_or_default();
-            ui.label(egui::RichText::new(owner).color(c_muted()));
-            open_link(ui, c.link);
-            if ui.link(t("MIT-Lizenz anzeigen")).clicked() {
-                self.licenses = Some(n);
-            }
+        for (library, shown, what) in [("fstool", "fstool", "Disk-Images mit {}"), ("sector64", "Sector64", "Commodore-Images mit {}")] {
+            let Some((n, c)) = components().iter().enumerate().find(|(_, c)| c.name == library) else { continue };
+            ui.push_id(library, |ui| {
+                ui.label(tf(what, &[&format!("{shown} {}", c.version)]));
+                let owner = c.texts.iter().flat_map(|t| t.lines()).find(|l| l.starts_with("Copyright")).unwrap_or_default();
+                ui.label(egui::RichText::new(owner).color(c_muted()));
+                open_link(ui, c.link);
+                if ui.link(t("MIT-Lizenz anzeigen")).clicked() {
+                    self.licenses = Some(n);
+                }
+            });
             ui.add_space(8.0);
         }
         if ui.link(t("Lizenzen aller eingebauten Bibliotheken")).clicked() {
@@ -139,7 +142,7 @@ mod tests {
     #[test]
     fn every_component_has_a_text() {
         let all = components();
-        for name in ["fstool", "egui", "OpenSSL", "UnRAR", "libssh2", "Zstandard", "Ubuntu (font)", "Rust standard library"] {
+        for name in ["fstool", "sector64", "egui", "OpenSSL", "UnRAR", "libssh2", "Zstandard", "Ubuntu (font)", "Rust standard library"] {
             assert!(all.iter().any(|c| c.name == name), "{name}");
         }
         for c in all {

@@ -260,6 +260,9 @@ impl ChallengerApp {
         prop_row(ui, t("Schreiben:"), |ui| {
             ui.add(egui::Label::new(t("AFFS (Amiga), FAT, NTFS, ext2/3/4; nur in Image-Dateien, nie auf Laufwerke")).wrap());
         });
+        prop_row(ui, t("Commodore:"), |ui| {
+            ui.add(egui::Label::new(tf("D64, G64, X64, D71, D81, D80, D82, D2M und T64, nur lesen (Sector64 {})", &[&licenses::version_of("sector64")])).wrap());
+        });
         hint(ui, t("Images sind zuerst schreibgeschützt. „Schreiben erlauben …“ im Kontextmenü des Laufwerks ändert das."));
         gap(ui);
 

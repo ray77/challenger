@@ -125,7 +125,10 @@ def main():
     # (name, version, license, link, [text])
     rows = []
     for p in linked(meta):
-        link = p["repository"] or p["homepage"] or "https://crates.io/crates/" + p["name"]
+        # "git+https://github.com/x/y?tag=v1#commit": not on crates.io.
+        source = p["source"] or ""
+        git = re.match(r"git\+(https://[^?#]+)", source)
+        link = p["repository"] or p["homepage"] or (git[1] if git else "https://crates.io/crates/" + p["name"])
         rows.append((p["name"], p["version"], p["license"], link, texts_of(p, everything, apache)))
     for crate, parts in VENDORED.items():
         for name, license, link, files in parts:

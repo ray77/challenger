@@ -514,6 +514,32 @@ pub fn pick_file(message: &str, dir: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
+/// Modal "Open" panel for an app, starting in /Applications. None if cancelled.
+pub fn pick_app(message: &str) -> Option<PathBuf> {
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::{NSArray, NSURL};
+    let mtm = MainThreadMarker::new()?;
+    unsafe {
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setMessage(Some(&NSString::from_str(message)));
+        panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&NSString::from_str("/Applications"))));
+        if let Some(types) = objc2::runtime::AnyClass::get("UTType") {
+            let app: Option<Retained<AnyObject>> = msg_send_id![types, typeWithIdentifier: &*NSString::from_str("com.apple.application-bundle")];
+            if let Some(app) = app {
+                let _: () = msg_send![&panel, setAllowedContentTypes: &*NSArray::from_vec(vec![app])];
+            }
+        }
+        if panel.runModal() != NSModalResponseOK {
+            return None;
+        }
+        let path = PathBuf::from(panel.URL()?.path()?.to_string());
+        path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")).then_some(path)
+    }
+}
+
 /// Draws all windows again.
 pub fn wake_ui() {
     let Some(ctx) = EGUI_CTX.get() else { return };
@@ -1082,13 +1108,13 @@ fn with_winit_windows<R>(f: impl FnOnce(&[&AnyObject]) -> R) -> Option<R> {
 }
 
 /// Runs `f` with the NSWindow of window `id`. Main thread only.
-fn with_window<R>(id: u32, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+pub fn with_window<R>(id: u32, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
     let ptr = WINDOWS.lock().unwrap().iter().find(|w| w.id == id)?.ptr;
     with_winit_windows(|all| all.iter().copied().find(|w| *w as *const AnyObject as usize == ptr).map(f)).flatten()
 }
 
 /// … of the window whose frame is being drawn.
-fn with_current_window<R>(f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+pub fn with_current_window<R>(f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
     with_window(CURRENT.load(Ordering::Relaxed), f)
 }
 

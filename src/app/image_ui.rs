@@ -75,6 +75,16 @@ pub(super) struct DriveRow {
     pub can_write: bool,
 }
 
+impl DriveRow {
+    pub(super) fn volume(&self) -> volumes::Kind {
+        if self.file {
+            volumes::Kind::Image
+        } else {
+            volumes::Kind::External
+        }
+    }
+}
+
 impl ChallengerApp {
     pub(super) fn image_drives(&self) -> Vec<DriveRow> {
         self.conns
@@ -99,6 +109,30 @@ impl ChallengerApp {
     /// The open folder is on a drive that cannot be changed (an image).
     pub(super) fn read_only_here(&self) -> bool {
         self.remote_here().is_some_and(|(id, _)| self.conns.iter().any(|c| c.id == id && c.read_only()))
+    }
+
+    /// The open folder is on a disk of an Amiga (an ADF file) or a C64.
+    fn old_disk_here(&self) -> Option<pointer::Kind> {
+        let Source::Image { spec, volume } = &self.conn(self.remote_here()?.0)?.source else { return None };
+        if crate::remote::c64::is_kind(&volume.kind) {
+            return Some(pointer::Kind::C64);
+        }
+        (spec.origin.is_file() && image::amiga_floppy(&spec.origin.name())).then_some(pointer::Kind::Amiga)
+    }
+
+    /// Over the files of an old computer's disk its pointer stands in for the arrow. Text fields
+    /// and column edges keep their own.
+    pub(super) fn show_pointer(&mut self, ctx: &egui::Context) {
+        let mouse = ctx.input(|i| i.pointer.hover_pos());
+        let over = self.old_disk_here().filter(|_| mouse.is_some_and(|p| self.files_rect.contains(p)));
+        let want = match (ctx.output(|o| o.cursor_icon), over) {
+            (egui::CursorIcon::Default, Some(kind)) => pointer::Want::Old(kind),
+            (egui::CursorIcon::Default, None) => pointer::Want::Arrow,
+            (_, over) => pointer::Want::Other(over),
+        };
+        let pointer = &mut self.pointer;
+        pointer.still = crate::mac::reduce_motion();
+        crate::mac::with_current_window(|w| pointer.frame(ctx, w, want));
     }
 
     /// Opens a disk image as drive(s) in Challenger: one per readable
@@ -178,7 +212,7 @@ impl ChallengerApp {
                 }
                 Err(e @ (OpenError::Failed(_) | OpenError::NoFilesystem)) => {
                     if let (true, Origin::File(path)) = (m.fallback, &m.origin) {
-                        self.open_with_app(path.clone());
+                        self.open_files(vec![path.clone()], None);
                     } else {
                         self.error = Some(tf("\"{}\" konnte nicht in Challenger eingebunden werden: {}", &[&name, &e]));
                     }
@@ -199,7 +233,7 @@ impl ChallengerApp {
             let spec = ImageSpec::new(origin.clone(), volume.partition, disk.clone());
             self.conns.push(Conn::open(id, Source::Image { spec, volume }));
         }
-        self.expanded.insert(PathBuf::from("::thispc"));
+        self.expanded.insert(PathBuf::from(remote_ui::MOUNTED));
     }
 
     /// Closes all drives of the image `id` belongs to ("Auswerfen").
@@ -258,26 +292,18 @@ impl ChallengerApp {
         }
     }
 
-    /// Image drives in the navigation pane, below the drives of the Mac.
+    /// Image drives in the navigation pane, below the volumes macOS has mounted.
     pub(super) fn nav_image_drives(&mut self, ui: &mut Ui, cur: &Loc) {
         for d in self.image_drives() {
             let selected = matches!(cur, Loc::Remote { conn, .. } if *conn == d.id);
             let label = if d.ready { d.title.clone() } else { tf("{} (wird geöffnet …)", &[&d.title]) };
-            let (_, resp) = nav_row(ui, 1, None, selected, &label, |p, r| if d.file { icons::disk_image(p, r) } else { icons::drive(p, r) });
-            let eject = Rect::from_center_size(pos2(resp.rect.max.x - 18.0, resp.rect.center().y), vec2(18.0, 18.0));
-            let on_eject = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| eject.contains(p));
-            if resp.hovered() || selected {
-                if on_eject {
-                    ui.painter().rect_filled(eject.expand(2.0), CornerRadius::same(3), c_hover());
-                }
-                icons::eject(ui.painter(), eject.shrink(3.0), c_muted());
+            let (_, resp) = nav_row(ui, 1, None, selected, &label, |p, r| volume_icon(p, r, d.volume()));
+            if eject_button(ui, &resp, selected) {
+                self.eject_image(d.id);
+                return;
             }
             let resp = resp.on_hover_text(fsops::shown_path(&d.image));
             if resp.clicked() {
-                if on_eject {
-                    self.eject_image(d.id);
-                    return;
-                }
                 if let Some(loc) = self.remote_loc(d.id, "/".into()) {
                     self.pending.push(Action::Navigate(loc));
                 }

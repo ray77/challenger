@@ -40,7 +40,8 @@ don't need this again.
 
 **Browsing**
 - Quick access start page with frequently used folders and recent files; pin and unpin folders
-- Navigation pane with Quick access, "This Computer" and a folder tree; resizable
+- Navigation pane with Quick access, "This Computer", a folder tree and "Servers, Images and USB": connected servers, NAS, USB drives,
+  mounted DMGs and images opened in Challenger in one place, each with an eject button; resizable
 - Address bar with breadcrumbs; type a path (or a server address) to go there; back / forward with a history list
 - Search in the open folder and its subfolders
 - Details, List, Icons (four sizes), Tiles and Content views; large and extra large icons show pictures as thumbnails; file icons show the kind of file (e.g. a note for audio, a film reel for video)
@@ -76,7 +77,9 @@ don't need this again.
 - Extract ZIP, 7-Zip and RAR with built-in code (no extra program): double-click or "Extract" unpacks `name.zip` into a
   folder `name` next to it – with progress, password prompt, and the download quarantine kept on the unpacked files
 - Properties with full folder size calculated in the background, including iCloud-only and compressed files
-- Open with another app, send to Mail, AirDrop, Messages or the Desktop (alias or copy), open folders in Terminal
+- Marked files open together: every app gets all of them at once, so a media player makes one playlist
+- "Open with" in the context menu; the default app can be changed in the Properties, for one file or all files of its type
+- Send to Mail, AirDrop, Messages or the Desktop (alias or copy), open folders in Terminal
 
 **Servers**
 - Connect to Server (⌘-K): SFTP (falls back to SCP when a server has no SFTP), FTP and FTPS. A small server manager keeps
@@ -88,8 +91,11 @@ don't need this again.
 **Disk images and Linux drives** (built in with [fstool](https://github.com/KarpelesLab/fstool), no macFUSE)
 - Open disk images macOS cannot mount – `.img`, `.qcow2`, `.vmdk`, `.vhdx`, `.vhd`, LUKS-encrypted images and more – with
   ext4, btrfs, XFS, NTFS, exFAT, FAT, HFS+, APFS, ISO 9660, UDF, SquashFS and other filesystems: double-click (or
-  "Open in Challenger") shows each readable partition as a drive under "This Computer", like a mounted DMG; eject
+  "Open in Challenger") shows each readable partition as a drive under "Servers, Images and USB", like a mounted DMG; eject
   closes it. Browse, open, copy out and drag out files as from any drive. Drives are read-only at first
+- Commodore disk and tape images (`.d64`, `.g64`, `.x64`, `.d71`, `.d81`, `.d80`, `.d82`, `.d2m`, `.t64`), read-only, with
+  [Sector64](https://github.com/gsargent70/Sector64): programs and files appear as `NAME.prg`, `NAME.seq` …, ready to copy out
+- Over the files of an Amiga floppy image the mouse pointer is the Amiga's own, over those of a Commodore image a crosshair
 - Write to Amiga floppies (`.adf`) and to images with FAT, NTFS or ext2/3/4: "Allow Writing …" in the drive's context
   menu opens the image again for writing. Then drop or paste files into it, create folders, rename and delete. Before
   that Challenger puts a backup of the image in its cache (the last 5 per image, "Show Backups"); each change is

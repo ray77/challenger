@@ -8,7 +8,7 @@ use crate::popup;
 use crate::fold;
 use crate::motion::{self, Pane, Side};
 use crate::switch::{self, Items};
-use crate::{icons, look, names};
+use crate::{icons, look, names, pointer, tree};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Id, Margin, Mesh, Painter, Rangef, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
 };
@@ -84,6 +84,14 @@ pub struct Window {
     pub glass_whole: bool,
     /// How far what lies behind is blurred then, in points.
     pub blur: f32,
+    /// The navigation pane.
+    pub tree: tree::Tree,
+    /// The files are on a disk of this computer, whose pointer stands over them; where they are;
+    /// whether the lab plays its change by itself.
+    pub disk: Option<pointer::Kind>,
+    pub pointer: pointer::Pointer,
+    pub files: Rect,
+    pub card_moving: bool,
     from: [Rect; 4],
     clicked: Vec<Popup>,
     dialogs: dialogs::State,
@@ -99,6 +107,7 @@ pub struct Moving {
     pub ribbon: bool,
     pub drag: bool,
     pub pops: bool,
+    pub tree: bool,
 }
 
 impl Window {
@@ -133,6 +142,11 @@ impl Window {
             glass: popup::SEE_THROUGH,
             glass_whole: false,
             blur: popup::BLUR,
+            tree: tree::Tree::new(),
+            disk: None,
+            pointer: pointer::Pointer::new(pointer::POINTER),
+            files: Rect::NOTHING,
+            card_moving: false,
             from: [Rect::NOTHING; 4],
             clicked: vec![],
             dialogs: dialogs::State::default(),
@@ -165,11 +179,17 @@ impl Window {
         egui::TopBottomPanel::top("address").frame(plain.inner_margin(8)).show_separator_line(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let width = ui.available_width();
-                look::field(ui, width * 0.72, "Dieser Rechner  ›  Bilder  ›  Sommer 2026", icons::folder);
-                look::field(ui, ui.available_width(), "\"Sommer 2026\" durchsuchen", |p, r| icons::search(p, r, look::muted()));
+                let (path, name) = match self.disk {
+                    Some(pointer::Kind::Amiga) => ("Dieser Rechner  ›  Workbench.adf", "Workbench.adf"),
+                    Some(pointer::Kind::C64) => ("Dieser Rechner  ›  Spiele.d64", "Spiele.d64"),
+                    None => ("Dieser Rechner  ›  Bilder  ›  Sommer 2026", "Sommer 2026"),
+                };
+                look::field(ui, width * 0.72, path, if self.disk.is_some() { icons::disk_image } else { icons::folder });
+                look::field(ui, ui.available_width(), &format!("\"{name}\" durchsuchen"), |p, r| icons::search(p, r, look::muted()));
             })
         });
         egui::TopBottomPanel::bottom("status").exact_height(28.0).frame(plain.inner_margin(Margin::symmetric(10, 6))).show_separator_line(false).show(ctx, |ui| {
+            self.selected = self.selected.min(self.list().len() - 1);
             ui.label(RichText::new(format!("{} Elemente    1 Element ausgewählt  {}", self.list().len(), self.list()[self.selected].3)).size(12.0).color(look::text()));
         });
 
@@ -185,7 +205,7 @@ impl Window {
             content: 0,
             button: Some(self.buttons[0]),
         };
-        let mut panes = nav.show(ctx, self.nav && !compare, self.panes, navigation).moving;
+        let mut panes = nav.show(ctx, self.nav && !compare, self.panes, |ui| self.tree.show(ui)).moving;
         let kind = self.last;
         let right = Pane {
             id: Id::new("right"),
@@ -203,11 +223,12 @@ impl Window {
                 return false;
             }
             let (view, motion) = (self.view, self.views);
-            switch::show(ui, Id::new("files"), self.long as u64, view as u64, motion, |ui, items| self.files(ui, items))
+            switch::show(ui, Id::new("files"), self.long as u64 + self.disk.map_or(0, |d| 2 + d as u64), view as u64, motion, |ui, items| self.files(ui, items))
         });
+        self.files = views.response.rect;
         let pops = self.popups(ctx, area);
         let drag = self.drag_frame(ctx);
-        Moving { panes, views: views.inner, ribbon, drag, pops }
+        Moving { panes, views: views.inner, ribbon, drag, pops, tree: self.tree.unfolding.moving() }
     }
 
     /// Opens it on top, out of its button (if that is in sight).
@@ -498,7 +519,12 @@ type File = (&'static str, Kind, &'static str, &'static str);
 
 impl Window {
     fn list(&self) -> &'static [File] {
-        if self.long { &LONG } else { &FILES }
+        match self.disk {
+            Some(pointer::Kind::Amiga) => &AMIGA,
+            Some(pointer::Kind::C64) => &C64,
+            None if self.long => &LONG,
+            None => &FILES,
+        }
     }
 
     /// Where a column of the details view starts.
@@ -764,6 +790,32 @@ const LONG: [File; 16] = [
     ("Zeltplatz.jpg", Kind::Image, "09.08.2026 20:55", "3,70 MB"),
 ];
 
+const AMIGA: [File; 12] = [
+    ("C", Kind::Folder, "05.04.1988 10:12", ""),
+    ("Devs", Kind::Folder, "05.04.1988 10:12", ""),
+    ("Fonts", Kind::Folder, "05.04.1988 10:13", ""),
+    ("Libs", Kind::Folder, "05.04.1988 10:13", ""),
+    ("Prefs", Kind::Folder, "05.04.1988 10:14", ""),
+    ("S", Kind::Folder, "05.04.1988 10:14", ""),
+    ("System", Kind::Folder, "05.04.1988 10:15", ""),
+    ("Utilities", Kind::Folder, "05.04.1988 10:15", ""),
+    ("Brief.txt", Kind::Text, "12.11.1989 21:40", "2 KB"),
+    ("Disk.info", Kind::Other, "05.04.1988 10:16", "1 KB"),
+    ("Sinusscroller", Kind::Other, "23.12.1989 02:17", "14 KB"),
+    ("Titelbild.iff", Kind::Image, "17.12.1989 19:03", "31 KB"),
+];
+
+const C64: [File; 8] = [
+    ("LADER.prg", Kind::Other, "", "2 KB"),
+    ("MENUE.prg", Kind::Other, "", "4 KB"),
+    ("RASTERBALKEN.prg", Kind::Other, "", "6 KB"),
+    ("SPRITES.prg", Kind::Other, "", "3 KB"),
+    ("LABYRINTH.prg", Kind::Other, "", "38 KB"),
+    ("HIGHSCORES.seq", Kind::Other, "", "1 KB"),
+    ("ADRESSEN.rel", Kind::Other, "", "12 KB"),
+    ("MUSIK 1.prg", Kind::Other, "", "5 KB"),
+];
+
 const FILES: [File; 37] = [
     ("Originale", Kind::Folder, "12.08.2026 18:04", ""),
     ("Bearbeitet", Kind::Folder, "14.08.2026 09:31", ""),
@@ -803,32 +855,6 @@ const FILES: [File; 37] = [
     ("Zeltplatz.jpg", Kind::Image, "09.08.2026 20:55", "3,70 MB"),
     ("Zugticket.pdf", Kind::Pdf, "30.07.2026 08:12", "96 KB"),
 ];
-
-fn navigation(ui: &mut Ui) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        type Icon = fn(&egui::Painter, Rect);
-        let groups: [(&str, Icon, &[(&str, Icon)]); 4] = [
-            (
-                "Schnellzugriff",
-                |p, r| icons::star_filled(p, r, icons::ACCENT),
-                &[("Schreibtisch", icons::folder), ("Downloads", icons::folder), ("Dokumente", icons::folder), ("Bilder", icons::folder), ("Programme", icons::folder)],
-            ),
-            ("Dieser Rechner", icons::pc, &[("Macintosh HD (/)", icons::drive), ("Backup", icons::drive), ("video", icons::drive), ("Workbench.adf", icons::disk_image)]),
-            ("Server", icons::server, &[("Webserver", icons::server), ("Testserver", icons::server)]),
-            ("home", icons::folder, &[("Musik", icons::folder), ("Projekte", icons::folder), ("Rezepte", icons::folder)]),
-        ];
-        for (name, icon, inside) in groups {
-            let r = look::row(ui, 20.0, 28.0, false, name, icon);
-            icons::chevron(ui.painter(), pos2(r.min.x + 12.0, r.center().y), 8.0, icons::Dir::Down, look::muted());
-            for (name, icon) in inside {
-                look::row(ui, 36.0, 28.0, *name == "Bilder", name, icon);
-            }
-            ui.add_space(10.0);
-        }
-        look::row(ui, 20.0, 28.0, false, "Papierkorb", |p, r| icons::trash(p, r, look::muted()));
-    });
-}
 
 /// An evening at a lake, painted; `hour` gives each picture its own sky.
 fn picture(p: &Painter, r: Rect, hour: usize) {

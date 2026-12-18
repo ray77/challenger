@@ -4,6 +4,7 @@ compile_error!("Challenger runs on macOS only.");
 
 mod admin;
 mod app;
+mod apps;
 mod compress;
 mod desktop;
 mod desktop_drop;
@@ -16,6 +17,7 @@ mod mac;
 mod remote;
 mod icons;
 mod update;
+mod volumes;
 
 use eframe::egui;
 use std::path::PathBuf;

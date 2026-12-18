@@ -46,6 +46,8 @@ core-foundation = "0.10"
 # Disk images and drives macOS cannot read (ext4, NTFS, qcow2, VMDK …), read in
 # Challenger only. Used in src/remote/image.rs and src/remote/device.rs alone; the
 # feature groups take in new formats with `cargo update -p fstool`.
+# Commodore disk images (src/remote/c64.rs); not on crates.io, without dependencies of its own.
+sector64 = { git = "https://github.com/gsargent70/Sector64", tag = "v1.0.22" }
 fstool = { version = "0.6", default-features = false, features = ["filesystems", "containers", "codecs"] }
 
 [profile.release]
