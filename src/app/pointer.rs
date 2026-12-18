@@ -624,6 +624,9 @@ fn enlarged() -> f64 {
     if (1.0..=8.0).contains(&size) { size } else { 1.0 }
 }
 
+/// The same in a film, whatever the Mac is set to.
+const FILMED: f64 = 1.5;
+
 /// The picture as a pointer; `scale`: its dots per point.
 fn cursor(picture: &Picture, scale: f64) -> Option<Retained<AnyObject>> {
     let mut png = std::io::Cursor::new(vec![]);
@@ -688,7 +691,7 @@ pub fn install(window: &AnyObject) {
 pub enum Want {
     Old(Kind),
     Arrow,
-    /// Text, column edges …: egui's. It comes and goes at once; over the old computer's files or not.
+    /// Text, edges of columns and panes …: egui's, at once; over the old computer's files or not.
     Other(Option<Kind>),
 }
 
@@ -704,6 +707,8 @@ pub struct Pointer {
     pub dots: Option<i32>,
     /// Nothing moves by itself ("Reduce motion").
     pub still: bool,
+    /// Painted into a film of the window (`now`), the Mac's real pointer is left alone.
+    pub filmed: bool,
     /// The old one it is or was last.
     kind: Kind,
     /// 0 = macOS's arrow, 1 = the old one.
@@ -715,7 +720,7 @@ pub struct Pointer {
 
 impl Pointer {
     pub fn new(motion: Motion) -> Pointer {
-        Pointer { motion, held: None, dots: None, still: false, kind: Kind::Amiga, at: 0.0, shown: None, pictures: None }
+        Pointer { motion, held: None, dots: None, still: false, filmed: false, kind: Kind::Amiga, at: 0.0, shown: None, pictures: None }
     }
 
     #[allow(dead_code)]
@@ -734,11 +739,25 @@ impl Pointer {
     fn prepare(&mut self, window: &AnyObject) {
         // SAFETY: NSWindow getter.
         let dots: f64 = unsafe { msg_send![window, backingScaleFactor] };
-        let scale = dots.max(1.0) * enlarged();
+        let scale = dots.max(1.0) * if self.filmed { FILMED } else { enlarged() };
         let pixel = self.dots.unwrap_or((scale * self.kind.size()).round() as i32).max(1);
         if !self.pictures.as_ref().is_some_and(|p| p.kind == self.kind && p.pixel == pixel && p.scale == scale) {
             self.pictures = Pictures::new(self.kind, pixel, scale);
         }
+    }
+
+    /// What it looks like now, dot by dot for the window's screen, its tip in the middle.
+    #[allow(dead_code)]
+    pub fn now(&mut self, window: &AnyObject) -> Option<image::RgbaImage> {
+        if self.pictures.is_none() {
+            self.prepare(window);
+        }
+        let p = self.pictures.as_ref()?;
+        Some(match self.shown {
+            None => p.arrow.rgba(),
+            Some((1.0, _, _, phase, ..)) => p.old[phase].rgba(),
+            Some((x, effect, ..)) => p.mixed(effect, x).rgba(),
+        })
     }
 
     /// Once in every frame; true while it changes.
@@ -749,7 +768,9 @@ impl Pointer {
         };
         let (goal, other) = (if over.is_some() { 1.0 } else { 0.0 }, matches!(want, Want::Other(_)));
         self.kind = over.unwrap_or(self.kind);
-        if self.motion.effect == Effect::Cut || self.still || other {
+        // Over a text field or an edge egui's is there at once; the change goes on unseen, so that its
+        // rest still shows behind the edge of a pane.
+        if self.motion.effect == Effect::Cut || self.still {
             self.at = goal;
         } else {
             // A slow first frame must not swallow the motion.
@@ -762,7 +783,7 @@ impl Pointer {
         }
         let at = self.at();
         let mut show = None;
-        if at > 0.0 && !other {
+        if at > 0.0 && (!other || self.filmed) {
             // The size of macOS's pointer is asked for when ours comes, not in every frame.
             if self.shown.is_none() || self.pictures.as_ref().is_none_or(|p| p.kind != self.kind) || self.dots.is_some() {
                 self.prepare(window);
@@ -780,8 +801,10 @@ impl Pointer {
             }
         }
         if show != self.shown {
-            let cursor = show.zip(self.pictures.as_ref()).and_then(|((x, effect, _, phase, ..), p)| if x == 1.0 { cursor(&p.old[phase], p.scale) } else { cursor(&p.mixed(effect, x), p.scale) });
-            put(window, cursor, ctx.input(|i| i.pointer.has_pointer()));
+            if !self.filmed {
+                let cursor = show.zip(self.pictures.as_ref()).and_then(|((x, effect, _, phase, ..), p)| if x == 1.0 { cursor(&p.old[phase], p.scale) } else { cursor(&p.mixed(effect, x), p.scale) });
+                put(window, cursor, ctx.input(|i| i.pointer.has_pointer()));
+            }
             self.shown = show;
             // Test aid: which pointer the window shows (pictures of the window have none).
             if std::env::var_os("CHALLENGER_POINTER_LOG").is_some() {

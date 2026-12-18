@@ -237,7 +237,8 @@ Every release goes to GitHub **and** to the update server (installed copies only
   (`CHALLENGER_SHOT_CLICK` on its arrow) there.
 - `src/app/pointer.rs` – over the files of an old computer's disk (`old_disk_here`: ADF = `Kind::Amiga`, Commodore images =
   `Kind::C64`, a glowing crosshair) its pointer stands in for the arrow and turns into macOS's when the mouse leaves them
-  (`POINTER` = `Effect::Morph`, 300 ms; the lab has all effects; none of it with "Reduce motion"). Text fields and column edges keep theirs. Drawn dot
+  (`POINTER` = `Effect::Morph`, 300 ms; the lab has all effects; none of it with "Reduce motion"). Text fields and the edges of columns and
+  panes keep theirs, the change goes on unseen meanwhile. Drawn dot
   by dot for the screen: macOS enlarges every pointer by the setting `mouseDriverCursorSize`, so the picture is made that
   much smaller and whole points large, else it is blurred. A real NSCursor: `install` puts `reset_cursor_rects` around winit's
   `resetCursorRects`; outside the window `put` sets it directly while the change still runs. Pictures of the window do not
@@ -277,7 +278,8 @@ Every release goes to GitHub **and** to the update server (installed copies only
   first; needs ffmpeg, Pillow, numpy) makes `docs/effect-*.gif` from the scripts in it (`CHALLENGER_FILM=<script>`, one step
   per line). egui's clock runs in fixed steps of 1/50 s, so the motion is even however slow a frame is; real mouse and keys are
   ignored; made-up home folder on its own APFS image (`/Volumes/Challenger Demo`, ejected afterwards). The progress window
-  is drawn inside the window then (`progress_ui::film`), with made-up jobs. `--still` = a picture to read coordinates from.
+  is drawn inside the window then (`progress_ui::film`), with made-up jobs; drives of the Mac are not listed (`fsops::drives`); the
+  pointer is painted from `Pointer::now`, the floppy images come from the ignored tests `film_disk_*`. `--still` = a picture to read coordinates from.
   After a change of an effect or the ribbon film again and look at the GIFs; keep each below about 3 MB (`crop`, `every`, `width`).
 - Dark or light is Challenger's own setting (`dark`, dark by default), never macOS's appearance: `setup_style` sets egui's
   theme too (`set_theme`), else egui switches to its other, unstyled style when macOS changes (test `system_theme_does_not_win`).

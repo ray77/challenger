@@ -16,6 +16,7 @@ APP = os.path.join(REPO, "target/release/Challenger")
 VOLUME = "/Volumes/Challenger Demo"
 HOME = VOLUME + "/Alex"
 TRIP = HOME + "/Pictures/Norway"
+RETRO = HOME + "/Documents/Retro"
 SIZE = (1000, 680)
 
 # ------------------------------------------------------------------ the folder
@@ -93,6 +94,13 @@ def make_home():
         os.utime(f"{TRIP}/{name}", (t, t))
 
 
+def make_disks():
+    """An Amiga and a C64 floppy image, written by Challenger's own tests."""
+    os.makedirs(RETRO)
+    subprocess.run(["cargo", "test", "--quiet", "--offline", "--bins", "--", "--ignored", "film_disk"], cwd=REPO, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "CHALLENGER_MAKE_IMAGES": RETRO})
+
+
 def unmount():
     # macOS looks through new files for a moment.
     for _ in range(20):
@@ -115,7 +123,50 @@ SETTINGS = {"columns": "name:330:1,status:70:0,date:140:1,type:150:1,size:90:1,c
 # Points in the window; `--still` gives a picture to read them from (it has two pixels a point).
 DETAILS, LARGE, TILES, MEDIUM = "436,106", "279,52", "596,52", "279,106"
 
+
+
+def old_disk(row):
+    """Opens the image in this row: the pointer turns into the old computer's, and back where the files end (slower there)."""
+    return {"folder": RETRO, "crop": "800:560:0:300", "settings": {"columns": "name:190:1,type:130:1,size:80:1,status:60:0,date:130:0,created:160:0"},
+            "script": f"""
+        move 355,360 0
+        wait 2
+        roll
+        wait 0.5
+        move 345,{row} 0.5
+        wait 0.2
+        double
+        slow 4
+        wait 0.4
+        slow 1
+        wait 0.8
+        move 355,330 0.5
+        wait 0.4
+        move 225,325 0.5
+        slow 4
+        move 150,322 0.4
+        wait 0.1
+        slow 1
+        wait 0.6
+        move 185,322 0.2
+        slow 4
+        move 260,308 0.4
+        slow 1
+        move 350,295 0.3
+        click
+        wait 1.0
+        move 20,170 0.7
+        wait 0.1
+        click
+        wait 0.6
+        move 355,360 0.6
+    """}
+
+
 FILMS = {
+    # Pointers of old computers over the files of their disks. (Close-ups, dot by dot.)
+    "amiga": old_disk(269),
+    "c64": old_disk(243),
     # Every file flies to its place in the new view. The thumbnails are loaded before it starts.
     "views": {"width": 900, "script": f"""
         move {LARGE} 0
@@ -312,7 +363,7 @@ FILMS = {
 }
 
 
-def challenger(work, name, script, settings, still=False):
+def challenger(work, name, script, settings, folder=TRIP, still=False):
     cfg, out = f"{work}/cfg", f"{work}/frames/{name}"
     for d in (cfg, out):
         shutil.rmtree(d, ignore_errors=True)
@@ -326,7 +377,7 @@ def challenger(work, name, script, settings, still=False):
         with open(f"{work}/{name}.film", "w") as f:
             f.write(script)
         env["CHALLENGER_FILM"] = f"{work}/{name}.film"
-    subprocess.run([APP, TRIP, "--screenshot", f"{out}/x.png"], env=env, check=True)
+    subprocess.run([APP, folder, "--screenshot", f"{out}/x.png"], env=env, check=True)
     return out
 
 
@@ -364,7 +415,9 @@ def main():
         for name, film in FILMS.items():
             if not names or name in names:
                 make_home()
-                frames = challenger(work, name, film["script"], film.get("settings", {}))
+                if film.get("folder") == RETRO:
+                    make_disks()
+                frames = challenger(work, name, film["script"], film.get("settings", {}), film.get("folder", TRIP))
                 gif(frames, f"{REPO}/docs/effect-{name}.gif", film.get("crop"), film.get("every", 1), film.get("width", 800))
     finally:
         unmount()

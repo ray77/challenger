@@ -8,7 +8,7 @@
 //! `slow n` (n times slower from here), `jobs n` (n made-up jobs in the progress window, 0 = done;
 //! it stays inside the window, since a picture of the window shows no other).
 
-use eframe::egui::{self, pos2, vec2, Color32, Event, Key, PointerButton, Pos2, Shape, Stroke};
+use eframe::egui::{self, pos2, vec2, Color32, Event, Key, PointerButton, Pos2, Rect};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
@@ -76,6 +76,8 @@ pub struct Film {
     rolling: bool,
     pictures: u32,
     pointer: Pos2,
+    /// Its picture (`Pointer::now`).
+    shape: Option<egui::TextureHandle>,
     /// Where the pointer came from in a `move`.
     from: Pos2,
     /// Files being dragged over the window.
@@ -118,6 +120,7 @@ impl Film {
             rolling: false,
             pictures: 0,
             pointer: pos2(-50.0, -50.0),
+            shape: None,
             from: pos2(-50.0, -50.0),
             files: vec![],
             grabbed: None,
@@ -206,9 +209,11 @@ impl Film {
     }
 
     /// At the end of a frame: paints the pointer, asks for the picture; ends the program after the last.
-    pub fn shoot(&mut self, ctx: &egui::Context) {
+    pub fn shoot(&mut self, ctx: &egui::Context, pointer: Option<image::RgbaImage>) {
         ctx.request_repaint();
-        pointer(&ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::new("film pointer"))), self.pointer);
+        if let Some(picture) = pointer {
+            self.paint_pointer(ctx, &picture);
+        }
         if self.steps.is_empty() {
             if let Some((send, thread)) = self.writer.take() {
                 drop(send);
@@ -221,21 +226,21 @@ impl Film {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
     }
-}
 
-/// macOS's arrow, black with a white edge.
-fn pointer(p: &egui::Painter, at: Pos2) {
-    let o = |x: f32, y: f32| at + vec2(x, y) * 1.2;
-    let notch = o(4.3, 10.6);
-    let outline = vec![o(0.0, 0.0), o(0.0, 14.3), o(3.2, 11.4), o(5.3, 16.2), o(7.5, 15.2), o(5.4, 10.5), o(9.9, 10.2)];
-    let parts = [
-        vec![outline[0], outline[1], notch],
-        vec![outline[0], notch, outline[6]],
-        vec![outline[2], outline[3], outline[4], outline[5]],
-    ];
-    p.add(Shape::closed_line(outline, Stroke::new(2.4_f32, Color32::WHITE)));
-    for part in parts {
-        p.add(Shape::convex_polygon(part, Color32::BLACK, Stroke::new(0.4_f32, Color32::BLACK)));
+    /// Dot on dot, so that the old computers' pixels stay sharp.
+    fn paint_pointer(&mut self, ctx: &egui::Context, picture: &image::RgbaImage) {
+        let (w, h) = picture.dimensions();
+        let dots = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], picture.as_raw());
+        match &mut self.shape {
+            Some(shape) => shape.set(dots, egui::TextureOptions::NEAREST),
+            None => self.shape = Some(ctx.load_texture("film pointer", dots, egui::TextureOptions::NEAREST)),
+        }
+        let Some(shape) = &self.shape else { return };
+        let scale = ctx.pixels_per_point();
+        let tip = (self.pointer * scale).round() / scale;
+        let layer = egui::LayerId::new(egui::Order::Debug, egui::Id::new("film pointer"));
+        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        ctx.layer_painter(layer).image(shape.id(), Rect::from_center_size(tip, vec2(w as f32, h as f32) / scale), whole, Color32::WHITE);
     }
 }
 

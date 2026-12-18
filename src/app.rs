@@ -5430,7 +5430,8 @@ impl ChallengerApp {
             self.pending.push(Action::Properties);
         }
         if let Some(film) = &mut self.film {
-            return film.shoot(ctx);
+            let pointer = crate::mac::with_current_window(|w| self.pointer.now(w)).flatten();
+            return film.shoot(ctx, pointer);
         }
         let shot_at: u32 = std::env::var("CHALLENGER_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         if self.frame >= shot_at && !self.shot_requested {

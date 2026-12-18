@@ -23,6 +23,8 @@ Change the view and every file flies to its new place:
 | ![Progress window with several jobs, folded and unfolded](docs/effect-progress.gif) | ![Details, preview and navigation pane sliding in and out](docs/effect-panes.gif) |
 | **The ribbon glides between its tabs and folds** | **Long names fade out softly, the extension stays** |
 | ![Ribbon changing tabs and folding](docs/effect-ribbon.gif) | ![A column made narrower and wider](docs/effect-names.gif) |
+| **Over the files of an Amiga floppy image the pointer turns into the Amiga's own** *(slowed down here)* | **Over those of a Commodore image into a glowing crosshair** |
+| ![The pointer turning into the Amiga's red arrow and back](docs/effect-amiga.gif) | ![The pointer turning into a crosshair and back](docs/effect-c64.gif) |
 
 With macOS's "Reduce motion" Challenger does without the motion, with "Reduce transparency" without the glass.
 
@@ -95,7 +97,7 @@ don't need this again.
   closes it. Browse, open, copy out and drag out files as from any drive. Drives are read-only at first
 - Commodore disk and tape images (`.d64`, `.g64`, `.x64`, `.d71`, `.d81`, `.d80`, `.d82`, `.d2m`, `.t64`), read-only, with
   [Sector64](https://github.com/gsargent70/Sector64): programs and files appear as `NAME.prg`, `NAME.seq` …, ready to copy out
-- Over the files of an Amiga floppy image the mouse pointer is the Amiga's own, over those of a Commodore image a crosshair
+- Over the files of an Amiga floppy image the mouse pointer turns into the Amiga's own, over those of a Commodore image into a crosshair
 - Write to Amiga floppies (`.adf`) and to images with FAT, NTFS or ext2/3/4: "Allow Writing …" in the drive's context
   menu opens the image again for writing. Then drop or paste files into it, create folders, rename and delete. Before
   that Challenger puts a backup of the image in its cache (the last 5 per image, "Show Backups"); each change is

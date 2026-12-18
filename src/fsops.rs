@@ -701,7 +701,9 @@ pub fn drives() -> Vec<Drive> {
     {
         let kinds = volumes::kinds();
         v.push(Drive { name: "Macintosh HD (/)".into(), path: PathBuf::from("/"), kind: volumes::Kind::Internal, space: None });
-        if let Ok(rd) = fs::read_dir("/Volumes") {
+        // The README's films (`film.rs`) show nothing of the Mac they are made on.
+        let filmed = std::env::var_os("CHALLENGER_FILM").is_some();
+        if let Some(rd) = fs::read_dir("/Volumes").ok().filter(|_| !filmed) {
             for e in rd.flatten() {
                 let p = e.path();
                 let real = fs::canonicalize(&p).unwrap_or(p.clone());

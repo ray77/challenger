@@ -293,6 +293,20 @@ mod tests {
         }
     }
 
+    /// The disk in the README's film (`scripts/readme-gifs.py`).
+    #[test]
+    #[ignore]
+    fn film_disk_c64() {
+        let Some(dir) = std::env::var_os("CHALLENGER_MAKE_IMAGES").map(std::path::PathBuf::from) else { return };
+        let mut disk = Disk::format("GAMES", "64");
+        let files = [("BOULDERS", 9000), ("HIGHSCORES", 300), ("LABYRINTH", 24_000), ("LOADER", 1800), ("MOON BASE", 31_000), ("RASTER BARS", 6100), ("SPRITES", 4000), ("TITLE TUNE", 5200)];
+        for (file, size) in files {
+            let kind = if file == "HIGHSCORES" { FileType::Seq } else { FileType::Prg };
+            disk.write_file(file, kind, &vec![7; size]).unwrap();
+        }
+        std::fs::write(dir.join("Games.d64"), disk.image_bytes()).unwrap();
+    }
+
     /// Nothing in a damaged image takes Challenger down.
     #[test]
     fn damaged() {

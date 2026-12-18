@@ -1690,6 +1690,22 @@ mod tests {
         fstool::fs::Filesystem::flush(&mut a, dev.as_mut()).unwrap();
     }
 
+    /// The disk in the README's film (`scripts/readme-gifs.py`).
+    #[test]
+    #[ignore]
+    fn film_disk_amiga() {
+        let Ok(dir) = std::env::var("CHALLENGER_MAKE_IMAGES") else { return };
+        let path = Path::new(&dir).join("Workbench.adf");
+        make_adf(&path);
+        let (mut b, _) = backend(&path, true);
+        for drawer in ["Demos", "Fonts", "Music", "Pictures", "Utilities"] {
+            b.mkdir(&format!("/{drawer}")).unwrap();
+        }
+        for (file, size) in [("Letter.txt", 900), ("Sine scroller", 21_000), ("Title.iff", 34_000)] {
+            b.upload(&mut pattern(size).as_slice(), size as u64, &format!("/{file}"), &mut |_| true).unwrap();
+        }
+    }
+
     fn make_ntfs(path: &Path) {
         blank(path, 16 << 20);
         let mut dev = fstool::block::open_image(path).unwrap();

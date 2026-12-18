@@ -132,6 +132,7 @@ impl ChallengerApp {
         };
         let pointer = &mut self.pointer;
         pointer.still = crate::mac::reduce_motion();
+        pointer.filmed = self.film.is_some();
         crate::mac::with_current_window(|w| pointer.frame(ctx, w, want));
     }
 
