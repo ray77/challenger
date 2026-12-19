@@ -49,8 +49,9 @@ fn test_folder() -> Option<PathBuf> {
     std::env::var_os("CHALLENGER_DESKTOP_DIR").map(PathBuf::from)
 }
 
-fn note(what: impl FnOnce() -> String) {
-    if test_folder().is_some() {
+/// Test aid: CHALLENGER_DRAG_LOG=1 prints what happens to real drags out of the window.
+pub fn note(what: impl FnOnce() -> String) {
+    if test_folder().is_some() || std::env::var_os("CHALLENGER_DRAG_LOG").is_some() {
         eprintln!("DESKTOP {}", what());
     }
 }
@@ -66,8 +67,8 @@ fn moves(same_volume: bool, option: bool, command: bool) -> bool {
     !option && (same_volume || command)
 }
 
-/// A drag of `paths` out of a window has started.
-pub fn begin(paths: &[PathBuf]) {
+/// A drag of `paths` out of a window has started (`copies`: they are never moved).
+pub fn begin(paths: &[PathBuf], copies: bool) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     RUN.store(0, Relaxed);
     DROPPED.store(0, Relaxed);
@@ -78,7 +79,7 @@ pub fn begin(paths: &[PathBuf]) {
         return;
     }
     let device = std::fs::metadata(&dir).ok().map(|m| std::os::unix::fs::MetadataExt::dev(&m));
-    SAME_VOLUME.store(paths.iter().take(20).all(|p| crate::fsops::device(p) == device), Relaxed);
+    SAME_VOLUME.store(!copies && paths.iter().take(20).all(|p| crate::fsops::device(p) == device), Relaxed);
     let run = LAST.fetch_add(1, Relaxed) + 1;
     RUN.store(run, Relaxed);
     std::thread::spawn(move || {
@@ -153,7 +154,7 @@ pub fn rehearse(frame: u32) -> Option<Vec<PathBuf>> {
     let (x, y) = at.split_once(',')?;
     let files: Vec<PathBuf> = files.split('|').map(PathBuf::from).collect();
     match frame {
-        40 => begin(&files),
+        40 => begin(&files, false),
         41..=159 => moved(NSPoint::new(x.parse().ok()?, main_screen_height() - y.parse::<f64>().ok()?)),
         160 => {
             let covered = COVER.with(|c| !c.borrow().windows.is_empty() && !c.borrow().through);

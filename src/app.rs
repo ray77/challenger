@@ -33,6 +33,7 @@ mod remote_ui;
 mod settings_ui;
 #[allow(dead_code)] // the lab uses all of it
 mod switch;
+mod take_out;
 mod unfold;
 mod update_ui;
 mod windows;
@@ -295,6 +296,7 @@ struct CompressDialog {
     focus: bool,
 }
 
+#[derive(Clone)]
 struct Clip {
     paths: Vec<PathBuf>,
     cut: bool,
@@ -309,8 +311,8 @@ enum DropDest {
     Dir(PathBuf),
     /// "Papierkorb" in the navigation pane.
     Trash,
-    /// The open server folder (upload).
-    Remote,
+    /// A folder of a connection: the open one, one in the list, a drive in the navigation pane (upload).
+    Remote(u32, String),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -574,6 +576,13 @@ pub struct ChallengerApp {
     /// Items being dragged out of the window; the folder is reloaded (or they go
     /// to the Trash) when the drag ends.
     drag_paths: Vec<PathBuf>,
+    /// Files dragged out of an image drive: where they come from (until the next drag).
+    drag_home: Option<take_out::Home>,
+    /// Test runs: the frame in which the button goes down for the next drag, and in which that started.
+    shot_press: u32,
+    shot_dragged: Option<u32>,
+    /// Items of image drives being put into files, for a drag or the clipboard.
+    taking_out: Vec<take_out::TakeOut>,
     /// The drag of our items ended with this operation (crate::mac::DRAG_*).
     drag_end: Option<usize>,
     /// Places where dragged files can be dropped (with the icon of what takes them, or
@@ -663,6 +672,8 @@ pub struct ChallengerApp {
     drive_path: Option<String>,
     /// "Schreiben erlauben" question (`image_ui`).
     write_ask: Option<image_ui::WriteAsk>,
+    /// To copy into a drive as soon as it is open again, to write (`put_into`).
+    put_when_open: Option<(u32, image_ui::Put)>,
     /// Images being probed / asking for a password (`image_ui`).
     mounting: Vec<image_ui::Mounting>,
     image_pw: Option<image_ui::ImagePassword>,
@@ -751,6 +762,10 @@ impl ChallengerApp {
             long_press_target: None,
             drag_this_press: false,
             drag_paths: vec![],
+            drag_home: None,
+            shot_press: 40,
+            shot_dragged: None,
+            taking_out: vec![],
             drag_end: None,
             drop_zones: vec![],
             drag_fx: drag::Drag::default(),
@@ -825,6 +840,7 @@ impl ChallengerApp {
             drive_to_show: None,
             drive_path: None,
             write_ask: None,
+            put_when_open: None,
             mounting: vec![],
             image_pw: None,
             device_picker: None,
@@ -1052,8 +1068,18 @@ impl ChallengerApp {
         if srcs.is_empty() || srcs.iter().any(|s| crate::remote::is_virtual(s)) {
             return None;
         }
+        let out = srcs.iter().any(|s| take_out::taken_out(s));
         match dest {
-            DropDest::Remote => Some(DropOp::Upload),
+            DropDest::Remote(conn, dir) => match self.home_of(srcs) {
+                // On the same drive: moved, but not to where it is or into itself.
+                Some(home) if home.conn == *conn => {
+                    let inside = |i: &str| dir.strip_prefix(i).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+                    (home.dir != *dir && !home.items.iter().any(|i| inside(&i.path))).then_some(DropOp::Move)
+                }
+                _ => Some(DropOp::Upload),
+            },
+            DropDest::Trash if out => None,
+            DropDest::Dir(_) if out => Some(DropOp::Copy),
             DropDest::Trash => {
                 let trash = fsops::trash_dir();
                 (!srcs.iter().any(|s| trash.as_ref().is_some_and(|t| s.starts_with(t)))).then_some(DropOp::Trash)
@@ -1089,7 +1115,8 @@ impl ChallengerApp {
             };
             (i.pointer.primary_down(), moved)
         });
-        if !down || moved <= 6.0 || crate::remote::is_virtual(&path) || self.tab().loc.path().is_none() {
+        let from_image = crate::remote::is_virtual(&path);
+        if !down || moved <= 6.0 || if from_image { !self.drags_out() } else { self.tab().loc.path().is_none() } {
             return;
         }
         self.drag_this_press = true;
@@ -1107,7 +1134,10 @@ impl ChallengerApp {
             let first = paths.remove(i);
             paths.insert(0, first);
         }
-        if crate::mac::start_drag(&paths) {
+        crate::desktop_drop::note(|| format!("pulled at {path:?}"));
+        if from_image {
+            self.take_out(paths, take_out::Why::Drag);
+        } else if self.start_drag(&paths, false) {
             self.drag_origin = self.press_icon.map(|r| r.center());
             self.drag_set = paths.iter().cloned().collect();
             self.drag_paths = paths;
@@ -1140,11 +1170,11 @@ impl ChallengerApp {
         // Below the items: the open folder itself.
         match &self.tab().loc {
             Loc::Dir(d) => self.drop_zones.push((central, Rect::NOTHING, DropDest::Dir(d.clone()))),
-            Loc::Remote { .. } if !self.read_only_here() => self.drop_zones.push((central, Rect::NOTHING, DropDest::Remote)),
+            Loc::Remote { conn, path, .. } if self.takes_files(*conn) => self.drop_zones.push((central, Rect::NOTHING, DropDest::Remote(*conn, path.clone()))),
             _ => {}
         }
         let filmed = self.film.as_ref().and_then(|f| f.drags_at());
-        let pos = filmed.or_else(|| self.shot_drop().map(|(p, _)| p)).or_else(|| crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y)));
+        let pos = filmed.or_else(|| self.shot_drop().map(|(p, _)| p)).or_else(|| self.shot_drag().map(|[_, to]| to)).or_else(|| crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y)));
         let zone = pos.and_then(|p| {
             self.drop_zones
                 .iter()
@@ -1175,7 +1205,7 @@ impl ChallengerApp {
             return Some(Over::Drop { at, land });
         }
         if let (Some((r, _, dest)), Some(_)) = (&zone, op) {
-            if *dest == DropDest::Remote {
+            if *r == central && matches!(dest, DropDest::Remote(..)) {
                 self.paint_upload_hint(ctx, central);
             } else {
                 let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_target")));
@@ -1183,6 +1213,9 @@ impl ChallengerApp {
                 p.rect_filled(r, CornerRadius::same(5), ACCENT.gamma_multiply(0.16));
                 p.rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
             }
+        }
+        if zone.is_none() && pos.is_some_and(|p| central.contains(p)) {
+            self.paint_read_only_hint(ctx, central);
         }
         // Keep following the pointer (AppKit only reports drag movements now and then).
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
@@ -1264,12 +1297,38 @@ impl ChallengerApp {
         (v.len() == 2).then(|| (pos2(v[0], v[1]), files.split('|').map(PathBuf::from).collect()))
     }
 
+    /// Test aid CHALLENGER_SHOT_DRAG="x,y;x2,y2": drags the item at x,y (from frame 40) and, once
+    /// the drag has started, drops it on x2,y2 in this window; then again, until the picture is taken.
+    fn shot_drag(&self) -> Option<[egui::Pos2; 2]> {
+        self.screenshot.as_ref()?;
+        let spec = std::env::var("CHALLENGER_SHOT_DRAG").ok()?;
+        let v: Vec<f32> = spec.split([',', ';']).filter_map(|p| p.trim().parse().ok()).collect();
+        (v.len() == 4).then(|| [pos2(v[0], v[1]), pos2(v[2], v[3])])
+    }
+
+    /// Starts the drag of `files` out of the window. Test runs only note it: the real one follows
+    /// the user's mouse, and would drop the files wherever that is.
+    fn start_drag(&mut self, files: &[PathBuf], copies: bool) -> bool {
+        if self.screenshot.is_some() {
+            eprintln!("DRAG copies={copies}: {files:?}");
+            self.shot_dragged = Some(self.frame);
+            return true;
+        }
+        crate::mac::start_drag(files, copies)
+    }
+
     fn perform_drop(&mut self, srcs: Vec<PathBuf>, dest: DropDest, op: DropOp) {
         if self.screenshot.is_some() {
             eprintln!("DROP {op:?} -> {dest:?}: {srcs:?}");
         }
         match (dest, op) {
-            (DropDest::Remote, _) => self.upload_dropped(srcs),
+            (DropDest::Remote(conn, dir), DropOp::Move) => {
+                let Some(items) = self.home_of(&srcs).map(|h| h.items.clone()) else { return };
+                self.put_into(conn, dir, Clip { paths: vec![], cut: true, remote: Some((conn, items)) });
+            }
+            (DropDest::Remote(conn, dir), _) => {
+                self.put_into(conn, dir, Clip { paths: srcs, cut: false, remote: None });
+            }
             (_, DropOp::Trash) => {
                 let d = trash_paths(&srcs);
                 self.tree_cache.clear();
@@ -1287,12 +1346,13 @@ impl ChallengerApp {
         let Some(op) = self.drag_end.take() else { return };
         self.drag_set.clear();
         let paths = std::mem::take(&mut self.drag_paths);
+        let out = paths.iter().any(|p| take_out::taken_out(p));
         // Dropped on the desktop: Challenger's own copy, not Finder's.
         if let Some((desktop, cut)) = crate::desktop_drop::take() {
-            self.start_job(paths, desktop, if cut { JobKind::Move } else { JobKind::Copy });
+            self.start_job(paths, desktop, if cut && !out { JobKind::Move } else { JobKind::Copy });
             return;
         }
-        if op == crate::mac::DRAG_NONE {
+        if op == crate::mac::DRAG_NONE || out {
             return;
         }
         // Dropped on the Trash in the Dock: moved there unless the Dock already did.
@@ -1395,8 +1455,9 @@ impl ChallengerApp {
     }
 
     fn handle(&mut self, act: Action) {
-        // Image drives are read-only (shortcuts and menus land here too).
-        if matches!(act, Action::NewFolder | Action::NewTextFile | Action::Rename | Action::Delete(_) | Action::Paste | Action::Cut) && self.read_only_here() {
+        // Image drives are read-only at first (shortcuts and menus land here too; `put_into`
+        // asks whether to allow writing when something is pasted).
+        if matches!(act, Action::NewFolder | Action::NewTextFile | Action::Rename | Action::Delete(_) | Action::Cut) && self.read_only_here() {
             return;
         }
         match act {
@@ -1502,7 +1563,8 @@ impl ChallengerApp {
             Action::Cut | Action::Copy => {
                 if let Some(c) = self.make_clip(matches!(act, Action::Cut)) {
                     // Files on the Mac also go on the system clipboard: Finder (and
-                    // the Desktop) can paste them. Server items stay inside Challenger.
+                    // the Desktop) can paste them. Server items stay inside Challenger, those of
+                    // an image drive follow as files (`take_outs`).
                     self.clip_change = Some(if c.remote.is_none() {
                         crate::mac::pasteboard_write_files(&c.paths)
                     } else {
@@ -1510,7 +1572,11 @@ impl ChallengerApp {
                     });
                     self.pb_files.0 -= std::time::Duration::from_secs(10);
                     *windows::CUT.lock().unwrap() = self.clip_change.filter(|_| c.cut && c.remote.is_none()).map(|n| (n, c.paths.clone()));
+                    let out = (c.remote.is_some() && !c.cut).then(|| c.paths.clone());
                     self.clip = Some(c);
+                    if let (Some(paths), Some(n)) = (out, self.clip_change) {
+                        self.take_out(paths, take_out::Why::Copy(n));
+                    }
                 }
             }
             Action::Paste => {
@@ -1898,7 +1964,8 @@ impl ChallengerApp {
 
     fn keyboard(&mut self, ctx: &egui::Context) {
         let typing = ctx.wants_keyboard_input();
-        let dialog = self.confirm.is_some() || self.error.is_some() || self.props.is_some() || self.extract_pw.is_some() || self.show_settings || self.asks_to_open();
+        let image_asks = self.write_ask.is_some() || self.image_pw.is_some() || self.device_picker.is_some();
+        let dialog = self.confirm.is_some() || self.error.is_some() || self.props.is_some() || self.admin_ask.is_some() || image_asks || self.extract_pw.is_some() || self.show_settings || self.asks_to_open();
         let mut acts = vec![];
         let mut toggle_ribbon = false;
         let mut close = false;
@@ -2201,7 +2268,7 @@ impl ChallengerApp {
         // Image drives are read-only.
         let writable = local || (remote && !self.read_only_here());
         let has_sel = !self.tab().selected.is_empty();
-        let can_paste = writable && self.can_paste();
+        let can_paste = self.can_put_here() && self.can_paste();
         let pin_target = self.selected_paths().into_iter().find(|p| p.is_dir()).or_else(|| self.tab().loc.path().map(|p| p.to_path_buf()));
         ribbon_group(ui, t("Zwischenablage"), |ui| {
             let pinned = pin_target.as_ref().map(|p| self.pinned.contains(p)).unwrap_or(false);
@@ -3076,9 +3143,13 @@ impl ChallengerApp {
         }
         if self.dnd_hover {
             let e = &self.tabs[self.active].entries[vis[k]];
-            if e.is_dir && !crate::remote::is_virtual(&e.path) && !is_package(&e.path) {
-                let p = e.path.clone();
-                self.drop_zone(ui, resp.rect, icon, DropDest::Dir(p));
+            let folder = match crate::remote::split_vpath(&e.path) {
+                _ if !e.is_dir => None,
+                Some((conn, p)) => self.takes_files(conn).then_some(DropDest::Remote(conn, p)),
+                None => (!is_package(&e.path)).then(|| DropDest::Dir(e.path.clone())),
+            };
+            if let Some(dest) = folder {
+                self.drop_zone(ui, resp.rect, icon, dest);
             }
         }
         // Away while it is dragged.
@@ -3244,7 +3315,7 @@ impl ChallengerApp {
             self.commit_rename();
         }
         let read_only = self.read_only_here();
-        let can_paste = !read_only && self.can_paste();
+        let can_paste = self.can_put_here() && self.can_paste();
         let remote = self.remote_here().is_some();
         resp.context_menu(|ui| {
             ui.set_min_width(220.0);
@@ -4092,8 +4163,12 @@ impl ChallengerApp {
             for (k, (name, p, space, kind, image)) in drives.iter().enumerate() {
                 let r = Rect::from_min_size(area.min + vec2(16.0 + (k % per_row) as f32 * (tile.x + 8.0), (k / per_row) as f32 * (tile.y + 6.0)), tile);
                 let resp = ui.interact(r, ui.id().with(("drv", k)), Sense::click());
-                if image.is_none() {
-                    self.drop_zone(ui, r, Rect::from_center_size(pos2(r.min.x + 30.0, r.center().y), vec2(40.0, 40.0)), DropDest::Dir(p.clone()));
+                let dest = match image {
+                    None => Some(DropDest::Dir(p.clone())),
+                    Some(d) => self.takes_files(d.id).then(|| DropDest::Remote(d.id, "/".into())),
+                };
+                if let Some(dest) = dest {
+                    self.drop_zone(ui, r, Rect::from_center_size(pos2(r.min.x + 30.0, r.center().y), vec2(40.0, 40.0)), dest);
                 }
                 if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(6), c_hover());
@@ -5997,6 +6072,27 @@ impl ChallengerApp {
                 raw.dropped_files = files.iter().map(|p| egui::DroppedFile { path: Some(p.clone()), ..Default::default() }).collect();
             }
         }
+        if let Some([from, to]) = self.shot_drag() {
+            let at = self.shot_dragged.map(|f| self.frame - f);
+            let near = from + vec2(9.0, 0.0);
+            match (self.frame as i64 - self.shot_press as i64, at) {
+                (-2 | -1, _) => raw.events.push(egui::Event::PointerMoved(from)),
+                (0, _) => raw.events.push(egui::Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }),
+                (1.., None) => raw.events.push(egui::Event::PointerMoved(near)),
+                (_, Some(1..40)) => {
+                    raw.events.push(egui::Event::PointerMoved(to));
+                    raw.hovered_files = self.drag_paths.iter().map(|p| egui::HoveredFile { path: Some(p.clone()), ..Default::default() }).collect();
+                }
+                (_, Some(40)) => {
+                    raw.hovered_files.clear();
+                    raw.dropped_files = self.drag_paths.iter().map(|p| egui::DroppedFile { path: Some(p.clone()), ..Default::default() }).collect();
+                    raw.events.push(egui::Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+                    self.drag_end = Some(crate::mac::DRAG_MOVE);
+                }
+                (_, Some(70)) => (self.shot_press, self.shot_dragged) = (self.frame + 5, None),
+                _ => {}
+            }
+        }
         // CHALLENGER_SHOT_TYPE: text typed at frame 40.
         if self.frame == 40 {
             if let Ok(txt) = std::env::var("CHALLENGER_SHOT_TYPE") {
@@ -6195,7 +6291,11 @@ impl ChallengerApp {
 
         // Only when it changes: setting the title every frame makes macOS redraw
         // the window again and again (needless CPU load while idle).
-        let title = format!("{} – Challenger", self.tab().loc.title());
+        let mut title = format!("{} – Challenger", self.tab().loc.title());
+        // Test aid: tells a test version from the installed one.
+        if let Ok(label) = std::env::var("CHALLENGER_LABEL") {
+            title = format!("{title} {label}");
+        }
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
@@ -6234,6 +6334,7 @@ impl ChallengerApp {
             .rect;
         self.files_rect = central;
         self.maybe_start_drag(ctx);
+        self.take_outs(ctx);
         // The window our drag came from watches for the right mouse button (it calls the drag off).
         if crate::mac::drag_active() && !self.drag_paths.is_empty() {
             crate::mac::watch_drag();

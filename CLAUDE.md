@@ -189,7 +189,11 @@ Every release goes to GitHub **and** to the update server (installed copies only
   write to copies of the user's images.
 - `src/remote/c64.rs` – Commodore disk and tape images (D64, G64, D71, D81, T64 …) with Sector64, a git dependency (tag in
   `Cargo.toml`; not on crates.io). `image::probe` hands them over by their extension, `Disk` holds them in memory, the volume's
-  kind begins with "Commodore " (`is_kind`). Read-only, though Sector64 could write. Sample images:
+  kind begins with "Commodore " (`is_kind`). Read-only at first like the others; D64 / X64 / D71 / D81 / D80 / D82 / D2M can be
+  opened to write (`writable_kind`; Sector64 cannot write G64, tapes stay read-only). `C64Backend::change` is the only way to the
+  file: read it again, change it in memory, check it (`faults`: no new block used twice or marked free), then write the blocks
+  that differ; so no lock and no shared thread, several windows may have the image open. Names: `cbm_name` (16 characters,
+  capitals), extension = type (`import`), `stored_as` tells the transfer which name a file got. Sample images:
   `CHALLENGER_MAKE_IMAGES=<dir> cargo test -- --ignored make_c64_images`. Update: change the tag, `python3 scripts/licenses.py`, `cargo test`.
 - `src/remote/device.rs` – drives macOS did not mount: `unmounted` (diskutil `-plist`, read with `imageinfo::plist`),
   `open` (the node directly if the user may read it, else `/usr/libexec/authopen -stdoutpipe`, descriptor via
@@ -198,6 +202,12 @@ Every release goes to GitHub **and** to the update server (installed copies only
   picker, drives in the navigation pane and on "Dieser Rechner", eject; "Schreiben erlauben …" (question with backup
   checkbox, `WriteAsk`) and "Schreibschutz einschalten" eject the image's drives and open it again
   (`reopen_image`, refused while transfers run) at the same folder (`drive_path`); "Sicherungskopien anzeigen".
+  What is dropped or pasted on an image that is only read asks the same question first (`remote_ui::put_into` →
+  `ask_write_for`, `Put`) and goes in when the drive is open again (`put_when_open`); never refuse silently.
+- `src/app/take_out.rs` – items of an image drive as files in `~/Library/Caches/Challenger/out/<pid>-<n>` (kept a day): for a drag
+  out of the window (starts when they are there and the button is still held) and after "Kopieren", so Finder, other programs and
+  other windows can paste them. `taken_out` files are always copied, never moved or trashed; dropped on another folder of
+  the same drive the items are moved there (`drag_home`). At most 256 MB, image drives only (not servers).
 - fstool updates: read its CHANGELOG for "breaking" since the version in `Cargo.lock`, `cargo update -p fstool`, `python3 scripts/licenses.py`,
   `cargo test` (plus `cargo test -- --ignored attached_device`), compare the release binary size (with fstool 0.6.1:
   19.9 MB, 13.8 MB without). New formats come with the update (feature groups `filesystems`, `containers`, `codecs`).
@@ -319,7 +329,10 @@ Every release goes to GitHub **and** to the update server (installed copies only
   "Challenger beenden" (`mac::quit` queues terminate:, called inside a frame winit would panic and abort; only with
   `--screenshot`, an idle window draws no frames; `on_exit` runs),
   `CHALLENGER_SHOT_DROP="x,y;/path/a|/path/b"` drags the files over x,y from frame 40 and drops them at frame 100 (prints `DROP …`).
-  A real drag out of the window cannot be simulated (AppKit follows the real mouse).
+  `CHALLENGER_SHOT_DRAG="x,y;x2,y2"` drags the item at x,y and drops it on x2,y2 in the window, again and again (prints `DRAG …`, `DROP …`). Test runs
+  never start a real AppKit drag: it follows the user's mouse and would drop the files wherever that is.
+  For the user to try: `open -n --env CHALLENGER_LABEL=TEST --env CHALLENGER_DRAG_LOG=1 --stderr <file> dist/Challenger.app` puts TEST into
+  the window titles (the installed Challenger usually runs too and looks the same) and logs real drags.
   `CHALLENGER_DESKTOP=1` turns the desktop double-click on for one run without
   touching the setting; `CHALLENGER_SHOT_SYSINT=desktop` shows the dialog with it on.
   `CHALLENGER_DOCKMENU=n[@secs]` prints the Dock menu to stderr and picks item n
@@ -329,7 +342,8 @@ Every release goes to GitHub **and** to the update server (installed copies only
   `CHALLENGER_WINDOW_LOG=0,1,30` prints the window state (visible, minimized, alpha) at those frames.
 - Servers: `CHALLENGER_SERVER_TEST=sftp://user@127.0.0.1:port` + `CHALLENGER_SERVER_TEST_PASS` opens the manager
   filled in; `CHALLENGER_SERVER_TEST_CONNECT=1` connects (trusts the key only for 127.0.0.1; `=ask` shows the question);
-  `CHALLENGER_SERVER_TEST_DO="newfolder;rename:X;upload:/path;select:name;copy;download:/dir;delete;open:name"` runs steps.
+  `CHALLENGER_SERVER_TEST_DO="newfolder;rename:X;upload:/path;select:name;copy;download:/dir;delete;open:name"` runs steps
+  (`download` = "Einfügen" there; `drive:Name.adf` = go to that image drive, `allow` = yes to "Schreiben erlauben"). With `copy` / `cut` always set `CHALLENGER_PASTEBOARD=name`: a clipboard of its own instead of the user's.
   `CHALLENGER_SERVER_TEST_KEY=auto|<file>` logs in with an SSH key (`_PASS` = passphrase); `CHALLENGER_SERVER_TEST_PICK=1`
   opens the key file panel after 2 s (blocks). `CHALLENGER_SSH_DIR` replaces ~/.ssh – with `SSH_AUTH_SOCK` pointing to
   the test agent, tests never touch the user's own keys or agent.

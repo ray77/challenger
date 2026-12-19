@@ -72,6 +72,11 @@ pub trait Backend: Send {
     fn remove_dir(&mut self, path: &str) -> Result<()>;
     fn download(&mut self, remote: &str, out: &mut dyn Write, progress: Progress) -> Result<()>;
     fn upload(&mut self, input: &mut dyn Read, size: u64, remote: &str, progress: Progress) -> Result<()>;
+    /// The path the last uploaded file got, if not the one asked for (disks with rules of their
+    /// own for names).
+    fn stored_as(&mut self) -> Option<String> {
+        None
+    }
     /// Cheap check that the connection still works.
     fn alive(&mut self) -> bool;
     /// Bytes in all and free, where known (image volumes).

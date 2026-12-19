@@ -1725,7 +1725,13 @@ pub const DRAG_GENERIC: usize = 4;
 pub const DRAG_MOVE: usize = 16;
 pub const DRAG_DELETE: usize = 32;
 
+/// The clipboard. Test aid: CHALLENGER_PASTEBOARD=name uses one of its own, so tests leave the
+/// user's alone.
 fn general_pasteboard() -> Retained<AnyObject> {
+    if let Ok(name) = std::env::var("CHALLENGER_PASTEBOARD") {
+        // SAFETY: class method with a string.
+        return unsafe { msg_send_id![class!(NSPasteboard), pasteboardWithName: &*NSString::from_str(&name)] };
+    }
     // SAFETY: class method without arguments.
     unsafe { msg_send_id![class!(NSPasteboard), generalPasteboard] }
 }
@@ -1905,6 +1911,8 @@ static DRAG_FROM: AtomicU32 = AtomicU32::new(0);
 static DRAG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DRAG_ENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static DROP_OP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DRAG_COPY);
+/// The files dragged are copies of what is in an image: whoever takes them only copies.
+static DRAG_COPIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DRAG_SOURCE: std::sync::atomic::AtomicPtr<AnyObject> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 declare_class!(
@@ -1926,6 +1934,9 @@ declare_class!(
         fn op_mask(&self, _session: &AnyObject, context: isize) -> usize {
             if drag_cancelled() {
                 DRAG_NONE
+            } else if DRAG_COPIES.load(Ordering::Relaxed) {
+                // Inside the window also "move": to another folder of the same image.
+                if context == 1 { DRAG_COPY | DRAG_MOVE | DRAG_GENERIC } else { DRAG_COPY | DRAG_GENERIC }
             } else if context == 1 {
                 DRAG_COPY | DRAG_MOVE | DRAG_GENERIC
             } else {
@@ -1941,6 +1952,7 @@ declare_class!(
 
         #[method(draggingSession:endedAtPoint:operation:)]
         fn ended(&self, _session: &AnyObject, _at: NSPoint, op: usize) {
+            crate::desktop_drop::note(|| format!("drag ended, operation {op}"));
             crate::desktop_drop::end();
             DRAG_SESSION.with(|s| s.borrow_mut().take());
             DRAG_CANCELLED.store(false, Ordering::Relaxed);
@@ -2172,10 +2184,18 @@ pub fn install_drop_updates() {
     });
 }
 
+/// The left mouse button is down right now (egui only knows what the last frame was told).
+pub fn left_button_down() -> bool {
+    // SAFETY: class getter.
+    let buttons: usize = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+    buttons & 1 != 0
+}
+
 /// Starts dragging the files out of the window (Finder, Desktop, other
 /// programs, Dock, Trash – or a folder in this window). Call while the mouse
-/// button is held. False if it could not start.
-pub fn start_drag(paths: &[PathBuf]) -> bool {
+/// button is held. `copies`: they may only be copied (files taken out of an image). False if it
+/// could not start.
+pub fn start_drag(paths: &[PathBuf], copies: bool) -> bool {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSArray, NSProcessInfo, NSURL};
     if paths.is_empty() || drag_active() {
@@ -2183,6 +2203,7 @@ pub fn start_drag(paths: &[PathBuf]) -> bool {
     }
     // Before AppKit asks what this drag may do.
     DRAG_CANCELLED.store(false, Ordering::Relaxed);
+    DRAG_COPIES.store(copies, Ordering::Relaxed);
     let Some(mtm) = MainThreadMarker::new() else { return false };
     let source = {
         let p = DRAG_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
@@ -2259,8 +2280,9 @@ pub fn start_drag(paths: &[PathBuf]) -> bool {
     if started {
         DRAG_FROM.store(CURRENT.load(Ordering::Relaxed), Ordering::Relaxed);
         DRAG_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-        crate::desktop_drop::begin(paths);
+        crate::desktop_drop::begin(paths, copies);
     }
+    crate::desktop_drop::note(|| format!("drag of {paths:?}, started: {started}"));
     started
 }
 

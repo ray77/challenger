@@ -249,13 +249,13 @@ fn live_worker_and_transfers() {
     // Download it again and compare.
     let down = scratch("down");
     let item = transfer::RemoteItem { path: join(&dest, "Ordner"), is_dir: true, is_link: false, size: 0 };
-    let j = transfer::start(7, Source::server(s.clone(), pw(), o.clone()), transfer::Kind::Download { items: vec![item.clone()], dest: down.clone(), cut: false, open_after: false });
+    let j = transfer::start(7, Source::server(s.clone(), pw(), o.clone()), transfer::Kind::Download { items: vec![item.clone()], dest: down.clone(), cut: false, open_after: false, limit: None });
     let p = wait(&j);
     assert_eq!(p.error, None);
     assert_eq!(std::fs::read(down.join("Ordner/tief/zwei.bin")).unwrap(), pattern(70_000));
     assert_eq!(std::fs::read(down.join("Ordner/eins.txt")).unwrap(), b"eins");
     // Second download of the same folder: "Ordner - Kopie".
-    let p = wait(&transfer::start(7, Source::server(s.clone(), pw(), o.clone()), transfer::Kind::Download { items: vec![item], dest: down.clone(), cut: true, open_after: false }));
+    let p = wait(&transfer::start(7, Source::server(s.clone(), pw(), o.clone()), transfer::Kind::Download { items: vec![item], dest: down.clone(), cut: true, open_after: false, limit: None }));
     assert_eq!(p.error, None);
     assert!(down.join("Ordner - Kopie/tief/zwei.bin").exists());
     // cut = true: the server copy is gone.

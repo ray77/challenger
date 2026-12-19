@@ -94,15 +94,19 @@ don't need this again.
 - Open disk images macOS cannot mount – `.img`, `.qcow2`, `.vmdk`, `.vhdx`, `.vhd`, LUKS-encrypted images and more – with
   ext4, btrfs, XFS, NTFS, exFAT, FAT, HFS+, APFS, ISO 9660, UDF, SquashFS and other filesystems: double-click (or
   "Open in Challenger") shows each readable partition as a drive under "Servers, Images and USB", like a mounted DMG; eject
-  closes it. Browse, open, copy out and drag out files as from any drive. Drives are read-only at first
-- Commodore disk and tape images (`.d64`, `.g64`, `.x64`, `.d71`, `.d81`, `.d80`, `.d82`, `.d2m`, `.t64`), read-only, with
-  [Sector64](https://github.com/gsargent70/Sector64): programs and files appear as `NAME.prg`, `NAME.seq` …, ready to copy out
+  closes it. Browse and open files, drag them out to a folder, Finder or the Desktop (up to 256 MB at once), or copy
+  them and paste them anywhere, also in Finder or another image. Drives are read-only at first
+- Commodore disk and tape images (`.d64`, `.g64`, `.x64`, `.d71`, `.d81`, `.d80`, `.d82`, `.d2m`, `.t64`) with
+  [Sector64](https://github.com/gsargent70/Sector64): programs and files appear as `NAME.prg`, `NAME.seq` …; disks can be
+  written too (see below), `.g64` and tapes are read-only. Files copied in get a Commodore name (16 characters, capitals);
+  `.prg`, `.seq` and `.usr` set the file type, relative files (`.rel`) cannot be copied back
 - Over the files of an Amiga floppy image the mouse pointer turns into the Amiga's own, over those of a Commodore image into a crosshair
-- Write to Amiga floppies (`.adf`) and to images with FAT, NTFS or ext2/3/4: "Allow Writing …" in the drive's context
-  menu opens the image again for writing. Then drop or paste files into it, create folders, rename and delete. Before
-  that Challenger puts a backup of the image in its cache (the last 5 per image, "Show Backups"); each change is
-  written to the image right away, and small images are checked after every change (FAT, ext). The image must not be
-  open in another program (e.g. an emulator) meanwhile
+- Write to Amiga floppies (`.adf`), Commodore disks and images with FAT, NTFS or ext2/3/4: drop or paste files into the
+  image and Challenger asks to allow writing, then copies them ("Allow Writing …" in the drive's context menu does the same
+  beforehand). You can also create folders, rename and delete. Before the first change Challenger puts a backup of the
+  image in its cache (the last 5 per image, "Show Backups"); each change is written to the image right away, and small
+  images are checked after every change (Commodore, FAT, ext). The image must not be open in another program (e.g. an
+  emulator) meanwhile
 - Read drives macOS leaves unmounted, e.g. an ext4 USB disk from Linux: "Read drive with Challenger …" under "This
   Computer" lists them; macOS asks for an administrator password (Apple's `authopen`), Challenger never runs as root
 

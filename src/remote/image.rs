@@ -49,7 +49,7 @@ pub const EXTENSIONS: &[&str] = &[
 pub const WRITABLE: &[&str] = &["affs", "fat12", "fat16", "fat32", "ntfs", "ext2", "ext3", "ext4"];
 
 pub fn writable_kind(kind: &str) -> bool {
-    WRITABLE.contains(&kind)
+    WRITABLE.contains(&kind) || c64::writable_kind(kind)
 }
 
 /// Volumes up to this size are checked after every write (`Writer::check`).
@@ -500,6 +500,16 @@ fn backup_into(dir: &Path, image: &Path) -> std::io::Result<PathBuf> {
 
 /// `probe` for writing: an image file without encryption.
 pub fn probe_writable(path: &Path) -> std::result::Result<(Disk, Vec<Volume>), OpenError> {
+    if path.file_name().is_some_and(|n| is_commodore(&n.to_string_lossy())) {
+        let disk = Disk::load(path)?;
+        let volume = c64::volume(&disk.bytes()?)?;
+        if !c64::writable_kind(&volume.kind) {
+            return Err(OpenError::Failed(tf("{} kann Challenger nur lesen.", &[&volume.kind])));
+        }
+        // `c64.rs` writes the file itself; may it?
+        std::fs::OpenOptions::new().write(true).open(path).map_err(|e| OpenError::Failed(e.to_string()))?;
+        return Ok((Disk { writable: true, ..disk }, vec![volume]));
+    }
     let disk = Disk::open_writable(path)?;
     let vols = catch_unwind(AssertUnwindSafe(|| volumes(&disk))).unwrap_or_else(|_| Err(OpenError::Failed(damaged())))?;
     Ok((disk, vols))
@@ -813,12 +823,12 @@ static WRITING: AtomicUsize = AtomicUsize::new(0);
 static CLOSING: AtomicBool = AtomicBool::new(false);
 
 /// A change being written (`finish_writes` waits for it).
-struct Writing;
+pub(super) struct Writing;
 
 impl Writing {
     /// `None` once Challenger quits. Counted before the check, so
     /// `finish_writes` either waits for this change or it does not start.
-    fn start() -> Option<Writing> {
+    pub(super) fn start() -> Option<Writing> {
         WRITING.fetch_add(1, Ordering::SeqCst);
         if CLOSING.load(Ordering::SeqCst) {
             WRITING.fetch_sub(1, Ordering::SeqCst);

@@ -161,7 +161,7 @@ impl ChallengerApp {
     }
 
     /// Server items for `paths` (virtual paths of the active tab).
-    fn remote_items(&self, paths: &[PathBuf]) -> Vec<RemoteItem> {
+    pub(super) fn remote_items(&self, paths: &[PathBuf]) -> Vec<RemoteItem> {
         let tab = self.tab();
         paths
             .iter()
@@ -235,6 +235,10 @@ impl ChallengerApp {
 
     fn on_connected(&mut self, id: u32, home: String) {
         let Some((drive, server)) = self.conn(id).map(|c| (c.is_drive(), c.server().cloned())) else { return };
+        // Opened again to write: now what was dropped or pasted goes in.
+        if let Some((_, put)) = self.put_when_open.take_if(|(i, _)| *i == id) {
+            self.put_into(id, put.dir, put.clip);
+        }
         // A drive opens in the tab only if it was asked for (an image with
         // several partitions shows the first one).
         if drive && self.drive_to_show.take_if(|d| *d == id).is_none() {
@@ -266,6 +270,7 @@ impl ChallengerApp {
     fn on_connect_failed(&mut self, id: u32, e: RemoteError) {
         let title = self.conn(id).map(|c| c.title()).unwrap_or_default();
         let drive = self.conn(id).is_some_and(|c| c.is_drive());
+        self.put_when_open.take_if(|(i, _)| *i == id);
         self.conns.retain(|c| c.id != id);
         if let Some(m) = self.server_mgr.as_mut().filter(|m| m.connecting == Some(id)) {
             m.connecting = None;
@@ -380,7 +385,7 @@ impl ChallengerApp {
             return true;
         }
         let item = RemoteItem { path: rpath, is_dir: false, is_link: e.link == fsops::Link::Symlink, size: e.size };
-        self.start_transfer(conn, TransferKind::Download { items: vec![item], dest, cut: false, open_after: true });
+        self.start_transfer(conn, TransferKind::Download { items: vec![item], dest, cut: false, open_after: true, limit: None });
         true
     }
 
@@ -402,7 +407,7 @@ impl ChallengerApp {
                 self.error = Some(tf("\"{}\" konnte nicht geöffnet werden: {}", &[&dest.display(), &err]));
                 return;
             }
-            self.start_transfer(conn, TransferKind::Download { items, dest, cut: false, open_after: true });
+            self.start_transfer(conn, TransferKind::Download { items, dest, cut: false, open_after: true, limit: None });
         }
     }
 
@@ -411,7 +416,7 @@ impl ChallengerApp {
         let Some((conn, _)) = self.remote_here() else { return };
         let items = self.remote_items(&self.selected_paths());
         if !items.is_empty() {
-            self.start_transfer(conn, TransferKind::Download { items, dest, cut: false, open_after: false });
+            self.start_transfer(conn, TransferKind::Download { items, dest, cut: false, open_after: false, limit: None });
         }
     }
 
@@ -461,19 +466,47 @@ impl ChallengerApp {
         true
     }
 
-    /// "Einfügen" in a server folder: upload from the Mac, or move on the same server.
+    /// "Einfügen" in a server folder.
     pub(super) fn remote_paste(&mut self, conn: u32, dir: String) {
-        let Some(clip) = self.clip.take() else { return };
-        match clip.remote.clone() {
+        let Some(clip) = self.clip.clone() else { return };
+        if self.put_into(conn, dir, clip.clone()) && clip.cut {
+            self.clip = None;
+        }
+    }
+
+    /// Files can be dropped and pasted on this connection (an image that is not open to write:
+    /// Challenger asks first).
+    pub(super) fn takes_files(&self, conn: u32) -> bool {
+        self.conn(conn).is_some_and(|c| matches!(c.state, State::Ready { .. }) && (!c.read_only() || c.can_write()))
+    }
+
+    /// The open folder takes files.
+    pub(super) fn can_put_here(&self) -> bool {
+        match self.remote_here() {
+            Some((conn, _)) => self.takes_files(conn),
+            None => self.tab().loc.path().is_some(),
+        }
+    }
+
+    /// Puts `clip` into a folder of a connection: uploads it from the Mac, or moves it on the same
+    /// server. An image that is only read: asks whether to allow writing, then it goes on. False =
+    /// not possible.
+    pub(super) fn put_into(&mut self, conn: u32, dir: String, clip: Clip) -> bool {
+        if self.conn(conn).is_some_and(|c| c.read_only()) {
+            return self.ask_write_for(conn, dir, clip);
+        }
+        match clip.remote {
             None => {
-                self.start_transfer(conn, TransferKind::Upload { items: clip.paths.clone(), dest: dir, cut: clip.cut });
-                if !clip.cut {
-                    self.clip = Some(clip);
+                if !clip.paths.is_empty() {
+                    self.start_transfer(conn, TransferKind::Upload { items: clip.paths, dest: dir, cut: clip.cut });
                 }
             }
             Some((src, items)) if src == conn && clip.cut => {
-                // The stored spelling, not the shown one (`Entry::name`).
-                let mut taken: HashSet<String> = self.tab().entries.iter().filter_map(|e| Some(e.path.file_name()?.to_string_lossy().to_string())).collect();
+                // The stored spelling, not the shown one (`Entry::name`). A folder that is not
+                // open: the drive refuses a name that is taken there.
+                let here = self.remote_here() == Some((conn, dir.clone()));
+                let entries = self.tab().entries.iter().filter(|_| here);
+                let mut taken: HashSet<String> = entries.filter_map(|e| Some(e.path.file_name()?.to_string_lossy().to_string())).collect();
                 for it in items {
                     if remote::parent(&it.path).as_deref() == Some(dir.as_str()) {
                         continue;
@@ -493,9 +526,10 @@ impl ChallengerApp {
                 } else {
                     t("Zwischen zwei Servern kann nicht direkt kopiert werden. Bitte zuerst auf den Mac kopieren.").into()
                 });
-                self.clip = Some(clip);
+                return false;
             }
         }
+        true
     }
 
     /// "Einfügen" in a folder on the Mac with server items on the clipboard: download.
@@ -506,19 +540,11 @@ impl ChallengerApp {
             self.clip = Some(clip);
             return false;
         };
-        self.start_transfer(conn, TransferKind::Download { items, dest: dir.to_path_buf(), cut: clip.cut, open_after: false });
+        self.start_transfer(conn, TransferKind::Download { items, dest: dir.to_path_buf(), cut: clip.cut, open_after: false, limit: None });
         if !clip.cut {
             self.clip = Some(clip);
         }
         true
-    }
-
-    /// Files dropped on a server tab (from Finder or a Mac folder in Challenger): upload into the open folder.
-    pub(super) fn upload_dropped(&mut self, items: Vec<PathBuf>) {
-        let Some((conn, dir)) = self.remote_here() else { return };
-        if !items.is_empty() {
-            self.start_transfer(conn, TransferKind::Upload { items, dest: dir, cut: false });
-        }
     }
 
     /// While files are dragged over a server tab.
@@ -527,11 +553,24 @@ impl ChallengerApp {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_upload")));
         p.rect_filled(content.shrink(6.0), CornerRadius::same(8), ACCENT.gamma_multiply(0.18));
         p.rect_stroke(content.shrink(6.0), CornerRadius::same(8), Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
-        let server = self.conn(conn).map(|c| c.title()).unwrap_or_default();
-        p.text(content.center(), Align2::CENTER_CENTER, tf("Zum Hochladen auf \"{}\" loslassen", &[&server]), FontId::proportional(16.0), c_text());
+        let Some(c) = self.conn(conn) else { return };
+        let text = if c.is_drive() { tf("Zum Kopieren auf „{}“ loslassen", &[&c.title()]) } else { tf("Zum Hochladen auf \"{}\" loslassen", &[&c.title()]) };
+        p.text(content.center(), Align2::CENTER_CENTER, text, FontId::proportional(16.0), c_text());
+    }
+
+    /// While files are dragged over a drive that cannot take them (a tape, an ISO …).
+    pub(super) fn paint_read_only_hint(&self, ctx: &egui::Context, content: Rect) {
+        let Some(c) = self.remote_here().and_then(|(id, _)| self.conn(id)) else { return };
+        if !c.is_drive() || self.takes_files(c.id) {
+            return;
+        }
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_upload")));
+        p.rect_filled(content.shrink(6.0), CornerRadius::same(8), c_bg().gamma_multiply(0.8));
+        p.text(content.center(), Align2::CENTER_CENTER, tf("„{}“ kann nur gelesen werden", &[&c.title()]), FontId::proportional(16.0), c_muted());
     }
 
     pub(super) fn disconnect(&mut self, id: u32) {
+        self.stop_taking_out(id);
         self.conns.retain(|c| c.id != id);
         for j in self.transfers.iter().filter(|j| j.conn == id) {
             j.cancel();
@@ -599,6 +638,9 @@ impl ChallengerApp {
                 self.disconnect(id);
                 return;
             }
+            if let Some(dir) = self.conn_start(id).filter(|_| self.dnd_hover && self.takes_files(id)) {
+                self.drop_zone(ui, resp.rect, nav_icon(resp.rect, 1), DropDest::Remote(id, dir));
+            }
             let resp = resp.on_hover_text(&url);
             if resp.clicked() {
                 if let Some(loc) = self.conn_start(id).and_then(|p| self.remote_loc(id, p)) {
@@ -657,7 +699,7 @@ impl ChallengerApp {
                 }
                 ui.close();
             }
-            if is_dir && ui.add_enabled(!ro && self.can_paste(), egui::Button::new(t("Einfügen")).shortcut_text("⌘-V")).clicked() {
+            if is_dir && ui.add_enabled(self.can_put_here() && self.can_paste(), egui::Button::new(t("Einfügen")).shortcut_text("⌘-V")).clicked() {
                 if let Some((conn, p)) = remote::split_vpath(path) {
                     self.clip_from_pasteboard();
                     self.remote_paste(conn, p);
@@ -1243,7 +1285,7 @@ impl ChallengerApp {
         }
         let Ok(script) = std::env::var("CHALLENGER_SERVER_TEST_DO") else { return };
         let Some((conn, dir)) = self.remote_here() else { return };
-        let busy = self.tab().loading.is_some() || !self.transfers.is_empty() || !self.remote_ops.is_empty();
+        let busy = self.tab().loading.is_some() || !self.mounting.is_empty() || self.put_when_open.is_some() || !self.transfers.is_empty() || !self.taking_out.is_empty() || !self.remote_ops.is_empty();
         if busy {
             IDLE.store(0, Relaxed);
             return;
@@ -1275,8 +1317,11 @@ impl ChallengerApp {
                 self.clip = Some(Clip { paths: vec![PathBuf::from(arg)], cut: false, remote: None });
                 self.handle(Action::Paste);
             }
+            // "Einfügen" in this folder on the Mac.
             "download" => {
-                self.paste_from_remote(Path::new(arg));
+                let here = std::mem::replace(&mut self.tab_mut().loc, Loc::Dir(PathBuf::from(arg)));
+                self.handle(Action::Paste);
+                self.tab_mut().loc = here;
             }
             "rename" => {
                 if self.rename.is_none() {
@@ -1291,6 +1336,13 @@ impl ChallengerApp {
                 let paths = self.selected_paths();
                 self.remote_delete(&paths);
             }
+            // Another image drive; "yes" to "Schreiben erlauben".
+            "drive" => {
+                if let Some(loc) = self.image_drives().iter().find(|d| d.title == arg).and_then(|d| self.remote_loc(d.id, "/".into())) {
+                    self.navigate(loc);
+                }
+            }
+            "allow" => self.allow_write(),
             "open" => {
                 if let Some(p) = by_name(self, arg) {
                     self.handle(Action::Open(p));

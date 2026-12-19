@@ -49,7 +49,11 @@ pub fn open(src: &Source) -> Result<Box<dyn Backend>> {
     match src {
         Source::Server { server, password, opts } => open_server(server, password, opts),
         Source::Image { spec, volume } if super::c64::is_kind(&volume.kind) => {
-            let opened = spec.disk.bytes().and_then(super::c64::C64Backend::open);
+            let opened = if spec.writable() {
+                super::c64::C64Backend::open_writable(&spec.origin.path())
+            } else {
+                spec.disk.bytes().and_then(super::c64::C64Backend::open)
+            };
             opened.map(|b| Box::new(b) as Box<dyn Backend>).map_err(|e| Error::Other(e.to_string()))
         }
         Source::Image { spec, .. } => match ImageBackend::open(spec) {
@@ -147,6 +151,11 @@ impl Conn {
             Source::Image { spec, volume } => !(spec.writable() && super::image::writable_kind(&volume.kind)),
             Source::Server { .. } => false,
         }
+    }
+
+    /// An image file with a filesystem Challenger writes: it can be opened to write.
+    pub fn can_write(&self) -> bool {
+        matches!(&self.source, Source::Image { spec, volume } if spec.origin.is_file() && super::image::writable_kind(&volume.kind))
     }
 
     /// Name in the navigation pane, tabs and messages.

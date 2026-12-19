@@ -26,7 +26,15 @@ pub(super) struct Mounting {
     fallback: bool,
     /// Opened again (write access switched): the volume and folder to show.
     show: Option<(Option<usize>, String)>,
+    /// To copy into this volume once it is open to write.
+    put: Option<(Option<usize>, Put)>,
     rx: mpsc::Receiver<Probed>,
+}
+
+/// Dropped or pasted on an image that was only open to read: into which folder, and what.
+pub(super) struct Put {
+    pub dir: String,
+    pub clip: Clip,
 }
 
 /// "Schreiben erlauben": the question before an image is opened to write.
@@ -38,6 +46,8 @@ pub(super) struct WriteAsk {
     /// The backup is a full copy (the image is on another volume than the
     /// cache, so no clone): its size.
     copy_size: Option<u64>,
+    /// Why it is asked: this goes in afterwards.
+    put: Option<Put>,
     shown: bool,
 }
 
@@ -100,7 +110,7 @@ impl ChallengerApp {
                     image: spec.origin.path(),
                     file: spec.origin.is_file(),
                     writable: !c.read_only(),
-                    can_write: spec.origin.is_file() && image::writable_kind(&volume.kind),
+                    can_write: c.can_write(),
                 })
             })
             .collect()
@@ -145,7 +155,7 @@ impl ChallengerApp {
     /// Opens an image file to write, after a backup (test aid
     /// `CHALLENGER_SHOT_IMAGE_WRITE=1`).
     pub(super) fn mount_image_writable(&mut self, path: PathBuf) {
-        self.mount_as(Origin::File(path), None, false, Some(true), None);
+        self.mount_as(Origin::File(path), None, false, Some(true), None, None);
     }
 
     /// Opens a drive macOS did not mount (macOS asks for an administrator's
@@ -155,12 +165,13 @@ impl ChallengerApp {
     }
 
     fn mount(&mut self, origin: Origin, password: Option<String>, fallback: bool) {
-        self.mount_as(origin, password, fallback, None, None);
+        self.mount_as(origin, password, fallback, None, None, None);
     }
 
     /// `mount`; `write` = open the image file to write (`Some(backup first)`),
-    /// `show` = the volume and folder to show when it is open.
-    fn mount_as(&mut self, origin: Origin, password: Option<String>, fallback: bool, write: Option<bool>, show: Option<(Option<usize>, String)>) {
+    /// `show` = the volume and folder to show when it is open, `put` = what to copy into which
+    /// volume then (without `show` the tab stays where it is).
+    fn mount_as(&mut self, origin: Origin, password: Option<String>, fallback: bool, write: Option<bool>, show: Option<(Option<usize>, String)>, put: Option<(Option<usize>, Put)>) {
         let open = self.conns.iter().find(|c| matches!(&c.source, Source::Image { spec, .. } if spec.origin == origin)).map(|c| c.id);
         if let Some(id) = open {
             if let Some(loc) = self.remote_loc(id, "/".into()) {
@@ -182,7 +193,7 @@ impl ChallengerApp {
                 crate::mac::wake_ui();
             })
             .expect("thread");
-        self.mounting.push(Mounting { origin, fallback, show, rx });
+        self.mounting.push(Mounting { origin, fallback, show, put, rx });
     }
 
     /// Results of `mount_image` (every frame).
@@ -204,7 +215,7 @@ impl ChallengerApp {
                 self.error = note;
             }
             match r {
-                Ok((disk, vols)) => self.add_image_drives(m.origin, disk, vols, m.show),
+                Ok((disk, vols)) => self.add_image_drives(m.origin, disk, vols, m.show, m.put),
                 Err(OpenError::NeedPassword) => self.image_pw = Some(ImagePassword { origin: m.origin, text: String::new(), wrong: false, focus: true, fallback: m.fallback }),
                 Err(OpenError::WrongPassword) => self.image_pw = Some(ImagePassword { origin: m.origin, text: String::new(), wrong: true, focus: true, fallback: m.fallback }),
                 Err(OpenError::Canceled) => {}
@@ -222,16 +233,29 @@ impl ChallengerApp {
         }
     }
 
-    fn add_image_drives(&mut self, origin: Origin, disk: Disk, vols: Vec<Volume>, show: Option<(Option<usize>, String)>) {
-        let at = show.as_ref().and_then(|(part, _)| vols.iter().position(|v| v.partition == *part)).unwrap_or(0);
-        self.drive_path = show.map(|(_, path)| path);
+    fn add_image_drives(&mut self, origin: Origin, disk: Disk, vols: Vec<Volume>, show: Option<(Option<usize>, String)>, mut put: Option<(Option<usize>, Put)>) {
+        let at = match &show {
+            Some((part, _)) => Some(vols.iter().position(|v| v.partition == *part).unwrap_or(0)),
+            None => put.is_none().then_some(0),
+        };
+        if at.is_some() {
+            self.drive_path = show.map(|(_, path)| path);
+        }
         for (k, volume) in vols.into_iter().enumerate() {
             let id = self.next_conn;
             self.next_conn += 1;
-            if k == at {
+            if Some(k) == at {
                 self.drive_to_show = Some(id);
             }
             let spec = ImageSpec::new(origin.clone(), volume.partition, disk.clone());
+            // Only if writing was allowed (else there is a message why not).
+            if let Some((_, mut p)) = put.take_if(|(part, _)| *part == volume.partition && spec.writable()) {
+                // Items of the drive itself: it has a new number.
+                if let Some((conn, _)) = &mut p.clip.remote {
+                    *conn = id;
+                }
+                self.put_when_open = Some((id, p));
+            }
             self.conns.push(Conn::open(id, Source::Image { spec, volume }));
         }
         self.expanded.insert(PathBuf::from(remote_ui::MOUNTED));
@@ -304,6 +328,9 @@ impl ChallengerApp {
                 return;
             }
             let resp = resp.on_hover_text(fsops::shown_path(&d.image));
+            if self.takes_files(d.id) {
+                self.drop_zone(ui, resp.rect, nav_icon(resp.rect, 1), DropDest::Remote(d.id, "/".into()));
+            }
             if resp.clicked() {
                 if let Some(loc) = self.remote_loc(d.id, "/".into()) {
                     self.pending.push(Action::Navigate(loc));
@@ -329,7 +356,7 @@ impl ChallengerApp {
                 ui.separator();
                 if d.writable {
                     if ui.button(t("Schreibschutz einschalten")).clicked() {
-                        self.reopen_image(d.id, None);
+                        self.reopen_image(d.id, None, None);
                         ui.close();
                     }
                 } else if ui.add_enabled(d.ready, egui::Button::new(t("Schreiben erlauben …"))).clicked() {
@@ -479,12 +506,33 @@ impl ChallengerApp {
         let copy_size = (!same).then_some(size);
         // A full copy of more than 1 GB is not made without asking for it.
         let backup = same || size <= 1 << 30;
-        self.write_ask = Some(WriteAsk { id: d.id, image: d.image.clone(), kind: d.kind.clone(), backup, copy_size, shown: false });
+        self.write_ask = Some(WriteAsk { id: d.id, image: d.image.clone(), kind: d.kind.clone(), backup, copy_size, put: None, shown: false });
+    }
+
+    /// Something is to go into a folder of a drive that is only read: asks whether to allow
+    /// writing (then it goes in), or says that it cannot. True = asked.
+    pub(super) fn ask_write_for(&mut self, conn: u32, dir: String, clip: Clip) -> bool {
+        let Some(d) = self.image_drives().into_iter().find(|d| d.id == conn) else { return false };
+        // Items of another connection do not go in anyway.
+        let possible = clip.remote.as_ref().is_none_or(|(c, _)| *c == conn && clip.cut);
+        if !d.can_write || !possible {
+            self.error = Some(if d.can_write {
+                t("Zwischen zwei Servern kann nicht direkt kopiert werden. Bitte zuerst auf den Mac kopieren.").into()
+            } else {
+                tf("„{}“ kann nur gelesen werden: Challenger schreibt {} nicht.", &[&d.title, &d.kind])
+            });
+            return false;
+        }
+        self.ask_write(&d);
+        if let Some(ask) = &mut self.write_ask {
+            ask.put = Some(Put { dir, clip });
+        }
+        true
     }
 
     /// Opens the image `id` belongs to again: to write (`Some(backup first)`)
-    /// or to read (`None`), showing the same folder.
-    fn reopen_image(&mut self, id: u32, write: Option<bool>) {
+    /// or to read (`None`), showing the same folder, and copies `put` into it then.
+    fn reopen_image(&mut self, id: u32, write: Option<bool>, put: Option<Put>) {
         let Some((origin, ids)) = self.conns.iter().find(|c| c.id == id).and_then(|c| match &c.source {
             Source::Image { spec, .. } => Some(spec.origin.clone()),
             _ => None,
@@ -496,19 +544,27 @@ impl ChallengerApp {
             self.error = Some(t("Es werden gerade Dateien von oder zu diesem Image kopiert. Bitte warte, bis das fertig ist.").to_string());
             return;
         }
-        // The folder open in the tab, on which volume.
+        let partition = |id: u32| self.conn(id).and_then(|c| match &c.source {
+            Source::Image { volume, .. } => Some(volume.partition),
+            _ => None,
+        });
+        // The folder open in the tab, on which volume. Dropped on the drive from another folder:
+        // that one stays.
         let show = match &self.tab().loc {
-            Loc::Remote { conn, path, .. } if ids.contains(conn) => self.conns.iter().find(|c| c.id == *conn).and_then(|c| match &c.source {
-                Source::Image { volume, .. } => Some((volume.partition, path.clone())),
-                _ => None,
-            }),
-            _ => self.conns.iter().find(|c| c.id == id).and_then(|c| match &c.source {
-                Source::Image { volume, .. } => Some((volume.partition, "/".to_string())),
-                _ => None,
-            }),
+            Loc::Remote { conn, path, .. } if ids.contains(conn) => partition(*conn).map(|p| (p, path.clone())),
+            _ if put.is_some() => None,
+            _ => partition(id).map(|p| (p, "/".to_string())),
         };
+        let put = partition(id).zip(put);
         self.eject_image(id);
-        self.mount_as(origin, None, false, write, show);
+        self.mount_as(origin, None, false, write, show, put);
+    }
+
+    /// "Schreiben erlauben" was answered with yes.
+    pub(super) fn allow_write(&mut self) {
+        if let Some(ask) = self.write_ask.take() {
+            self.reopen_image(ask.id, Some(ask.backup), ask.put);
+        }
     }
 
     pub(super) fn write_dialog(&mut self, ctx: &egui::Context) {
@@ -519,7 +575,16 @@ impl ChallengerApp {
         let mut answer = None;
         modal(ctx, t("Schreiben erlauben"), |ui| {
             ui.set_max_width(460.0);
-            ui.add(egui::Label::new(egui::RichText::new(tf("Challenger darf „{}“ dann verändern: Dateien hineinkopieren, Ordner anlegen, umbenennen und löschen.", &[&name])).size(13.5)).wrap());
+            if ask.put.is_some() {
+                ui.add(egui::Label::new(egui::RichText::new(t("Das Image ist noch schreibgeschützt. Sobald du das Schreiben erlaubst, wird hineinkopiert.")).size(13.5)).wrap());
+                ui.add_space(6.0);
+            }
+            let may = if crate::remote::c64::is_kind(&ask.kind) {
+                tf("Challenger darf „{}“ dann verändern: Dateien hineinkopieren, umbenennen und löschen.", &[&name])
+            } else {
+                tf("Challenger darf „{}“ dann verändern: Dateien hineinkopieren, Ordner anlegen, umbenennen und löschen.", &[&name])
+            };
+            ui.add(egui::Label::new(egui::RichText::new(may).size(13.5)).wrap());
             ui.add_space(6.0);
             ui.add(egui::Label::new(egui::RichText::new(tf("Das Schreiben in {} ist neu in Challenger; ein Fehler kann das Image beschädigen.", &[&ask.kind])).color(Color32::from_rgb(230, 140, 40))).wrap());
             ui.add_space(4.0);
@@ -543,10 +608,7 @@ impl ChallengerApp {
             });
         });
         match answer {
-            Some(true) => {
-                let ask = self.write_ask.take().expect("ask");
-                self.reopen_image(ask.id, Some(ask.backup));
-            }
+            Some(true) => self.allow_write(),
             Some(false) => self.write_ask = None,
             None => {}
         }

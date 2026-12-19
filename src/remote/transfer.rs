@@ -34,7 +34,8 @@ pub struct RemoteItem {
 
 pub enum Kind {
     /// Server → Mac. `open_after`: to open the files afterwards (the window does it), replacing older copies.
-    Download { items: Vec<RemoteItem>, dest: PathBuf, cut: bool, open_after: bool },
+    /// `limit`: more bytes than this are refused before anything is written.
+    Download { items: Vec<RemoteItem>, dest: PathBuf, cut: bool, open_after: bool, limit: Option<u64> },
     /// Mac → server.
     Upload { items: Vec<PathBuf>, dest: String, cut: bool },
 }
@@ -95,7 +96,7 @@ fn run(b: &mut dyn Backend, kind: Kind, st: &Mutex<Progress>, cancel: &AtomicBoo
     match &kind {
         Kind::Download { items, dest, open_after, .. } => {
             for it in items {
-                let name = super::file_name(&it.path).to_string();
+                let name = local_name(super::file_name(&it.path));
                 let target = if *open_after {
                     let t = dest.join(&name);
                     let _ = std::fs::remove_file(&t);
@@ -123,6 +124,13 @@ fn run(b: &mut dyn Backend, kind: Kind, st: &Mutex<Progress>, cancel: &AtomicBoo
         let mut p = st.lock().unwrap();
         p.files_total = steps.iter().filter(|s| matches!(s, Step::Get { .. } | Step::Put { .. })).count();
         p.total = steps.iter().map(|s| if let Step::Get { size, .. } | Step::Put { size, .. } = s { *size } else { 0 }).sum();
+    }
+    if let Kind::Download { limit: Some(limit), .. } = &kind {
+        let total = st.lock().unwrap().total;
+        if total > *limit {
+            let (total, limit) = (crate::fsops::size_human(total), crate::fsops::size_human(*limit));
+            return Err(Error::Other(tf("Zum Herausziehen ist das zu groß ({}, höchstens {}). Mit „Kopieren“ und „Einfügen“ geht es.", &[&total, &limit])));
+        }
     }
     let mut base = 0u64;
     for step in steps {
@@ -160,6 +168,9 @@ fn run(b: &mut dyn Backend, kind: Kind, st: &Mutex<Progress>, cancel: &AtomicBoo
                     let _ = b.remove_file(&to);
                     return Err(e);
                 }
+                if let (Some(stored), Some(c)) = (b.stored_as(), created.iter_mut().find(|c| **c == to)) {
+                    *c = stored;
+                }
                 base += size;
                 let mut p = st.lock().unwrap();
                 p.files_done += 1;
@@ -185,6 +196,14 @@ fn run(b: &mut dyn Backend, kind: Kind, st: &Mutex<Progress>, cancel: &AtomicBoo
     Ok(())
 }
 
+/// The name on the Mac. A damaged image may hold names that would lead out of the folder.
+fn local_name(name: &str) -> String {
+    match name {
+        "" | "." | ".." => "_".into(),
+        n => n.replace(['/', '\0'], "-"),
+    }
+}
+
 fn plan_download(b: &mut dyn Backend, it: &RemoteItem, target: &Path, steps: &mut Vec<Step>, cancel: &AtomicBool) -> Result<(), Error> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
@@ -200,7 +219,7 @@ fn plan_download(b: &mut dyn Backend, it: &RemoteItem, target: &Path, steps: &mu
         if e.is_dir && e.is_link {
             continue;
         }
-        plan_download(b, &child, &target.join(&e.name), steps, cancel)?;
+        plan_download(b, &child, &target.join(local_name(&e.name)), steps, cancel)?;
     }
     Ok(())
 }
@@ -232,4 +251,70 @@ fn plan_upload(p: &Path, target: &str, steps: &mut Vec<Step>) -> Result<(), Erro
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::backend::{Progress as Report, RemoteEntry, Result};
+
+    /// A drive whose only folder holds files with names that lead out of it.
+    struct Evil;
+
+    impl Backend for Evil {
+        fn kind(&self) -> &'static str {
+            "Image"
+        }
+        fn home(&mut self) -> Result<String> {
+            Ok("/".into())
+        }
+        fn list(&mut self, _dir: &str) -> Result<Vec<RemoteEntry>> {
+            let file = |name: &str| RemoteEntry { name: name.into(), is_dir: false, is_link: false, size: 4, modified: None };
+            Ok(vec![file("../../out.txt"), file(".."), file("/etc/x"), file("good.txt")])
+        }
+        fn mkdir(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn remove_file(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn remove_dir(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn download(&mut self, _: &str, out: &mut dyn std::io::Write, _: Report) -> Result<()> {
+            out.write_all(b"data").map_err(|e| Error::Other(e.to_string()))
+        }
+        fn upload(&mut self, _: &mut dyn std::io::Read, _: u64, _: &str, _: Report) -> Result<()> {
+            Ok(())
+        }
+        fn alive(&mut self) -> bool {
+            true
+        }
+    }
+
+    fn take(dest: &Path, limit: Option<u64>) -> Result<Vec<String>> {
+        let items = vec![RemoteItem { path: "/Disk".into(), is_dir: true, is_link: false, size: 0 }];
+        let state = Mutex::new(Progress::default());
+        run(&mut Evil, Kind::Download { items, dest: dest.into(), cut: false, open_after: false, limit }, &state, &AtomicBool::new(false))?;
+        let created = state.lock().unwrap().created.clone();
+        Ok(created)
+    }
+
+    #[test]
+    fn stays_in_the_folder() {
+        let dir = std::env::temp_dir().join(format!("challenger-transfer-{}", std::process::id()));
+        let dest = dir.join("a/b");
+        std::fs::create_dir_all(&dest).unwrap();
+        assert!(take(&dest, Some(15)).is_err(), "16 bytes are over the limit");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        assert_eq!(take(&dest, Some(16)).unwrap(), [dest.join("Disk").to_string_lossy()]);
+        let mut names: Vec<String> = std::fs::read_dir(dest.join("Disk")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["-etc-x", "..-..-out.txt", "_", "good.txt"]);
+        assert!(!dir.join("out.txt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
