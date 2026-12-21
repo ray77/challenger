@@ -652,7 +652,8 @@ pub struct ChallengerApp {
     frame_count: u32,
     /// Started with `--hidden` (login item): no window, as after the close button.
     pub start_hidden: bool,
-    logo: Option<egui::TextureHandle>,
+    /// The wordmark, by its width in pixels (`logo`).
+    logo: Vec<(u32, egui::TextureHandle)>,
     nav_width: f32,
     window_size: Option<(f32, f32)>,
     saved_settings: String,
@@ -708,6 +709,11 @@ impl ChallengerApp {
         progress_ui::MINI.store(mini, std::sync::atomic::Ordering::Relaxed);
         setup_style(ctx);
         ctx.set_fonts(fonts());
+        // Test aid: CHALLENGER_SHOT_ZOOM=0.5 draws a Retina window with one pixel per point,
+        // like a screen without Retina.
+        if let Some(z) = std::env::var("CHALLENGER_SHOT_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()) {
+            ctx.set_zoom_factor(z);
+        }
         *RECENT_DIRS.lock().unwrap() = load_recent_dirs();
         publish_recent_dirs();
     }
@@ -827,7 +833,7 @@ impl ChallengerApp {
             frame: 0,
             frame_count: 0,
             start_hidden: false,
-            logo: None,
+            logo: Vec::new(),
             nav_width: 250.0,
             window_size: None,
             saved_settings: String::new(),
@@ -5987,16 +5993,50 @@ pub(crate) fn config_dir_path() -> PathBuf {
 }
 
 impl ChallengerApp {
-    fn logo_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
-        self.logo
-            .get_or_insert_with(|| {
-                // The wordmark "CHALLENGER – File Browser" (assets/logo.png, 1200 × 194).
-                let img = image::load_from_memory(include_bytes!("../assets/logo.png")).map(|i| i.to_rgba8()).unwrap_or_default();
-                let size = [img.width() as usize, img.height() as usize];
-                ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
-            })
-            .clone()
+    /// The wordmark "CHALLENGER – File Browser" (assets/logo.png, 1200 × 194), `width` points wide.
+    /// It is scaled down beforehand to exactly the pixels it covers: drawn smaller by the GPU, a
+    /// screen without Retina (a fifth of the size) would get only every fifth pixel of it and
+    /// the letters would break up.
+    fn logo(&mut self, ui: &mut Ui, width: f32) -> egui::Response {
+        let ppp = ui.ctx().pixels_per_point();
+        let px = (width * ppp).round().max(1.0) as u32;
+        let texture = match self.logo.iter().find(|(w, _)| *w == px) {
+            Some((_, t)) => t.clone(),
+            None => {
+                let t = ui.ctx().load_texture(format!("logo-{px}"), logo_pixels(px), egui::TextureOptions::LINEAR);
+                self.logo.push((px, t.clone()));
+                t
+            }
+        };
+        let [w, h] = texture.size();
+        let size = vec2(w as f32, h as f32) / ppp;
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        // On whole pixels, one pixel of the picture on one of the screen.
+        let rect = Rect::from_min_size(egui::emath::GuiRounding::round_to_pixels(rect.min, ppp), size);
+        ui.painter().image(texture.id(), rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        response
     }
+}
+
+/// The wordmark `px` pixels wide, scaled with premultiplied alpha (no dark edges).
+fn logo_pixels(px: u32) -> egui::ColorImage {
+    let mut img = image::load_from_memory(include_bytes!("../assets/logo.png")).map(|i| i.to_rgba8()).unwrap_or_default();
+    for p in img.pixels_mut() {
+        let a = p[3] as u32;
+        for c in 0..3 {
+            p[c] = ((p[c] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let (w, h) = (img.width().max(1) as u64, img.height() as u64);
+    let height = ((px as u64 * h + w / 2) / w).max(1) as u32;
+    let mut small = image::imageops::resize(&img, px, height, image::imageops::FilterType::CatmullRom);
+    // CatmullRom overshoots a little: colour may not exceed its alpha.
+    for p in small.pixels_mut() {
+        for c in 0..3 {
+            p[c] = p[c].min(p[3]);
+        }
+    }
+    egui::ColorImage::from_rgba_premultiplied([px as usize, height as usize], small.as_raw())
 }
 
 impl ChallengerApp {
@@ -6353,9 +6393,8 @@ impl ChallengerApp {
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    let logo = self.logo_texture(ctx);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Image::new(&logo).fit_to_exact_size(vec2(260.0, 42.0)));
+                        self.logo(ui, 260.0);
                         ui.add_space(12.0);
                         ui.vertical(|ui| {
                             ui.add_space(2.0);
@@ -6400,7 +6439,6 @@ impl ChallengerApp {
             self.show_help = open;
         }
         if self.show_about {
-            let logo = self.logo_texture(ctx);
             let mut open = true;
             let mut ok = false;
             let mut check_update = false;
@@ -6414,7 +6452,7 @@ impl ChallengerApp {
                 .show(ctx, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(10.0);
-                        ui.add(egui::Image::new(&logo).fit_to_exact_size(vec2(320.0, 52.0)));
+                        self.logo(ui, 320.0);
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(14.0));
                         ui.add_space(8.0);
@@ -7422,6 +7460,26 @@ mod font_tests {
             for s in ["Müll", "Tiếng Việt", "日本語のファイル", "简体中文 繁體 㐂", "한국어", "ไทย", "עברית", "x\u{302}", "Привет", "→ ⌘ ₽ ẞ"] {
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&id, s)), "{s}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod logo_tests {
+    use super::*;
+
+    /// The wordmark scaled for a screen without Retina: right size, valid premultiplied
+    /// colours, and the thin "FILE BROWSER" line still there (it broke up when the GPU scaled it).
+    #[test]
+    fn logo_for_every_screen() {
+        for (px, height) in [(260, 42), (320, 52), (640, 103), (1200, 194)] {
+            let img = logo_pixels(px);
+            assert_eq!(img.size, [px as usize, height]);
+            assert!(img.pixels.iter().all(|c| c.r() <= c.a() && c.g() <= c.a() && c.b() <= c.a()));
+            // Lower quarter: "FILE BROWSER", in every column of letters some ink.
+            let row_ink = |y: usize| (0..px as usize).filter(|&x| img.pixels[y * px as usize + x].a() > 40).count();
+            let lower = (height * 3 / 4..height).map(row_ink).max().unwrap();
+            assert!(lower > px as usize / 10, "{px}: {lower}");
         }
     }
 }

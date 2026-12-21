@@ -57,7 +57,15 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   also end a Challenger it started; `sync_login_item` points it at the running app's copy at frame 30). `--hidden`: window
   transparent in frame 0 (eframe shows it after the first frame), hidden in frame 1, repaints until frame 31 so the frame-30
   jobs run; quits if Challenger is already open
-- `src/desktop.rs` – event tap + Accessibility: double-click on a desktop folder opens Challenger (setting `desktop_folders`, one process holds `desktop.lock`)
+- `src/desktop.rs` – event tap + Accessibility: double-click on a desktop folder opens Challenger (setting `desktop_folders`, one process holds `desktop.lock`).
+  What Finder tells about its desktop differs between macOS versions, so `desktop_folder_at` asks only for an element of
+  Finder with an AXURL (the icon or its name) that has no AXWindow above it (AXDesktop subrole or the application);
+  every question may take `WAIT`, all together `BUDGET`, else the click goes to Finder; Finder is asked once when the
+  tap starts (its first answer is slow). `CHALLENGER_DESKTOP_LOG=1` logs to stderr why a double-click was or was not
+  taken, plus `report()` (Finder's desktop elements and what a double-click on each icon would find) at the start; for
+  the user: quit Challenger, then `open -n --env CHALLENGER_DESKTOP_LOG=1 --stderr <file> /Applications/Challenger.app`.
+  Tests (need Accessibility for the program running them; read only): `cargo test -- --ignored desktop_report
+  --nocapture`, `finder_window_is_not_desktop` (opens a Finder window of its own for 2 s and closes it)
 - `src/desktop_drop.rs` – items dragged from a window to the desktop are copied / moved by Challenger (own progress window,
   ⌘-Z), not by Finder: during our own drag an invisible window per screen lies one level above the desktop icons (widgets
   are above it) and takes the drop. Over folders, drives, apps, aliases and stacks on the desktop it ignores the mouse, so
@@ -319,7 +327,9 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. `tree.rs` takes `LAB_LONG=1`; `pointers.rs` (the real mouse pointer, enlarged in a card; `LAB_KIND=c64`, `LAB_DOTS=n`). Tests: `LAB_TAB=0..7` (the order in `main.rs`, 7 by default), `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
   there), `LAB_FROM` / `LAB_TO` (views in ribbon order, or ribbon tabs), `LAB_RIGHT=details`, `LAB_LIGHT=1`; `LAB_BENCH=1` plays every
   effect and prints the frame times.
-- `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows; `docs/logo.png` (original) for the README
+- `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows (`ChallengerApp::logo`: scaled on
+  the CPU to exactly the pixels it covers; scaled by the GPU it broke up on screens without Retina); `docs/logo.png`
+  (original) for the README. `CHALLENGER_SHOT_ZOOM=0.5` draws a Retina window at one pixel per point
 - `src/i18n.rs` – translations
 
 ## Conventions
