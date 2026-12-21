@@ -11,26 +11,32 @@ Repo: https://github.com/ray77/challenger (public, branch `main`, tags `vX.Y.Z`)
 cargo build                              # debug (deps optimised, see Cargo.toml)
 ./target/debug/Challenger [folder]       # start, optionally in a folder
 cargo run --example lab                  # the lab: try out looks and motion without building Challenger
-./scripts/bundle-macos.sh                # release → dist/Challenger.app (signed, stable local cert)
-./scripts/dmg-macos.sh                   # → dist/Challenger-<version>.dmg
-./scripts/publish-update.sh [notes.txt]  # upload the DMG + latest.txt to the update server (SFTP, password from keychain)
+./scripts/bundle-macos.sh [arm|x64]      # release → dist/Challenger.app / dist/x64/Challenger.app (signed, stable local cert)
+./scripts/dmg-macos.sh [arm|x64]         # → dist/Challenger-<version>-ARM.dmg / -X64.dmg
+./scripts/publish-update.sh [notes.txt]  # bridge only: the ARM DMG + latest.txt to the old update server (SFTP, password from keychain)
 ```
 
 `target/`, `shots/`, `dist/` are git-ignored.
 
 ## Release
 
-Every release goes to GitHub **and** to the update server (installed copies only see what is on the server):
+Every release goes to GitHub with two DMGs, one per processor. Installed copies from 0.8.7 on ask GitHub for the
+latest release and take the DMG whose name ends with theirs (`-ARM.dmg` Apple silicon, `-X64.dmg` Intel). Both run
+from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinimumSystemVersion` in `build.rs`).
 
 1. Bump `version` in `Cargo.toml` (+ `Cargo.lock` via `cargo build`), commit, push, tag `vX.Y.Z`, push the tag.
-2. Build the DMG: `./scripts/bundle-macos.sh && ./scripts/dmg-macos.sh`. If the user's Challenger runs from
+2. Build both: `./scripts/bundle-macos.sh arm && ./scripts/dmg-macos.sh arm && ./scripts/bundle-macos.sh x64 &&
+   ./scripts/dmg-macos.sh x64` (Intel needs `rustup target add x86_64-apple-darwin`). If the user's Challenger runs from
    `dist/Challenger.app`, don't overwrite it: build a staged bundle (same steps as `bundle-macos.sh`, signed with
    `scripts/sign-macos.sh`) and make the DMG from that; copy it into `dist/` after the user quit the app.
-3. `gh release create vX.Y.Z dist/Challenger-X.Y.Z.dmg --title "Challenger X.Y.Z" --notes-file <notes.md>`
-4. `./scripts/publish-update.sh <notes.txt>` (plain text, shown in the update window). It also deletes release DMGs
-   older than the previous one, so only the new and the previous release stay on the server.
-5. Check: `curl -s https://arcade4ever.net/challenger-release-88438843/latest.txt` shows the new version and the
-   DMG's sha256.
+3. `gh release create vX.Y.Z dist/Challenger-X.Y.Z-ARM.dmg dist/Challenger-X.Y.Z-X64.dmg --title "Challenger X.Y.Z"
+   --notes-file <notes.md>`. Never a draft or pre-release (GitHub's "latest" leaves them out). The notes need a
+   `## What's new` section: the update window shows it as plain text, up to the next `## ` heading or the 🤖 line.
+4. Check: `curl -s https://api.github.com/repos/ray77/challenger/releases/latest` lists both DMGs, each with a
+   `sha256:` digest (GitHub computes it; the update refuses a DMG without one).
+5. Bridge, for 0.8.7 only: copies up to 0.8.6 ask the old update server. `./scripts/publish-update.sh <notes.txt>`
+   (plain text) puts the ARM DMG there; check `curl -s https://arcade4ever.net/challenger-release-88438843/latest.txt`.
+   Later releases don't go there.
 
 ## Layout
 
@@ -147,6 +153,10 @@ Every release goes to GitHub **and** to the update server (installed copies only
   Challenger), opening (`open`: grouped by app, every app gets all its files in ONE call, so VLC makes a playlist; on a
   thread) and setting the default for one file (attribute `com.apple.LaunchServices.OpenWith`) or its whole type.
   macOS reports success even when it keeps the old app (e.g. apps in a temporary folder), so `check_new_app` looks again.
+  macOS 11 lacks NSWorkspace's calls for both (from macOS 12): `app_urls_11` (LSCopyApplicationURLsForURL) and
+  `set_default_11` (the attribute for one file, LSSetDefaultRoleHandlerForContentType for a type, no question from
+  macOS). `CHALLENGER_AS_MACOS11=1` takes those ways on a newer Mac too. Any other call newer than macOS 11 needs a
+  `respondsToSelector:` check (like `activate` in `mac.rs`): the SDK's headers tell (`API_AVAILABLE(macos(…))`).
   Tests change the app of files of their own only; setting one for a whole type changes the Mac: never in a test.
 - `src/app/open_ui.rs` – opening the marked files together (`marked_files`: folders stay out, a click on an unmarked item
   means only that one; double-click on a marked one brings the selection back, `before_click`), question from 100 files on,
@@ -212,14 +222,19 @@ Every release goes to GitHub **and** to the update server (installed copies only
   `cargo test` (plus `cargo test -- --ignored attached_device`), compare the release binary size (with fstool 0.6.1:
   19.9 MB, 13.8 MB without). New formats come with the update (feature groups `filesystems`, `containers`, `codecs`).
   Sample images: `CHALLENGER_MAKE_IMAGES=<dir> cargo test -- --ignored make_test_images`.
-- `src/update.rs` – built-in updates: `latest.txt` (version, dmg, size, sha256, notes) in the release folder (`FEED`,
-  HTTPS); download with curl to `~/Library/Caches/Challenger/update`, mount hidden, check sha256, version and that the
-  app satisfies the running app's designated requirement (same certificate), swap via `.Challenger-update.app`, unmount,
-  delete, relaunch. `Challenger --publish-update <dmg> [notes]` uploads by SFTP (keychain internet password of the upload
-  server; unknown host key needs `CHALLENGER_ACCEPT_KEY=<SHA256 fingerprint>`, then it is kept in the settings folder's
-  `known_hosts`) and deletes release DMGs older than the previous one (`prune_releases`). UI in `src/app/update_ui.rs`; quiet check at launch (frame 30, installed app only). Test aids:
-  `CHALLENGER_UPDATE_URL=file:///dir/` (local feed), `CHALLENGER_SHOT_UPDATE=1|install` (with `CHALLENGER_SHOT_FRAME=500`
-  for installs; screenshot runs never relaunch). Test with copies of the bundle signed by `scripts/sign-macos.sh`.
+- `src/update.rs` – built-in updates: the latest release from GitHub's API (`RELEASES`, JSON read with serde_json:
+  `tag_name`, the asset ending in `-<ARCH>.dmg`, its `size` and `digest` "sha256:…", the "What's new" part of `body` as
+  plain text, `whats_new`); DMGs only from the repository's release downloads (`DOWNLOADS`). Download with curl to
+  `~/Library/Caches/Challenger/update`, mount hidden, check sha256, version and that the app satisfies the running app's
+  designated requirement (same certificate), swap via `.Challenger-update.app`, unmount, delete, relaunch. Copies up to
+  0.8.6 read `latest.txt` (version, dmg, size, sha256, notes) on the old server (`FEED`); `Challenger --publish-update
+  <Challenger-X.Y.Z-ARM.dmg> [notes]` puts a bridge release there by SFTP (version without "-ARM", `bridge_version`;
+  keychain internet password of the upload server; unknown host key needs `CHALLENGER_ACCEPT_KEY=<SHA256 fingerprint>`,
+  then it is kept in the settings folder's `known_hosts`). UI in `src/app/update_ui.rs`; quiet check at launch (frame
+  30, installed app only). Test aids: `CHALLENGER_UPDATE_URL=file:///dir/latest.json` (a release in GitHub's JSON; its
+  DMGs may then be anywhere, e.g. file://), `CHALLENGER_SHOT_UPDATE=1|install` (with `CHALLENGER_SHOT_FRAME=500` for
+  installs; screenshot runs never relaunch). Test with copies of the bundle signed by `scripts/sign-macos.sh`; the Intel
+  build runs here under Rosetta (`arch -x86_64`).
 - `src/icons.rs` – icons painted with egui `Painter`
 - `src/app/motion.rs` – side panes coming and going (`motion::Pane::show` instead of `egui::SidePanel::show`, used by
   `ChallengerApp::side_panes`: `Effect::Cascade`, 530 ms, none with macOS's "Reduce motion" and on server tabs). Needs only

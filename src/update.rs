@@ -1,12 +1,12 @@
-//! Updates: Challenger asks the release folder on the web server for the
-//! newest version (`latest.txt`), downloads the DMG, mounts it out of sight,
-//! checks the app in it (checksum, version, and the same code signature as the
-//! running app – a DMG that someone else put on the server is refused),
-//! replaces the installed app, unmounts and deletes the DMG and starts again.
+//! Updates: Challenger asks GitHub for the newest release of its repository, takes the DMG for
+//! its own processor (`Challenger-<version>-ARM.dmg` / `-X64.dmg`), downloads it, mounts it out
+//! of sight, checks the app in it (the checksum GitHub keeps for the file, the version, and the
+//! same code signature as the running app – a DMG that someone else made is refused), replaces
+//! the installed app, unmounts and deletes the DMG and starts again.
 //!
-//! `Challenger --publish-update <dmg> [notes.txt]` uploads a release there by
-//! SFTP; the password comes from the keychain (never from a file). Only the new
-//! and the previous release DMG stay on the server.
+//! Copies up to 0.8.6 ask the old release folder on the web server instead (`latest.txt`).
+//! `Challenger --publish-update <ARM dmg> [notes.txt]` puts a release there by SFTP, as a bridge
+//! to GitHub; the password comes from the keychain (never from a file).
 
 use crate::i18n::{t, tf};
 use std::path::{Path, PathBuf};
@@ -14,46 +14,110 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Where the releases are (HTTPS, read by the app).
+/// The newest release (GitHub's API, JSON; drafts and pre-releases are left out).
+const RELEASES: &str = "https://api.github.com/repos/ray77/challenger/releases/latest";
+/// Where the DMGs of the releases are.
+const DOWNLOADS: &str = "https://github.com/ray77/challenger/releases/download/";
+/// The old release folder, read by copies up to 0.8.6 (HTTPS).
 const FEED: &str = "https://arcade4ever.net/challenger-release-88438843/";
 /// Where `--publish-update` puts them (SFTP).
 const UPLOAD_HOST: &str = "ftp.cluster100.hosting.ovh.net";
 const UPLOAD_USER: &str = "arcadee";
 const UPLOAD_DIR: &str = "www/challenger-release-88438843";
 
-/// Test aid: CHALLENGER_UPDATE_URL=<folder URL> reads the releases from another place.
-fn feed() -> String {
-    let mut f = std::env::var("CHALLENGER_UPDATE_URL").unwrap_or_else(|_| FEED.to_string());
-    if !f.ends_with('/') {
-        f.push('/');
+/// The end of the DMG name for this processor.
+pub const ARCH: &str = if cfg!(target_arch = "aarch64") { "ARM" } else { "X64" };
+
+/// The release to ask for. Test aid: CHALLENGER_UPDATE_URL=<URL of a release in GitHub's JSON,
+/// e.g. file:///dir/latest.json>; its DMGs may then lie anywhere (true).
+fn releases() -> (String, bool) {
+    match std::env::var("CHALLENGER_UPDATE_URL") {
+        Ok(u) => (u, true),
+        Err(_) => (RELEASES.to_string(), false),
     }
-    f
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Info {
     pub version: String,
+    /// The DMG's file name.
     pub dmg: String,
+    pub url: String,
     pub size: u64,
     pub sha256: String,
     pub notes: String,
 }
 
-/// `latest.txt`: key=value lines; "\n" in the notes stands for a line break.
-fn parse_info(text: &str) -> Option<Info> {
-    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(|v| v.trim().to_string());
-    let info = Info {
-        version: get("version")?,
-        dmg: get("dmg")?,
-        size: get("size")?.parse().ok()?,
-        sha256: get("sha256")?.to_lowercase(),
-        notes: get("notes").unwrap_or_default().replace("\\n", "\n"),
-    };
-    // Only a plain file name in the same folder.
-    let ok = !info.dmg.contains('/') && info.dmg.ends_with(".dmg") && info.sha256.len() == 64 && version_tuple(&info.version).is_some();
-    ok.then_some(info)
+/// A release as GitHub's API describes it. Ok(None): not newer than `current`.
+fn parse_release(json: &str, arch: &str, current: &str, anywhere: bool) -> Result<Option<Info>, String> {
+    let bad = || t("Die Update-Information auf dem Server ist ungültig.").to_string();
+    let r: serde_json::Value = serde_json::from_str(json).map_err(|_| bad())?;
+    let version = r["tag_name"].as_str().ok_or_else(bad)?.trim_start_matches('v').to_string();
+    version_tuple(&version).ok_or_else(bad)?;
+    if !newer(&version, current) {
+        return Ok(None);
+    }
+    let end = format!("-{arch}.dmg");
+    let asset = r["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("Challenger-") && n.ends_with(&end)))
+        .ok_or_else(|| tf("Version {} hat keinen Download für diesen Mac ({}).", &[&version, &arch]))?;
+    let dmg = asset["name"].as_str().unwrap_or_default().to_string();
+    let url = asset["browser_download_url"].as_str().unwrap_or_default().to_string();
+    let sha256 = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).unwrap_or_default().to_lowercase();
+    let size = asset["size"].as_u64().unwrap_or(0);
+    // A plain file name, only from the repository's releases, with a real checksum.
+    let ok = !dmg.contains('/')
+        && (anywhere || url.starts_with(DOWNLOADS))
+        && sha256.len() == 64
+        && sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        && size > 0;
+    ok.then(|| Info { version, dmg, url, size, sha256, notes: whats_new(r["body"].as_str().unwrap_or_default()) }).ok_or_else(bad).map(Some)
 }
 
+/// The part "What's new" of the release text (Markdown) as plain text for the update window.
+fn whats_new(body: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut inside = false;
+    for line in body.lines().map(str::trim_end) {
+        if let Some(head) = line.strip_prefix("## ") {
+            inside = head.to_lowercase().contains("new");
+            continue;
+        }
+        if line.starts_with("# ") || line.starts_with('\u{1F916}') {
+            inside = false;
+        }
+        if inside && !(line.is_empty() && lines.last().is_none_or(String::is_empty)) {
+            lines.push(plain_text(line));
+        }
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Markdown marks out: bold, code, links (their text stays), pictures.
+fn plain_text(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line.replace("**", "").replace('`', "");
+    while let Some(open) = rest.find('[') {
+        let picture = open > 0 && rest.as_bytes()[open - 1] == b'!';
+        let Some(mid) = rest[open..].find("](").map(|m| open + m) else { break };
+        let Some(close) = rest[mid..].find(')').map(|c| mid + c) else { break };
+        out.push_str(&rest[..if picture { open - 1 } else { open }]);
+        if !picture {
+            out.push_str(&rest[open + 1..mid]);
+        }
+        rest = rest[close + 1..].to_string();
+    }
+    out.push_str(&rest);
+    out
+}
+
+/// `latest.txt` of the old release folder: key=value lines; "\n" in the notes stands for a line break.
 fn render_info(i: &Info) -> String {
     format!("version={}\ndmg={}\nsize={}\nsha256={}\nnotes={}\n", i.version, i.dmg, i.size, i.sha256, i.notes.replace('\n', "\\n"))
 }
@@ -93,11 +157,13 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
 }
 
 fn fetch_info() -> Result<Option<Info>, String> {
-    let url = format!("{}latest.txt", feed());
-    let text = run("/usr/bin/curl", &["-fsSL", "--max-time", "20", "--proto", "=https,file", &url])
-        .map_err(|e| tf("Die Update-Information konnte nicht geladen werden: {}", &[&e]))?;
-    let info = parse_info(&text).ok_or_else(|| t("Die Update-Information auf dem Server ist ungültig.").to_string())?;
-    Ok(newer(&info.version, current_version()).then_some(info))
+    let (url, anywhere) = releases();
+    let json = run(
+        "/usr/bin/curl",
+        &["-fsSL", "--max-time", "20", "--proto", "=https,file", "--proto-redir", "=https", "-H", "Accept: application/vnd.github+json", &url],
+    )
+    .map_err(|e| tf("Die Update-Information konnte nicht geladen werden: {}", &[&e]))?;
+    parse_release(&json, ARCH, current_version(), anywhere)
 }
 
 #[derive(Clone, Debug)]
@@ -208,11 +274,10 @@ fn install(info: &Info, s: &Mutex<State>, cancel: &AtomicBool) -> Result<PathBuf
     let _ = std::fs::remove_file(&dmg);
 
     // 1. Download (curl in the background; progress from the file size).
-    let url = format!("{}{}", feed(), info.dmg);
     let mut child = Command::new("/usr/bin/curl")
-        .args(["-fsSL", "--max-time", "1800", "--proto", "=https,file", "-o"])
+        .args(["-fsSL", "--max-time", "1800", "--proto", "=https,file", "--proto-redir", "=https", "-o"])
         .arg(&dmg)
-        .arg(&url)
+        .arg(&info.url)
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -327,23 +392,22 @@ pub fn relaunch(app: &str) {
 // ---------------------------------------------------------------------------
 // Publishing a release (developer side).
 
-/// `Challenger --publish-update <dmg> [notes.txt]`: uploads the DMG and then
-/// `latest.txt` to the release folder (SFTP). The password is the keychain's
+/// `Challenger --publish-update <ARM dmg> [notes.txt]`: uploads the DMG and then
+/// `latest.txt` to the old release folder (SFTP), for copies up to 0.8.6 (all of them ARM). The password is the keychain's
 /// internet password for the upload server. An unknown server key is only
 /// accepted with CHALLENGER_ACCEPT_KEY=<SHA256 fingerprint>.
 pub fn publish(args: &[String]) -> Result<(), String> {
     use crate::remote::backend::Backend;
-    let dmg = PathBuf::from(args.first().ok_or("usage: --publish-update <dmg> [notes.txt]")?);
+    let dmg = PathBuf::from(args.first().ok_or("usage: --publish-update <ARM dmg> [notes.txt]")?);
     let name = dmg.file_name().and_then(|n| n.to_str()).ok_or("bad file name")?.to_string();
-    let version = name.trim_start_matches("Challenger-").trim_end_matches(".dmg").to_string();
-    version_tuple(&version).ok_or(format!("no version in {name}"))?;
+    let version = bridge_version(&name).ok_or(format!("{name}: not Challenger-<version>-ARM.dmg (copies up to 0.8.6 run on ARM only)"))?;
     let notes = match args.get(1) {
         Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?.trim().to_string(),
         None => String::new(),
     };
     let size = std::fs::metadata(&dmg).map_err(|e| e.to_string())?.len();
     let sha256 = run("/usr/bin/shasum", &["-a", "256", &dmg.to_string_lossy()])?.split_whitespace().next().unwrap_or_default().to_string();
-    let info = Info { version, dmg: name.clone(), size, sha256, notes };
+    let info = Info { version, dmg: name.clone(), url: format!("{FEED}{name}"), size, sha256, notes };
 
     let pass = run("/usr/bin/security", &["find-internet-password", "-a", UPLOAD_USER, "-s", UPLOAD_HOST, "-w"])
         .map_err(|_| format!("no keychain password for {UPLOAD_USER}@{UPLOAD_HOST}"))?;
@@ -389,8 +453,15 @@ pub fn publish(args: &[String]) -> Result<(), String> {
         Ok(gone) => gone.iter().for_each(|n| eprintln!("  removed {n}")),
         Err(e) => eprintln!("  old releases not removed: {e}"),
     }
-    eprintln!("published {} ({} bytes) to {}", info.version, info.size, feed());
+    eprintln!("published {} ({} bytes) to {FEED}", info.version, info.size);
     Ok(())
+}
+
+/// The version of an ARM release DMG for the old release folder ("Challenger-1.2.3-ARM.dmg" →
+/// "1.2.3"): copies up to 0.8.6 compare it with their own and check it in the app.
+fn bridge_version(name: &str) -> Option<String> {
+    let v = name.strip_prefix("Challenger-")?.strip_suffix("-ARM.dmg")?;
+    (version_tuple(v).is_some() && v.split('.').all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))).then(|| v.to_string())
 }
 
 /// The version of a release DMG ("Challenger-1.2.3.dmg"). Other names – also
@@ -466,14 +537,76 @@ mod tests {
         assert_eq!(release_version("Challenger-1.2.+3.dmg"), None);
     }
 
+    /// How copies up to 0.8.6 read `latest.txt` (their `parse_info`).
+    fn read_like_0_8_6(text: &str) -> Option<(String, String, u64, String, String)> {
+        let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(|v| v.trim().to_string());
+        let (version, dmg, size, sha256) = (get("version")?, get("dmg")?, get("size")?.parse().ok()?, get("sha256")?.to_lowercase());
+        let ok = !dmg.contains('/') && dmg.ends_with(".dmg") && sha256.len() == 64 && version_tuple(&version).is_some();
+        ok.then(|| (version, dmg, size, sha256, get("notes").unwrap_or_default().replace("\\n", "\n")))
+    }
+
     #[test]
-    fn info_round_trip_and_checks() {
-        let i = Info { version: "0.6.0".into(), dmg: "Challenger-0.6.0.dmg".into(), size: 42, sha256: "a".repeat(64), notes: "Neu:\n- Updates".into() };
-        assert_eq!(parse_info(&render_info(&i)), Some(i.clone()));
-        // No paths, no other files, a real checksum.
-        assert_eq!(parse_info(&render_info(&Info { dmg: "../x.dmg".into(), ..i.clone() })), None);
-        assert_eq!(parse_info(&render_info(&Info { dmg: "x.pkg".into(), ..i.clone() })), None);
-        assert_eq!(parse_info(&render_info(&Info { sha256: "abc".into(), ..i.clone() })), None);
-        assert_eq!(parse_info("version=0.6.0"), None);
+    fn old_copies_read_the_bridge() {
+        let version = bridge_version("Challenger-0.8.7-ARM.dmg").unwrap();
+        assert_eq!(version, "0.8.7");
+        let i = Info { version, dmg: "Challenger-0.8.7-ARM.dmg".into(), url: String::new(), size: 42, sha256: "a".repeat(64), notes: "Neu:\n- Updates".into() };
+        let (v, dmg, size, sha, notes) = read_like_0_8_6(&render_info(&i)).unwrap();
+        // They compare the version with theirs and with the app in the DMG: no "-ARM" in it.
+        assert!(newer(&v, "0.8.6"));
+        assert_eq!((dmg.as_str(), size, sha.as_str(), notes.as_str()), ("Challenger-0.8.7-ARM.dmg", 42, "a".repeat(64).as_str(), "Neu:\n- Updates"));
+        assert_eq!(bridge_version("Challenger-0.8.7-X64.dmg"), None);
+        assert_eq!(bridge_version("Challenger-0.8.7.dmg"), None);
+        assert_eq!(bridge_version("Challenger-0.8.x-ARM.dmg"), None);
+    }
+
+    fn release(tag: &str, assets: &str) -> String {
+        format!(
+            r#"{{"tag_name": "{tag}", "draft": false, "body": "<p><img src=\"x\"></p>\r\n\r\nA file manager.\r\n\r\n## Install\r\nOpen the DMG.\r\n\r\n## What's new\r\n\r\n**Intel Macs**\r\n- Runs on Intel Macs too (`-X64.dmg`), see [the README](https://x/y).\r\n- ![pic](https://x/p.png)Updates come from GitHub.\r\n\r\n\r\nKeep the backup.\r\n\r\n\ud83e\udd16 Generated with [Claude Code](https://claude.com/claude-code)", "assets": [{assets}]}}"#
+        )
+    }
+
+    fn asset(name: &str, url: &str, digest: &str) -> String {
+        format!(r#"{{"name": "{name}", "size": 1234, "digest": "{digest}", "browser_download_url": "{url}"}}"#)
+    }
+
+    #[test]
+    fn picks_the_dmg_for_this_processor() {
+        let sha = "ab".repeat(32);
+        let digest = format!("sha256:{sha}");
+        let dl = |n: &str| format!("{DOWNLOADS}v0.8.7/{n}");
+        let both = [asset("Challenger-0.8.7-ARM.dmg", &dl("Challenger-0.8.7-ARM.dmg"), &digest), asset("Challenger-0.8.7-X64.dmg", &dl("Challenger-0.8.7-X64.dmg"), &digest)].join(",");
+        let json = release("v0.8.7", &both);
+        for arch in ["ARM", "X64"] {
+            let i = parse_release(&json, arch, "0.8.6", false).unwrap().unwrap();
+            assert_eq!(i.dmg, format!("Challenger-0.8.7-{arch}.dmg"));
+            assert_eq!((i.version.as_str(), i.size, i.sha256.as_str(), i.url.clone()), ("0.8.7", 1234, sha.as_str(), dl(&i.dmg)));
+            assert_eq!(i.notes, "Intel Macs\n- Runs on Intel Macs too (-X64.dmg), see the README.\n- Updates come from GitHub.\n\nKeep the backup.");
+        }
+        // Not newer: nothing to do, whatever the release has.
+        assert_eq!(parse_release(&json, "ARM", "0.8.7", false), Ok(None));
+        assert_eq!(parse_release(&release("v0.8.6", ""), "ARM", "0.8.7", false), Ok(None));
+        // Newer, but no DMG for this processor.
+        let arm_only = release("v0.9.0", &asset("Challenger-0.9.0-ARM.dmg", &dl("Challenger-0.9.0-ARM.dmg"), &digest));
+        assert!(parse_release(&arm_only, "X64", "0.8.7", false).unwrap_err().contains("X64"));
+        // DMGs from elsewhere only in tests, never without a checksum or with a path.
+        let elsewhere = release("v0.9.0", &asset("Challenger-0.9.0-ARM.dmg", "https://example.com/Challenger-0.9.0-ARM.dmg", &digest));
+        assert!(parse_release(&elsewhere, "ARM", "0.8.7", false).is_err());
+        assert!(parse_release(&elsewhere, "ARM", "0.8.7", true).unwrap().is_some());
+        for bad in ["", "sha256:abc", "md5:0123", &format!("sha256:{}", "z".repeat(64))] {
+            let j = release("v0.9.0", &asset("Challenger-0.9.0-ARM.dmg", &dl("Challenger-0.9.0-ARM.dmg"), bad));
+            assert!(parse_release(&j, "ARM", "0.8.7", false).is_err(), "{bad}");
+        }
+        let path = release("v0.9.0", &asset("Challenger-0.9.0/../x-ARM.dmg", &dl("x"), &digest));
+        assert!(parse_release(&path, "ARM", "0.8.7", false).is_err());
+        assert!(parse_release("<html>rate limit</html>", "ARM", "0.8.7", false).is_err());
+    }
+
+    #[test]
+    fn plain_text_of_markdown() {
+        assert_eq!(plain_text("**Fixed**"), "Fixed");
+        assert_eq!(plain_text("- `.d64` and [link](http://a) end ![x](p.png)"), "- .d64 and link end ");
+        assert_eq!(plain_text("a [b] c"), "a [b] c");
+        assert_eq!(whats_new("## Install\nx\n## What's new\n\n- a\n\n\n- b\n"), "- a\n\n- b");
+        assert_eq!(whats_new("no sections"), "");
     }
 }

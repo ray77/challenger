@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, msg_send_id};
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSError, NSString, NSURL};
 use std::path::{Path, PathBuf};
 
 /// An app that can open a file.
@@ -74,10 +74,38 @@ fn bundle_id(app: &Path) -> Option<String> {
     }
 }
 
+// Launch Services' older functions, for macOS 11 (NSWorkspace has the newer ones from macOS 12 on).
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {
+    fn LSCopyApplicationURLsForURL(url: *const std::ffi::c_void, roles: u32) -> *mut std::ffi::c_void;
+    fn LSSetDefaultRoleHandlerForContentType(content_type: *const std::ffi::c_void, roles: u32, handler: *const std::ffi::c_void) -> i32;
+}
+const LS_ROLES_ALL: u32 = 0xFFFF_FFFF;
+
+/// NSWorkspace knows `sel` (macOS 12 and later). Test aid: CHALLENGER_AS_MACOS11=1 takes the
+/// macOS 11 way also on newer systems.
+fn workspace_has(sel: objc2::runtime::Sel) -> bool {
+    // SAFETY: plain NSObject query.
+    std::env::var_os("CHALLENGER_AS_MACOS11").is_none() && unsafe { msg_send![&NSWorkspace::sharedWorkspace(), respondsToSelector: sel] }
+}
+
+/// macOS 11: the apps for a file from Launch Services' older function.
+fn app_urls_11(file: &Path) -> Retained<NSArray<NSURL>> {
+    let url = file_url(file);
+    // SAFETY: NSURL is toll-free bridged to CFURL; the returned CFArray is ours (Create rule),
+    // NSArray takes it over.
+    unsafe { Retained::from_raw(LSCopyApplicationURLsForURL(Retained::as_ptr(&url).cast(), LS_ROLES_ALL).cast::<NSArray<NSURL>>()) }
+        .unwrap_or_else(|| NSArray::from_vec(Vec::new()))
+}
+
 /// All apps that can open this file, one per app (macOS lists every copy), without Challenger.
 fn apps_for(file: &Path, default: Option<&PathBuf>) -> Vec<App> {
-    // SAFETY: NSWorkspace query, any thread.
-    let urls: Retained<NSArray<NSURL>> = unsafe { msg_send_id![&NSWorkspace::sharedWorkspace(), URLsForApplicationsToOpenURL: &*file_url(file)] };
+    let urls = if workspace_has(objc2::sel!(URLsForApplicationsToOpenURL:)) {
+        // SAFETY: NSWorkspace query, any thread.
+        unsafe { msg_send_id![&NSWorkspace::sharedWorkspace(), URLsForApplicationsToOpenURL: &*file_url(file)] }
+    } else {
+        app_urls_11(file)
+    };
     let mut seen = std::collections::HashSet::new();
     let found = urls.iter().filter_map(url_path);
     default
@@ -192,6 +220,11 @@ fn open_batch(app: &Path, files: &[PathBuf], fail: impl Fn(String) + 'static) {
 /// Makes `app` the default for this file or for all files of its type. `done` (any thread) gets
 /// false if the person declined macOS's question.
 pub fn set_default(app: &Path, file: &Path, scope: Scope, done: impl Fn(Result<bool, String>) + 'static) {
+    if !workspace_has(objc2::sel!(setDefaultApplicationAtURL:toOpenFileAtURL:completionHandler:)) {
+        // macOS 11: Launch Services directly, macOS asks nothing there.
+        done(set_default_11(app, file, scope).map(|()| true));
+        return;
+    }
     let done = block2::RcBlock::new(move |e: *mut NSError| {
         // SAFETY: AppKit hands over nil or an error.
         done(match unsafe { error_text(e) } {
@@ -217,6 +250,56 @@ pub fn forget_own_app(file: &Path) {
     let Ok(path) = std::ffi::CString::new(file.as_os_str().as_bytes()) else { return };
     // SAFETY: two valid C strings.
     unsafe { libc::removexattr(path.as_ptr(), c"com.apple.LaunchServices.OpenWith".as_ptr(), 0) };
+}
+
+/// macOS 11: what `setDefaultApplicationAtURL:…` does from macOS 12 on. One file: Finder's
+/// attribute; its type: Launch Services' handler for the content type.
+fn set_default_11(app: &Path, file: &Path, scope: Scope) -> Result<(), String> {
+    let id = bundle_id(app).ok_or_else(|| tf("„{}“ hat keine Bundle-Kennung.", &[&app_name(app)]))?;
+    match scope {
+        Scope::File => set_own_app(file, app, &id),
+        Scope::Type => {
+            let none = std::ptr::null_mut::<*mut NSError>();
+            // SAFETY: NSWorkspace query; the error is not wanted.
+            let uti: Option<Retained<NSString>> =
+                unsafe { msg_send_id![&NSWorkspace::sharedWorkspace(), typeOfFile: &*NSString::from_str(&file.to_string_lossy()), error: none] };
+            let uti = uti.ok_or_else(|| tf("Die Art von „{}“ ist unbekannt.", &[&crate::fsops::shown_name(file)]))?;
+            let id = NSString::from_str(&id);
+            // SAFETY: NSString is toll-free bridged to CFString.
+            let status = unsafe { LSSetDefaultRoleHandlerForContentType(Retained::as_ptr(&uti).cast(), LS_ROLES_ALL, Retained::as_ptr(&id).cast()) };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(tf("Launch Services meldet Fehler {}.", &[&status]))
+            }
+        }
+    }
+}
+
+/// Finder's choice of app for one file: the attribute com.apple.LaunchServices.OpenWith, a binary
+/// property list with the app's path and bundle id.
+fn set_own_app(file: &Path, app: &Path, id: &str) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let none = std::ptr::null_mut::<*mut NSError>();
+    // SAFETY: Foundation objects made and turned into data on this thread.
+    let data: Option<Retained<NSData>> = unsafe {
+        let dict: Retained<AnyObject> = msg_send_id![class!(NSMutableDictionary), dictionary];
+        let zero: Retained<AnyObject> = msg_send_id![class!(NSNumber), numberWithInt: 0i32];
+        let _: () = msg_send![&dict, setObject: &*zero, forKey: &*NSString::from_str("version")];
+        let _: () = msg_send![&dict, setObject: &*NSString::from_str(&app.to_string_lossy()), forKey: &*NSString::from_str("path")];
+        let _: () = msg_send![&dict, setObject: &*NSString::from_str(id), forKey: &*NSString::from_str("bundleidentifier")];
+        // 200 = NSPropertyListBinaryFormat_v1_0.
+        msg_send_id![class!(NSPropertyListSerialization), dataWithPropertyList: &*dict, format: 200usize, options: 0usize, error: none]
+    };
+    let bytes = data.map(|d| d.bytes().to_vec()).ok_or("property list")?;
+    let path = std::ffi::CString::new(file.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: valid C strings and buffer.
+    let r = unsafe { libc::setxattr(path.as_ptr(), c"com.apple.LaunchServices.OpenWith".as_ptr(), bytes.as_ptr().cast(), bytes.len(), 0, 0) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
 }
 
 /// "Für alle …": the files meant by their type.
@@ -247,6 +330,29 @@ mod tests {
         let (all, none) = batches(paths(&["/b.mkv", "/a.txt", "/c.MP4", "/x.zzz", "/a.mkv"]), by_ext);
         assert_eq!(all, [(PathBuf::from("/VLC.app"), paths(&["/b.mkv", "/c.MP4", "/a.mkv"])), (PathBuf::from("/TextEdit.app"), paths(&["/a.txt"]))]);
         assert_eq!(none, paths(&["/x.zzz"]));
+    }
+
+    /// The macOS 11 ways give what NSWorkspace gives from macOS 12 on (runs on any macOS).
+    #[test]
+    fn macos_11_ways() {
+        let dir = std::env::temp_dir().join(format!("challenger-apps-11-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "x").unwrap();
+        let paths = |a: Retained<NSArray<NSURL>>| a.iter().filter_map(|u| url_path(&u)).collect::<std::collections::BTreeSet<_>>();
+        let old = paths(app_urls_11(&file));
+        // SAFETY: NSWorkspace query.
+        let new = paths(unsafe { msg_send_id![&NSWorkspace::sharedWorkspace(), URLsForApplicationsToOpenURL: &*file_url(&file)] });
+        // The older function may list a few more (System Information for text files).
+        assert!(!new.is_empty() && new.is_subset(&old), "missing on macOS 11: {:?}", new.difference(&old).collect::<Vec<_>>());
+        // Finder's attribute for this one file: Launch Services opens it with that app.
+        let default = default_app(&file);
+        let other = old.iter().find(|a| Some(*a) != default.as_ref() && bundle_id(a).is_some()).expect("a second app for .txt").clone();
+        set_default_11(&other, &file, Scope::File).unwrap();
+        assert_eq!(default_app(&file), Some(other));
+        forget_own_app(&file);
+        assert_eq!(default_app(&file), default);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub fn info_plist(version: &str) -> String {
     <key>CFBundleShortVersionString</key><string>{version}</string>
     <key>NSHumanReadableCopyright</key><string>(c) 2026 by Synthetic Development</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>LSMinimumSystemVersion</key><string>10.15</string>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

@@ -30,8 +30,10 @@ With macOS's "Reduce motion" Challenger does without the motion, with "Reduce tr
 
 ## Install
 
-Download `Challenger-<version>.dmg` from the [latest release](https://github.com/ray77/challenger/releases/latest), open it and
-drag **Challenger** onto **Programme** (Applications).
+Challenger runs on macOS 11 Big Sur and later. Download the DMG for your Mac from the
+[latest release](https://github.com/ray77/challenger/releases/latest): `Challenger-<version>-ARM.dmg` for Apple silicon
+(M1 and later), `Challenger-<version>-X64.dmg` for Intel Macs. Open it and drag **Challenger** onto **Programme**
+(Applications).
 
 The app is not notarized by Apple, so macOS blocks it on first launch: click **Done**, open
 **System Settings → Privacy & Security**, click **Open Anyway** next to the message about Challenger and confirm.
@@ -121,7 +123,7 @@ don't need this again.
 - Settings window in the app menu (Challenger → Settings …, ⌘-,) with tabs for compression, system integration, language and fstool
 - The About window lists every built-in library with its license
 - Remembers layout, columns, sort order and window size
-- Built-in updates: checks for a new version at launch and with "Check for Updates …" (app menu, File menu, About window); downloads the DMG, checks its checksum and that the app in it carries the same signature, replaces the app, removes the DMG and restarts
+- Built-in updates: checks GitHub for a new release at launch and with "Check for Updates …" (app menu, File menu, About window); downloads the DMG for its own processor (ARM or Intel), checks its checksum and that the app in it carries the same signature, replaces the app, removes the DMG and restarts
 
 ## Build
 
@@ -131,9 +133,11 @@ cargo build --release
 ./target/release/Challenger ~/Documents  # start in a folder
 ```
 
-macOS app bundle (release): `./scripts/bundle-macos.sh` → `dist/Challenger.app`
+macOS app bundle (release): `./scripts/bundle-macos.sh` → `dist/Challenger.app` (Apple silicon),
+`./scripts/bundle-macos.sh x64` → `dist/x64/Challenger.app` (Intel; needs `rustup target add x86_64-apple-darwin`)
 
-Disk image with a link to Applications: `./scripts/dmg-macos.sh` → `dist/Challenger-<version>.dmg`
+Disk image with a link to Applications: `./scripts/dmg-macos.sh [arm|x64]` → `dist/Challenger-<version>-ARM.dmg` /
+`-X64.dmg`
 
 The bundle is signed with a stable local certificate (created on first build in its own
 keychain), so macOS keeps Full Disk Access and folder permissions across rebuilds.
