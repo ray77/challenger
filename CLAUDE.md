@@ -234,7 +234,11 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   `tag_name`, the asset ending in `-<ARCH>.dmg`, its `size` and `digest` "sha256:…", the "What's new" part of `body` as
   plain text, `whats_new`); DMGs only from the repository's release downloads (`DOWNLOADS`). Download with curl to
   `~/Library/Caches/Challenger/update`, mount hidden, check sha256, version and that the app satisfies the running app's
-  designated requirement (same certificate), swap via `.Challenger-update.app`, unmount, delete, relaunch. Copies up to
+  designated requirement (same certificate), swap via `.Challenger-update.app`, unmount, delete, relaunch
+  (`RELAUNCH`: an `sh` helper in a process group of its own waits for the pid to end, then `open`s the app until its
+  program runs, five tries; right after the end macOS 15 on a slow Mac still counted the old app as running and nothing
+  started; log `~/Library/Caches/Challenger/relaunch.log`; test `CHALLENGER_TEST_DIR=<dir> cargo test -- --ignored
+  relaunch_opens_the_app`, a made-up app, not Challenger). Copies up to
   0.8.6 read `latest.txt` (version, dmg, size, sha256, notes) on the old server (`FEED`); `Challenger --publish-update
   <Challenger-X.Y.Z-ARM.dmg> [notes]` puts a bridge release there by SFTP (version without "-ARM", `bridge_version`;
   keychain internet password of the upload server; unknown host key needs `CHALLENGER_ACCEPT_KEY=<SHA256 fingerprint>`,

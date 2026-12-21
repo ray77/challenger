@@ -382,11 +382,60 @@ fn designated_requirement(app: &Path) -> Result<String, String> {
         .ok_or_else(|| t("Die installierte App ist nicht dauerhaft signiert – Updates sind nicht möglich.").to_string())
 }
 
+/// What the relaunch helper does, as an `sh -c` script; arguments: process id, app, its program, log file.
+/// It waits until that process has ended, then opens the app and checks that its program runs.
+/// `open` may come too early: right after the end macOS can still count the old app as running
+/// (seen on macOS 15 on a slow Mac) and only "activate" it, so nothing starts. Then it tries
+/// again, five times at most; an `open` of an app that does run only brings it to the front.
+const RELAUNCH: &str = r#"exec >"$4" 2>&1
+echo "$(date '+%F %T') waiting for $1 to end"
+while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+echo "$(date '+%T') ended"
+for try in 1 2 3 4 5; do
+  sleep 1
+  /usr/bin/open "$2"
+  rc=$?
+  echo "$(date '+%T') open $try: $rc"
+  i=0
+  [ $rc -eq 0 ] || i=16
+  while [ $i -lt 16 ]; do
+    if /bin/ps -axo comm= | /usr/bin/grep -Fxq -- "$3"; then echo "$(date '+%T') running"; exit 0; fi
+    sleep 0.5
+    i=$((i + 1))
+  done
+done
+echo "$(date '+%T') not running, gave up"
+"#;
+
+/// The relaunch helper's log (`RELAUNCH`), kept until the next update.
+pub fn relaunch_log() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join("Library/Caches/Challenger/relaunch.log")
+}
+
 /// Starts the (new) app once this process has ended, then quits.
 pub fn relaunch(app: &str) {
-    let script = format!("while kill -0 {} 2>/dev/null; do sleep 0.2; done; /usr/bin/open {}", std::process::id(), crate::remote::shell_quote(app));
-    let _ = Command::new("/bin/sh").args(["-c", &script]).spawn();
+    spawn_relaunch(std::process::id(), app, &relaunch_log());
     crate::mac::quit();
+}
+
+/// The relaunch helper, in a process group of its own: nothing that ends Challenger's group ends it too.
+fn spawn_relaunch(pid: u32, app: &str, log: &Path) -> Option<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let program = Path::new(app).join("Contents/MacOS/Challenger");
+    Command::new("/bin/sh")
+        .args(["-c", RELAUNCH, "challenger-relaunch", &pid.to_string(), app])
+        .arg(&program)
+        .arg(log)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +549,75 @@ pub(crate) fn prune_releases(b: &mut dyn crate::remote::backend::Backend, dir: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The relaunch helper waits for the process to end, opens the app through Launch Services
+    /// and sees it run. A made-up app (own bundle id, a C program that notes its start and runs
+    /// 4 s) in a folder with "(" and spaces; Challenger itself is not started.
+    /// `CHALLENGER_TEST_DIR=<dir> cargo test -- --ignored relaunch_opens_the_app`
+    #[test]
+    #[ignore]
+    fn relaunch_opens_the_app() {
+        let dir = PathBuf::from(std::env::var("CHALLENGER_TEST_DIR").expect("CHALLENGER_TEST_DIR")).join("Test (2) [x]");
+        let app = dir.join("Relaunch Test.app");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Challenger</string>
+<key>CFBundleIdentifier</key><string>com.syntheticdevelopment.challenger.relaunch-test</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+</dict></plist>"#,
+        )
+        .unwrap();
+        let marker = dir.join("started");
+        let source = dir.join("main.c");
+        std::fs::write(
+            &source,
+            format!("#include <stdio.h>\n#include <unistd.h>\nint main(void) {{ FILE *f = fopen(\"{}\", \"a\"); if (f) {{ fputs(\"x\", f); fclose(f); }} sleep(4); return 0; }}\n", marker.display()),
+        )
+        .unwrap();
+        let built = Command::new("/usr/bin/cc").arg(&source).arg("-o").arg(app.join("Contents/MacOS/Challenger")).status().unwrap();
+        assert!(built.success());
+        let mut old = Command::new("/bin/sleep").arg("1").spawn().unwrap();
+        let log = dir.join("relaunch.log");
+        let mut helper = spawn_relaunch(old.id(), app.to_str().unwrap(), &log).unwrap();
+        old.wait().unwrap();
+        helper.wait().unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        println!("{text}");
+        assert!(text.contains("ended") && text.trim_end().ends_with("running"), "{text}");
+        let starts = |n: usize| {
+            for _ in 0..50 {
+                if std::fs::read_to_string(&marker).unwrap_or_default().len() >= n {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            std::fs::read_to_string(&marker).unwrap_or_default()
+        };
+        assert_eq!(starts(1), "x", "started once");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+
+        // The first open finds nothing (here: the app is not there yet), the next one starts it.
+        let away = dir.join("away.app");
+        std::fs::rename(&app, &away).unwrap();
+        let mut old = Command::new("/bin/sleep").arg("1").spawn().unwrap();
+        let mut helper = spawn_relaunch(old.id(), app.to_str().unwrap(), &log).unwrap();
+        old.wait().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        std::fs::rename(&away, &app).unwrap();
+        helper.wait().unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        println!("{text}");
+        assert!(text.contains("open 1: 1") && text.trim_end().ends_with("running"), "{text}");
+        assert_eq!(starts(2), "xx", "started once more");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn versions() {
