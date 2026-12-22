@@ -799,10 +799,13 @@ mod tests {
     fn film_disk_c64() {
         let Some(dir) = std::env::var_os("CHALLENGER_MAKE_IMAGES").map(std::path::PathBuf::from) else { return };
         let mut disk = Disk::format("GAMES", "64");
-        let files = [("BOULDERS", 9000), ("HIGHSCORES", 300), ("LABYRINTH", 24_000), ("LOADER", 1800), ("MOON BASE", 31_000), ("RASTER BARS", 6100), ("SPRITES", 4000), ("TITLE TUNE", 5200)];
+        let files = [("BOULDERS", 9000), ("HIGHSCORES", 0), ("LABYRINTH", 24_000), ("LOADER", 1800), ("MOON BASE", 31_000), ("RASTER BARS", 6100), ("SPRITES", 4000), ("TITLE TUNE", 5200)];
         for (file, size) in files {
             let kind = if file == "HIGHSCORES" { FileType::Seq } else { FileType::Prg };
-            disk.write_file(file, kind, &vec![7; size]).unwrap();
+            // One entry a row of the hex editor.
+            let scores = b"** BOULDERS **  1 MIA     8142002 NILS    7960503 EMMA    6115504 LUIS    5408005 IDA     4997506 OLAF    3321007 YUKI    2750508 PAUL    1904009 ALEX    000150";
+            let data = if file == "HIGHSCORES" { [&scores[..], &[0; 80]].concat() } else { vec![7; size] };
+            disk.write_file(file, kind, &data).unwrap();
         }
         std::fs::write(dir.join("Games.d64"), disk.image_bytes()).unwrap();
     }

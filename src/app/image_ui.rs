@@ -133,10 +133,12 @@ impl ChallengerApp {
     }
 
     /// Over the files of an old computer's disk its pointer stands in for the arrow. Text fields
-    /// and column edges keep their own.
+    /// and column edges keep their own, windows and menus above the files have the arrow.
     pub(super) fn show_pointer(&mut self, ctx: &egui::Context) {
         let mouse = ctx.input(|i| i.pointer.hover_pos());
-        let over = self.old_disk_here().filter(|_| mouse.is_some_and(|p| self.files_rect.contains(p)));
+        let over = self.old_disk_here().filter(|_| mouse.is_some_and(|p| {
+            self.files_rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background)
+        }));
         let want = match (ctx.output(|o| o.cursor_icon), over) {
             (egui::CursorIcon::Default, Some(kind)) => pointer::Want::Old(kind),
             (egui::CursorIcon::Default, None) => pointer::Want::Arrow,

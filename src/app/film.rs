@@ -4,7 +4,7 @@
 //! the motion is even. The real mouse and keyboard are ignored, the pointer is painted.
 //!
 //! One step per line: `roll` / `cut` (pictures on / off), `wait secs`, `move x,y secs`, `click`
-//! (`click command` with ⌘), `double`, `down`, `up`, `key name`, `type text`,
+//! (`click command` with ⌘), `right` (the right button), `double`, `down`, `up`, `key name`, `type text`,
 //! `wheel x,y` (points), `grab /path|/path` (drags these files from here), `drop`,
 //! `slow n` (n times slower from here), `jobs n` (n made-up jobs in the progress window, 0 = done;
 //! it stays inside the window, since a picture of the window shows no other).
@@ -22,6 +22,7 @@ enum Step {
     Move(Pos2, f64),
     /// Pressed, with ⌘.
     Button(bool, bool),
+    Right(bool),
     Key(Key),
     Type(String),
     Wheel(egui::Vec2),
@@ -54,6 +55,7 @@ fn parse(script: &str) -> Result<Vec<Step>, String> {
                 steps.push(Step::Wait(0.08));
                 steps.extend(click);
             }
+            "right" => steps.extend([Step::Right(true), Step::Wait(0.08), Step::Right(false)]),
             "down" => steps.push(Step::Button(true, false)),
             "up" => steps.push(Step::Button(false, false)),
             "key" => steps.push(Step::Key(Key::from_name(rest).ok_or_else(bad)?)),
@@ -191,6 +193,10 @@ impl Film {
                     raw.modifiers = egui::Modifiers { command, mac_cmd: command, ..Default::default() };
                     raw.events.push(Event::PointerMoved(pos));
                     raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: raw.modifiers });
+                }
+                Step::Right(pressed) => {
+                    raw.events.push(Event::PointerMoved(pos));
+                    raw.events.push(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Default::default() });
                 }
                 Step::Key(key) => {
                     for pressed in [true, false] {

@@ -170,6 +170,35 @@ FILMS = {
     # Pointers of old computers over the files of their disks. (Close-ups, dot by dot.)
     "amiga": old_disk(269),
     "c64": old_disk(243),
+    # A high score on a C64 disk, changed in the hex editor. (Its folder has the disk only.)
+    "hex": {"every": 2, "folder": RETRO, "settings": {"columns": "name:330:1,status:70:0,date:140:0,type:150:1,size:90:1,created:160:0"}, "script": """
+        move 600,520 0
+        wait 2
+        move 300,243 0
+        double
+        wait 3
+        roll
+        move 300,269 0.5
+        right
+        wait 0.6
+        move 364,315 0.35
+        wait 0.2
+        click
+        wait 0.9
+        move 773,352 0.7
+        click
+        wait 0.4
+        type 999999
+        wait 0.7
+        move 786,583 0.6
+        wait 0.2
+        click
+        wait 1.3
+        move 562,458 0.6
+        wait 0.2
+        click
+        wait 2.0
+    """},
     # Every file flies to its place in the new view. The thumbnails are loaded before it starts.
     "views": {"every": 2, "script": f"""
         move {LARGE} 0

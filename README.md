@@ -17,6 +17,11 @@ is there, long lines fade out at the edge and scroll to the side:
 
 ![The terminal pane: listing a folder, scrolling to the side, going to the open folder](docs/effect-terminal.gif)
 
+A hex editor for the files on Amiga and Commodore disks, hex on the left, text on the right. Only the bytes you type are
+written, after a backup of the disk:
+
+![A high score on a C64 disk changed in the hex editor and saved](docs/effect-hex.gif)
+
 | Change the view and every file flies to its new place | Windows of frosted glass flow out of the button you pressed *(slowed down here)* |
 |---|---|
 | ![Files flying from the details list to extra large icons, tiles and back](docs/effect-views.gif) | ![Windows opening and closing like a genie](docs/effect-windows.gif) |

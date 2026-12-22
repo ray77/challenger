@@ -285,7 +285,7 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
 - `src/app/pointer.rs` – over the files of an old computer's disk (`old_disk_here`: ADF = `Kind::Amiga`, Commodore images =
   `Kind::C64`, a glowing crosshair) its pointer stands in for the arrow and turns into macOS's when the mouse leaves them
   (`POINTER` = `Effect::Morph`, 300 ms; the lab has all effects; none of it with "Reduce motion"). Text fields and the edges of columns and
-  panes keep theirs, the change goes on unseen meanwhile. Drawn dot
+  panes keep theirs, windows and menus above the files have the arrow, the change goes on unseen meanwhile. Drawn dot
   by dot for the screen: macOS enlarges every pointer by the setting `mouseDriverCursorSize`, so the picture is made that
   much smaller and whole points large, else it is blurred. A real NSCursor: `install` puts `reset_cursor_rects` around winit's
   `resetCursorRects`; outside the window `put` sets it directly while the change still runs. Pictures of the window do not
