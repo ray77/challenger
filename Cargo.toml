@@ -3,7 +3,7 @@ description = "Challenger – a file manager in the style of the classic Windows
 authors = ["Synthetic Development"]
 license = "MIT"
 name = "challenger"
-version = "0.8.8"
+version = "0.8.9"
 edition = "2021"
 build = "build.rs"
 
@@ -36,6 +36,8 @@ objc2-foundation = { version = "0.2", features = ["NSProcessInfo", "NSString", "
 objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage", "NSResponder", "NSMenu", "NSMenuItem", "NSSharingService", "NSWorkspace", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow"] }
 libc = "0.2"
 serde_json = "1"
+# The screen of the terminal (src/app/term.rs): what programs print, as characters in their places.
+vt100 = "0.16.2"
 # Servers: SFTP / SCP (libssh2, OpenSSL built from source), FTP / FTPS (TLS via
 # the macOS Security framework), passwords in the macOS keychain.
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }

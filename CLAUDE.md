@@ -213,6 +213,16 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   that differ; so no lock and no shared thread, several windows may have the image open. Names: `cbm_name` (16 characters,
   capitals), extension = type (`import`), `stored_as` tells the transfer which name a file got. Sample images:
   `CHALLENGER_MAKE_IMAGES=<dir> cargo test -- --ignored make_c64_images`. Update: change the tag, `python3 scripts/licenses.py`, `cargo test`.
+- `src/app/hex_ui.rs` – hex editor for files on C64 and Amiga disks ("Im HEX-Editor öffnen" in the context menu, `hex_here`): hex on
+  the left, text on the right (PETSCII / ASCII or Latin-1), up to 8 MB. Bytes are only overwritten, never added, so saving
+  is `Backend::patch(path, old, new)`: C64 = Sector64's `rewrite_entry` (same blocks, same directory entry), AFFS = our own
+  block patch in `image.rs` (`patch`, `affs_file`; fstool cannot write in place there): it walks the file's blocks itself,
+  writes nothing unless that gives exactly what fstool reads, then only the blocks that differ (OFS: with their checksum), reads
+  them back and restores them if that fails. Both refuse when the file is no longer `old`. `Backend::fixed` says why a file cannot
+  be changed (locked, REL, GEOS). A disk that is only read asks "Schreiben erlauben" first (`WriteAsk::saves`), then
+  `hex_poll` saves. An editor is found by image + partition + path, since the connection's number changes then. Changes not saved
+  are asked about when an editor or an extra window closes, not at ⌘Q. Test: `CHALLENGER_SERVER_TEST_DO` steps `hex:Name`,
+  `hexgo:<offset>`, `hextext`, `hextype:…`, `hexsave`, `hexclose` (on copies of images)
 - `src/remote/device.rs` – drives macOS did not mount: `unmounted` (diskutil `-plist`, read with `imageinfo::plist`),
   `open` (the node directly if the user may read it, else `/usr/libexec/authopen -stdoutpipe`, descriptor via
   SCM_RIGHTS; macOS asks for an administrator password), `FdDevice` (whole-sector reads through a 256 KiB window).
@@ -312,7 +322,7 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   window is) into an egui texture as large as the window; a mesh with the window's shape on the screen shows it. The GL
   objects exist once (`TOOLS`, all windows share one context). `picture` gives it sharp, for `Effect::Water` (lab only).
 - `src/app/film.rs` – films the window for the README: `python3 scripts/readme-gifs.py <work folder> [name …]` (release build
-  first; needs ffmpeg, Pillow, numpy) makes `docs/effect-*.gif` from the scripts in it (`CHALLENGER_FILM=<script>`, one step
+  first, or `CHALLENGER_APP=<program>`; needs ffmpeg, Pillow, numpy) makes `docs/effect-*.gif` from the scripts in it (`CHALLENGER_FILM=<script>`, one step
   per line). egui's clock runs in fixed steps of 1/50 s, so the motion is even however slow a frame is; real mouse and keys are
   ignored; made-up home folder on its own APFS image (`/Volumes/Challenger Demo`, ejected afterwards). The progress window
   is drawn inside the window then (`progress_ui::film`), with made-up jobs; drives of the Mac are not listed (`fsops::drives`); the
@@ -321,19 +331,49 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
 - Dark or light is Challenger's own setting (`dark`, dark by default), never macOS's appearance: `setup_style` sets egui's
   theme too (`set_theme`), else egui switches to its other, unstyled style when macOS changes (test `system_theme_does_not_win`).
 - `examples/lab/` – the lab, a small window for trying out effects before they go into Challenger (builds in 2 s; shares
-  `src/icons.rs`, `src/app/motion.rs`, `src/app/switch.rs`, `src/app/fold.rs`, `unfold.rs`, `long_name.rs`, `drag.rs`, `popup.rs`, `pointer.rs` and `glass.rs` by `#[path]`; their tests also run with
+  `src/icons.rs`, `src/app/motion.rs`, `src/app/switch.rs`, `src/app/fold.rs`, `unfold.rs`, `long_name.rs`, `drag.rs`, `popup.rs`, `pointer.rs`, `view_icon.rs`, `term.rs` and `glass.rs` by `#[path]`; their tests also run with
   `cargo test --example lab`). `main.rs`: frame, frame times, `Timing`, list of experiments
   (`trait Experiment`); `look.rs`: Challenger's colours and ribbon buttons; `window.rs`: made-up Challenger window with all
   panes and views, same sizes as in `src/app.rs`; `panes.rs` / `views.rs` / `names.rs` (long names running out
   at the end of their column, `LAB_COMPARE=0` = in the list) / `ribbon.rs` / `dragging.rs` (dragging files with the real mouse onto
   the made-up folders, or a demo: `LAB_COUNT=1..5` files, `LAB_AT` holds the demo, played frame by frame up to there) /
   `tree.rs` (branches of the navigation pane opening and closing), `popups.rs` (windows opening: copy window, shortcuts, question, settings, made up in `dialogs.rs`;
-  `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. `tree.rs` takes `LAB_LONG=1`; `pointers.rs` (the real mouse pointer, enlarged in a card; `LAB_KIND=c64`, `LAB_DOTS=n`). Tests: `LAB_TAB=0..7` (the order in `main.rs`, 7 by default), `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
+  `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. `tree.rs` takes `LAB_LONG=1`; `pointers.rs` (the real mouse pointer, enlarged in a card; `LAB_KIND=c64`, `LAB_DOTS=n`), `symbols.rs` (symbols of the views, all looks side by side; `LAB_COMPARE=0` = the files), `terminals.rs` (the terminal as a third pane on the right with a real shell, in made-up folders in the temporary folder; `LAB_SKIN`, `LAB_FOLDER=1`, `LAB_TYPE`, `LAB_APPLY=1`, `LAB_FOLLOW=1`; with `LAB_SHOT` always `HOME=<scratch folder>`). Tests: `LAB_TAB=0..9` (the order in `main.rs`, 9 by default), `LAB_WAIT=secs` before the picture, `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
   there), `LAB_FROM` / `LAB_TO` (views in ribbon order, or ribbon tabs), `LAB_RIGHT=details`, `LAB_LIGHT=1`; `LAB_BENCH=1` plays every
   effect and prints the frame times.
 - `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows (`ChallengerApp::logo`: scaled on
   the CPU to exactly the pixels it covers; scaled by the GPU it broke up on screens without Retina); `docs/logo.png`
   (original) for the README. `CHALLENGER_SHOT_ZOOM=0.5` draws a Retina window at one pixel per point
+- `src/textfile.rs` – bytes of a text file as text for the preview and details panes: UTF-16 with its mark, UTF-8, CP437 for
+  `.nfo` / `.diz` (their frames and blocks), else Windows-1252. The preview (`text_preview`) fits an NFO's font to the pane, wraps
+  `.txt` / `.md` and reads only the first 20,000 bytes, in every frame
+- `src/app/view_icon.rs` – symbols of the eight views in the ribbon's "Layout" (`LAYOUT` = `Look::Grid`, chosen in the lab), on
+  a grid of 16 × 16 whole points
+- `src/app/term.rs` – a terminal of our own (screen parsed by the crate `vt100`): the user's login shell on a pty, one thread
+  reads, one writes; screen, keys, mouse and marking in `Term::show`. `Filter` adds what `vt100` lacks (REP, the old line
+  characters). `go_to` types `cd '…'` at the prompt; refused while a program runs (`tcgetpgrp`) and for names with control
+  characters, which the shell would take for keys even within quotes. Where the shell is comes from the kernel (`folder`), so
+  nothing has to be set up in it. Output cannot reach the clipboard (OSC 52 ignored). A line too long for the pane stays one
+  line (`lines` joins the rows `vt100` broke it into): the view moves to the side (trackpad, bar below, along with the cursor
+  while typing) and lines that go on get dark at the edge (`darken`); full-screen programs are shown as they are. `vt100` cuts lines when
+  it gets narrower, so `printed_again` prints everything anew into a screen of the new size (when the mouse is let go). The shell
+  hears of a new width only when that does not break the command being typed anew (`breaks_anew`) and not between the end of a
+  command and the prompt (at most 0.3 s), else zsh and bash draw it
+  in the wrong rows. `Answers::floor` keeps what was there before `clear` out of sight. `ls` is in colours (`CLICOLOR`, `LSCOLORS`,
+  unless the user has set them). The prompt is only ">" (`command`): zsh reads start files of ours (`ZDOTDIR`, written to
+  `terminal/` in the settings folder), which read the user's own first and then set it before every command; bash gets it
+  through `PROMPT_COMMAND`, fish with `-C`; the user's files are never changed. It is printed in a marker colour (`PROMPT_MARK`)
+  and drawn in `Colors::prompt`: green while the shell is in the open folder, all of them at once. `Filter` adds a background that is
+  never drawn, the number of the folder it was printed in: with the mouse over a ">" `Term::over` is that folder (hint). The block cursor fades
+  (`fade`, 25 frames a second, for a minute after the last key; steady with "Reduce motion"). Dropped, it sends SIGHUP several times: right between fork and exec a signal is lost
+- `src/app/term_ui.rs` – the terminal as third pane on the right (`Pane::Terminal`, a `motion::Pane` and width of its own, also on
+  server tabs), with "Folgen" (setting `terminal_follow`) and "Im Ordner anwenden", chosen in the lab, as are the colours (black, in light mode too) and the font size 10.5. One per window; the shell starts
+  when the pane is first shown, runs on while it is closed, ends with the window (`terminal_keeps_open` asks while a
+  program runs; ⌘Q does not ask). While it has the keyboard `terminal_keys` takes the keys out of egui's input at the start of the frame, so
+  no shortcut or question acts on them too; only ⌘N, ⌘W, ⌘F1, ⌘, and ⌘Q stay Challenger's. Focus: `Memory::has_focus`, not
+  `Response::has_focus` (false in a window behind others, as all test windows are). Test, always with `HOME=<scratch folder>`:
+  `CHALLENGER_SHOT_PANE=terminal` + `CHALLENGER_SHOT_TYPE` / `_PRESS=enter`, `CHALLENGER_SHOT_FOCUS=1` (as if in front: full cursor), `CHALLENGER_SHOT_TERMINAL_ASK=1` (question at frame 150),
+  `CHALLENGER_WINDOWS_DO` steps `term:<window>:<line>` (prints `TERMINAL …`), `termend:<window>`
 - `src/i18n.rs` – translations
 
 ## Conventions
@@ -345,7 +385,7 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
 - Screenshot test aids: `--screenshot out.png` plus `CHALLENGER_SHOT_*` env vars
   (e.g. `CHALLENGER_SHOT_SYSINT`, `CHALLENGER_SHOT_KEYS`, `CHALLENGER_SHOT_ABOUT`, `CHALLENGER_SHOT_REVEAL=path`) open dialogs or
   trigger actions at fixed frames (`CHALLENGER_SHOT_LIGHT` = light mode, any value, even empty). `CHALLENGER_AE_LOG=file` logs Apple events.
-  `CHALLENGER_SHOT_PANE=details|preview` opens a pane, `CHALLENGER_SHOT_VIEW=xl|large|medium|tiles|content` sets the view, `CHALLENGER_SHOT_SIZE=WxH` sets the window size (the screen may
+  `CHALLENGER_SHOT_PANE=details|preview|terminal` opens a pane, `CHALLENGER_SHOT_VIEW=xl|large|medium|tiles|content` sets the view, `CHALLENGER_SHOT_SIZE=WxH` sets the window size (the screen may
   limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 …
   (`r` before a point = right-click), `CHALLENGER_SHOT_PRESS="down;shift+down;…"` presses keys every 5 frames from frame 80
   (down, up, home, end, enter, delete, escape), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,

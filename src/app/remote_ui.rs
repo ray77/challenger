@@ -678,6 +678,10 @@ impl ChallengerApp {
                 self.pending.push(Action::OpenAll(self.marked_files(Some(path))));
                 ui.close();
             }
+            if !is_dir && self.hex_here() && ui.button(t("Im HEX-Editor öffnen")).clicked() {
+                self.open_hex(path);
+                ui.close();
+            }
             if let Some(dl) = dirs::download_dir() {
                 if ui.button(t("In \"Downloads\" laden")).clicked() {
                     self.remote_download_to(dl);
@@ -1285,7 +1289,7 @@ impl ChallengerApp {
         }
         let Ok(script) = std::env::var("CHALLENGER_SERVER_TEST_DO") else { return };
         let Some((conn, dir)) = self.remote_here() else { return };
-        let busy = self.tab().loading.is_some() || !self.mounting.is_empty() || self.put_when_open.is_some() || !self.transfers.is_empty() || !self.taking_out.is_empty() || !self.remote_ops.is_empty();
+        let busy = self.tab().loading.is_some() || !self.mounting.is_empty() || self.put_when_open.is_some() || !self.transfers.is_empty() || !self.taking_out.is_empty() || !self.remote_ops.is_empty() || self.hex_busy();
         if busy {
             IDLE.store(0, Relaxed);
             return;
@@ -1343,6 +1347,12 @@ impl ChallengerApp {
                 }
             }
             "allow" => self.allow_write(),
+            "hex" => {
+                if let Some(p) = by_name(self, arg) {
+                    self.open_hex(&p);
+                }
+            }
+            "hexgo" | "hextext" | "hextype" | "hexsave" | "hexclose" => self.hex_test(cmd, arg),
             "open" => {
                 if let Some(p) = by_name(self, arg) {
                     self.handle(Action::Open(p));

@@ -77,12 +77,26 @@ pub trait Backend: Send {
     fn stored_as(&mut self) -> Option<String> {
         None
     }
+    /// Puts other bytes into a file where it is (hex editor): `old` is what it held when it was
+    /// read, `new` as long as that. Only disks of a C64 and an Amiga can.
+    fn patch(&mut self, _path: &str, _old: &[u8], _new: &[u8]) -> Result<()> {
+        Err(Error::Other(t("Das Laufwerk kann nur gelesen werden.").to_string()))
+    }
+    /// Why `patch` refuses this file, if that is known beforehand.
+    fn fixed(&mut self, _path: &str) -> Option<String> {
+        None
+    }
     /// Cheap check that the connection still works.
     fn alive(&mut self) -> bool;
     /// Bytes in all and free, where known (image volumes).
     fn space(&mut self) -> Option<(u64, u64)> {
         None
     }
+}
+
+/// `patch` found another content than the one that was edited.
+pub fn changed_since(path: &str) -> Error {
+    Error::Other(tf("„{}“ wurde inzwischen geändert. Bitte neu öffnen.", &[&super::file_name(path)]))
 }
 
 /// Copies in 64 KB pieces and reports progress.

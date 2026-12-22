@@ -21,6 +21,8 @@ mod panes;
 mod pointers;
 mod popups;
 mod ribbon;
+mod symbols;
+mod terminals;
 mod tree;
 mod views;
 mod window;
@@ -51,6 +53,10 @@ mod switch;
 #[path = "../../src/app/unfold.rs"]
 #[allow(dead_code)]
 mod unfold;
+#[path = "../../src/app/term.rs"]
+mod term;
+#[path = "../../src/app/view_icon.rs"]
+mod view_icon;
 #[path = "../../src/icons.rs"]
 #[allow(dead_code, float_literal_f32_fallback)]
 mod icons;
@@ -111,6 +117,8 @@ fn experiments(window: &mut Window, chosen: usize) -> Vec<Box<dyn Experiment>> {
         Box::new(popups::Popups::new(window, chosen == 5)),
         Box::new(tree::Branches::new(window, chosen == 6)),
         Box::new(pointers::Pointers::new(window, chosen == 7)),
+        Box::new(symbols::Symbols::new(window, chosen == 8)),
+        Box::new(terminals::Terminals::new(window, chosen == 9)),
     ]
 }
 
@@ -277,6 +285,7 @@ struct Lab {
     frames: Frames,
     frame: u32,
     shot: Option<String>,
+    shooting: bool,
     bench: bool,
 }
 
@@ -296,6 +305,8 @@ impl eframe::App for Lab {
             ui.spacing_mut().button_padding = vec2(10.0, 5.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("LABOR").strong().color(Color32::from_rgb(120, 190, 255)));
+                ui.spacing_mut().button_padding.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 for (i, e) in self.all.iter().enumerate() {
                     ui.selectable_value(&mut self.chosen, i, e.name());
                 }
@@ -314,6 +325,8 @@ impl eframe::App for Lab {
         // Only there the files have long names.
         self.window.long = self.chosen == 2;
         self.window.disk = None;
+        self.window.symbol_cards = false;
+        self.window.in_terminal = false;
         self.window.card_moving = false;
         self.all[self.chosen].before(ctx, &mut self.window);
         let moved = self.window.show(ctx);
@@ -332,7 +345,10 @@ impl eframe::App for Lab {
         }
         if let Some(path) = &self.shot {
             ctx.request_repaint();
-            if self.frame == 20 {
+            // `LAB_WAIT` seconds later, for what a program in the terminal does until then.
+            let wait = var("LAB_WAIT").unwrap_or(0.0);
+            if self.frame >= 20 && ctx.input(|i| i.time) >= wait && !self.shooting {
+                self.shooting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             }
             let image = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
@@ -349,7 +365,7 @@ fn main() -> eframe::Result {
     let shot = std::env::var("LAB_SHOT").ok();
     let bench = std::env::var_os("LAB_BENCH").is_some();
     look::DARK.store(std::env::var_os("LAB_LIGHT").is_none(), Relaxed);
-    let chosen = var("LAB_TAB").unwrap_or(7usize).min(7);
+    let chosen = var("LAB_TAB").unwrap_or(9usize).min(9);
     let viewport = egui::ViewportBuilder::default().with_title("Challenger – Labor").with_inner_size([1180.0, 900.0]).with_min_inner_size([900.0, 560.0]).with_active(shot.is_none() && !bench);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
@@ -358,7 +374,7 @@ fn main() -> eframe::Result {
         Box::new(move |_| {
             let mut window = Window::new();
             let all = experiments(&mut window, chosen);
-            Ok(Box::new(Lab { window, all, chosen, moving: false, frames: Frames::default(), frame: 0, shot, bench }))
+            Ok(Box::new(Lab { window, all, chosen, moving: false, frames: Frames::default(), frame: 0, shot, shooting: false, bench }))
         }),
     )
 }

@@ -4,7 +4,8 @@
 //! the motion is even. The real mouse and keyboard are ignored, the pointer is painted.
 //!
 //! One step per line: `roll` / `cut` (pictures on / off), `wait secs`, `move x,y secs`, `click`
-//! (`click command` with ⌘), `double`, `down`, `up`, `key name`, `grab /path|/path` (drags these files from here), `drop`,
+//! (`click command` with ⌘), `double`, `down`, `up`, `key name`, `type text`,
+//! `wheel x,y` (points), `grab /path|/path` (drags these files from here), `drop`,
 //! `slow n` (n times slower from here), `jobs n` (n made-up jobs in the progress window, 0 = done;
 //! it stays inside the window, since a picture of the window shows no other).
 
@@ -22,6 +23,8 @@ enum Step {
     /// Pressed, with ⌘.
     Button(bool, bool),
     Key(Key),
+    Type(String),
+    Wheel(egui::Vec2),
     Grab(Vec<PathBuf>),
     Drop,
     Slow(f64),
@@ -54,6 +57,12 @@ fn parse(script: &str) -> Result<Vec<Step>, String> {
             "down" => steps.push(Step::Button(true, false)),
             "up" => steps.push(Step::Button(false, false)),
             "key" => steps.push(Step::Key(Key::from_name(rest).ok_or_else(bad)?)),
+            // As fast as somebody types.
+            "type" => steps.extend(rest.chars().flat_map(|c| [Step::Type(c.into()), Step::Wait(0.09)])),
+            "wheel" => {
+                let (x, y) = rest.split_once(',').ok_or_else(bad)?;
+                steps.push(Step::Wheel(vec2(number(x)? as f32, number(y)? as f32)));
+            }
             "grab" => steps.push(Step::Grab(rest.split('|').map(PathBuf::from).collect())),
             "drop" => steps.push(Step::Drop),
             "jobs" => steps.push(Step::Jobs(number(rest)? as usize)),
@@ -188,6 +197,8 @@ impl Film {
                         raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
                     }
                 }
+                Step::Type(c) => raw.events.push(Event::Text(c)),
+                Step::Wheel(delta) => raw.events.push(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers: Default::default() }),
                 Step::Grab(files) => {
                     self.grabbed = Some(files.clone());
                     self.files = files;
@@ -255,6 +266,7 @@ mod tests {
         assert_eq!(s[2..5], [Step::Button(true, false), Step::Wait(0.08), Step::Button(false, false)]);
         assert_eq!(s[6], Step::Grab(vec!["/a b".into(), "/c".into()]));
         assert_eq!(s.len(), 9);
+        assert_eq!(parse("type l \nwheel -20,0").unwrap(), [Step::Type("l".into()), Step::Wait(0.09), Step::Wheel(vec2(-20.0, 0.0))]);
         for bad in ["jump", "move 3 1", "wait x", "key Nothing"] {
             assert!(parse(bad).is_err(), "{bad}");
         }

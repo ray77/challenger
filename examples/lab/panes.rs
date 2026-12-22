@@ -27,7 +27,7 @@ impl Panes {
 
 impl Experiment for Panes {
     fn name(&self) -> &'static str {
-        "Bereiche ein- und ausblenden"
+        "Bereiche"
     }
 
     fn controls(&mut self, ui: &mut Ui, w: &mut Window) {

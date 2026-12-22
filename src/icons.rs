@@ -567,6 +567,18 @@ pub fn panes(p: &Painter, r: Rect, which: u8, color: Color32) {
     p.rect_stroke(b, CornerRadius::ZERO, Stroke::new(1.0, color), StrokeKind::Inside);
 }
 
+/// A dark window with a prompt, the terminal pane.
+pub fn terminal(p: &Painter, r: Rect, line: Color32) {
+    let b = Rect::from_center_size(r.center(), vec2(r.width(), r.width() * 0.8));
+    p.rect_filled(b, CornerRadius::ZERO, Color32::from_rgb(24, 28, 34));
+    p.rect_stroke(b, CornerRadius::ZERO, Stroke::new(1.0_f32, line), StrokeKind::Inside);
+    let u = b.width() / 16.0;
+    let at = |x: f32, y: f32| b.min + vec2(x, y) * u;
+    let pen = Stroke::new(1.4 * u, Color32::from_rgb(90, 170, 255));
+    p.line(vec![at(3.5, 3.5), at(6.3, 6.3), at(3.5, 9.1)], pen);
+    p.line_segment([at(7.8, 9.4), at(12.0, 9.4)], Stroke::new(1.4 * u, Color32::WHITE));
+}
+
 pub fn zip(p: &Painter, r: Rect) {
     folder(p, r);
     let c = r.center();

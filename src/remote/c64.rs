@@ -15,7 +15,7 @@
 //! the file. So a change that fails leaves the image as it was, and several
 //! windows and copy jobs can have the same image open.
 
-use super::backend::{Backend, Error, Progress, RemoteEntry, Result};
+use super::backend::{changed_since, Backend, Error, Progress, RemoteEntry, Result};
 use super::image::{OpenError, Volume, Writing};
 use crate::i18n::{t, tf};
 use sector64::directory::FileType;
@@ -65,6 +65,8 @@ struct File {
     size: u64,
     /// Its number in the directory it is in.
     index: usize,
+    /// Why its bytes cannot be changed one by one (`fixed`).
+    fixed: Option<String>,
 }
 
 fn open_error(e: &sector64::Error) -> OpenError {
@@ -101,7 +103,7 @@ fn free_path(files: &[File], dir: &str, name: &str, ext: &str) -> String {
 
 fn add(files: &mut Vec<File>, path: String, data: std::result::Result<Vec<u8>, String>, index: usize) {
     let size = data.as_ref().map_or(0, |d| d.len() as u64);
-    files.push(File { path, data: Some(data), size, index });
+    files.push(File { path, data: Some(data), size, index, fixed: None });
 }
 
 /// The type of an entry as file name extension.
@@ -119,7 +121,7 @@ fn add_entries(disk: &Disk, entries: Vec<Entry>, dir: &str, above: &mut Vec<(u8,
         let name = shown(&e.name_raw);
         if disk.is_subdirectory(&e) {
             let path = free_path(files, dir, &name, "");
-            files.push(File { path: path.clone(), data: None, size: 0, index });
+            files.push(File { path: path.clone(), data: None, size: 0, index, fixed: None });
             let at = (e.first_track, e.first_sector);
             // A damaged disk may have a folder inside itself.
             if above.len() < DEPTH && !above.contains(&at) {
@@ -136,6 +138,32 @@ fn add_entries(disk: &Disk, entries: Vec<Entry>, dir: &str, above: &mut Vec<(u8,
         }
         let path = free_path(files, dir, &name, extension(disk, &e));
         add(files, path, member, index);
+        if let Some(f) = files.last_mut() {
+            f.fixed = fixed(disk, &e);
+        }
+    }
+}
+
+/// Files Sector64 does not give other bytes (`Disk::rewrite_entry`).
+fn fixed(disk: &Disk, e: &Entry) -> Option<String> {
+    if e.locked {
+        return Some(t("Die Datei ist auf der Diskette gesperrt.").to_string());
+    }
+    let whole = e.file_type == FileType::Rel || disk.is_geos_file(e) || matches!(e.file_type, FileType::Other(_));
+    whole.then(|| t("Relative Dateien, GEOS-Dateien und Partitionen kann Challenger nicht Byte für Byte ändern.").to_string())
+}
+
+/// How the C64 shows a byte in its upper-case character set; `None`: a graphic or a control code.
+pub fn char_of(b: u8) -> Option<char> {
+    Some(petscii::char_of(b)).filter(|c| *c != '.' || b == b'.')
+}
+
+/// The byte `char_of` shows as `c`.
+pub fn byte_of(c: char) -> Option<u8> {
+    match c {
+        ' '..='_' => Some(c as u8),
+        'a'..='z' => Some(c as u8 + 0x60),
+        _ => None,
     }
 }
 
@@ -524,6 +552,30 @@ impl Backend for C64Backend {
         self.stored.take()
     }
 
+    /// The file keeps its blocks, its entry and its place in the directory.
+    fn patch(&mut self, path: &str, old: &[u8], new: &[u8]) -> Result<()> {
+        if old.len() != new.len() {
+            return Err(changed_since(path));
+        }
+        self.change(|disk, files| {
+            let (index, entry) = find(disk, files, path)?;
+            if let Some(why) = fixed(disk, &entry) {
+                return Err(Error::Other(why));
+            }
+            if disk.archive_member(&entry).map_err(disk_error)?.data != old {
+                return Err(changed_since(path));
+            }
+            disk.rewrite_entry(index, new).map_err(disk_error)?;
+            let now = disk.directory().map_err(disk_error)?.get(index).cloned();
+            let same = now.is_some_and(|e| disk.archive_member(&e).is_ok_and(|m| m.data == new));
+            same.then_some(()).ok_or_else(|| Error::Other(damaged()))
+        })
+    }
+
+    fn fixed(&mut self, path: &str) -> Option<String> {
+        self.content.files.iter().find(|f| f.path == path).and_then(|f| f.fixed.clone())
+    }
+
     fn alive(&mut self) -> bool {
         true
     }
@@ -624,6 +676,41 @@ mod tests {
             window.remove_file("/LEER.usr").unwrap();
             assert_eq!(window.space().unwrap().1, free, "every block is free again");
             std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// Other bytes in a file (hex editor): nothing else on the disk changes.
+    #[test]
+    fn patching() {
+        let old: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+        for (n, mut disk) in [Disk::format("LEER", "64"), Disk::format_d71("LEER", "71"), Disk::format_d81("LEER", "81")].into_iter().enumerate() {
+            disk.write_file("ERSTE", FileType::Seq, b"eins").unwrap();
+            disk.write_file("SPIEL", FileType::Prg, &old).unwrap();
+            disk.write_file("FEST", FileType::Prg, b"fest").unwrap();
+            disk.set_locked(2, true).unwrap();
+            let path = image(&format!("aendern-{n}.d64"), &disk);
+            let before = std::fs::read(&path).unwrap();
+            let mut b = C64Backend::open_writable(&path).unwrap();
+            let mut new = old.clone();
+            for at in [0, 253, 254, 4999] {
+                new[at] ^= 0xFF;
+            }
+            b.patch("/SPIEL.prg", &old, &new).unwrap();
+            let after = std::fs::read(&path).unwrap();
+            assert_eq!((0..before.len()).filter(|i| before[*i] != after[*i]).count(), 4);
+            assert_eq!(get(&mut b, "/SPIEL.prg").unwrap(), new);
+            assert!(b.patch("/SPIEL.prg", &old, &new).is_err() && b.patch("/SPIEL.prg", &new, b"kurz").is_err());
+            assert!(b.fixed("/SPIEL.prg").is_none() && b.fixed("/FEST.prg").is_some());
+            assert!(b.patch("/FEST.prg", b"fest", b"lose").is_err());
+            // Opened to read only.
+            assert!(C64Backend::open(after.clone()).unwrap().patch("/SPIEL.prg", &new, &old).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), after);
+            std::fs::remove_file(&path).unwrap();
+        }
+        for b in 0..=255u8 {
+            if let Some(c) = char_of(b).filter(|_| !(0x61..=0x7A).contains(&b)) {
+                assert_eq!(byte_of(c), Some(b));
+            }
         }
     }
 

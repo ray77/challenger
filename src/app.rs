@@ -18,6 +18,7 @@ mod admin_ui;
 mod drag;
 mod film;
 mod fold;
+mod hex_ui;
 mod image_ui;
 mod licenses;
 mod long_name;
@@ -34,8 +35,11 @@ mod settings_ui;
 #[allow(dead_code)] // the lab uses all of it
 mod switch;
 mod take_out;
+mod term;
+mod term_ui;
 mod unfold;
 mod update_ui;
+mod view_icon;
 mod windows;
 pub use windows::Windows;
 
@@ -235,6 +239,7 @@ enum RibbonTab {
 enum Pane {
     Preview,
     Details,
+    Terminal,
 }
 
 struct Tab {
@@ -655,6 +660,8 @@ pub struct ChallengerApp {
     /// The wordmark, by its width in pixels (`logo`).
     logo: Vec<(u32, egui::TextureHandle)>,
     nav_width: f32,
+    terminal: term_ui::TermPane,
+    terminal_width: f32,
     window_size: Option<(f32, f32)>,
     saved_settings: String,
     last_poll: std::time::Instant,
@@ -675,6 +682,8 @@ pub struct ChallengerApp {
     write_ask: Option<image_ui::WriteAsk>,
     /// To copy into a drive as soon as it is open again, to write (`put_into`).
     put_when_open: Option<(u32, image_ui::Put)>,
+    /// Files open in the hex editor (`hex_ui`).
+    hex: Vec<hex_ui::HexEditor>,
     /// Images being probed / asking for a password (`image_ui`).
     mounting: Vec<image_ui::Mounting>,
     image_pw: Option<image_ui::ImagePassword>,
@@ -835,6 +844,8 @@ impl ChallengerApp {
             start_hidden: false,
             logo: Vec::new(),
             nav_width: 250.0,
+            terminal: Default::default(),
+            terminal_width: 470.0,
             window_size: None,
             saved_settings: String::new(),
             last_poll: std::time::Instant::now(),
@@ -846,6 +857,7 @@ impl ChallengerApp {
             drive_to_show: None,
             drive_path: None,
             write_ask: None,
+            hex: vec![],
             put_when_open: None,
             mounting: vec![],
             image_pw: None,
@@ -1971,7 +1983,7 @@ impl ChallengerApp {
     fn keyboard(&mut self, ctx: &egui::Context) {
         let typing = ctx.wants_keyboard_input();
         let image_asks = self.write_ask.is_some() || self.image_pw.is_some() || self.device_picker.is_some();
-        let dialog = self.confirm.is_some() || self.error.is_some() || self.props.is_some() || self.admin_ask.is_some() || image_asks || self.extract_pw.is_some() || self.show_settings || self.asks_to_open();
+        let dialog = self.confirm.is_some() || self.error.is_some() || self.props.is_some() || self.admin_ask.is_some() || image_asks || self.extract_pw.is_some() || self.show_settings || self.asks_to_open() || self.hex_types(ctx);
         let mut acts = vec![];
         let mut toggle_ribbon = false;
         let mut close = false;
@@ -2425,6 +2437,9 @@ impl ChallengerApp {
                 if small_toggle(ui, t("Detailbereich"), self.pane == Some(Pane::Details), |p, r| icons::panes(p, r, 1, c_muted())) {
                     self.pane = if self.pane == Some(Pane::Details) { None } else { Some(Pane::Details) };
                 }
+                if small_toggle(ui, t("Terminal"), self.pane == Some(Pane::Terminal), |p, r| icons::terminal(p, r, c_muted())) {
+                    self.toggle_terminal();
+                }
             });
         });
         ribbon_group(ui, "Layout", |ui| {
@@ -2453,7 +2468,7 @@ impl ChallengerApp {
                 } else if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::ZERO, c_hover());
                 }
-                layout_icon(ui.painter(), Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(15.0, 15.0)), *mode);
+                layout_icon(ui.painter(), Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(16.0, 16.0)), *mode);
                 ui.painter().text(pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(13.0), c_text());
                 if resp.clicked() {
                     self.view = *mode;
@@ -4229,7 +4244,7 @@ impl ChallengerApp {
         });
     }
 
-    /// Navigation pane on the left, preview or details pane on the right.
+    /// Navigation pane on the left, preview, details or terminal pane on the right.
     fn side_panes(&mut self, ctx: &egui::Context) {
         let effect = if crate::mac::reduce_motion() { motion::Effect::Cut } else { motion::Effect::Cascade };
         let motion = motion::Motion { effect, secs: 0.53, held: std::env::var("CHALLENGER_SHOT_PANES_AT").ok().and_then(|v| v.parse().ok()) };
@@ -4246,7 +4261,20 @@ impl ChallengerApp {
             self.nav_width = w.round();
         }
         let remote = self.remote_here().is_some();
-        let open = self.pane.filter(|_| !remote);
+        // Wider than the other two, with a pane of its own; it also stays on a server's tab.
+        let terminal = motion::Pane {
+            id: self.own_id("terminal pane"),
+            side: motion::Side::Right,
+            width: self.terminal_width,
+            range: egui::Rangef::new(260.0, 900.0),
+            frame: egui::Frame::new().fill(c_bg()).inner_margin(Margin { left: 8, right: 8, top: 4, bottom: 4 }),
+            content: 0,
+            button: None,
+        };
+        if let Some(w) = terminal.show(ctx, self.pane == Some(Pane::Terminal), motion, |ui| self.terminal_pane(ui)).width {
+            self.terminal_width = w.round();
+        }
+        let open = self.pane.filter(|p| !remote && *p != Pane::Terminal);
         self.pane_shown = open.unwrap_or(self.pane_shown);
         let pane = self.pane_shown;
         let right = motion::Pane {
@@ -4276,14 +4304,11 @@ impl ChallengerApp {
                 return;
             }
             let kind = e.kind();
-            if matches!(kind, Kind::Text | Kind::Code) && e.size < 2_000_000 {
+            if matches!(kind, Kind::Text | Kind::Code) {
                 // In every frame, so no more than what is shown.
                 let mut bytes = vec![];
                 if std::fs::File::open(&e.path).and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 20_000), &mut bytes)).is_ok() {
-                    let text = String::from_utf8_lossy(&bytes).to_string();
-                    egui::ScrollArea::both().scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.5).color(c_text())).extend());
-                    });
+                    text_preview(ui, &crate::textfile::decode(&bytes, &e.ext()), &e.ext());
                     return;
                 }
             }
@@ -4352,7 +4377,7 @@ impl ChallengerApp {
             let kind = e.kind();
             if matches!(kind, Kind::Text | Kind::Code) && e.size < 2_000_000 {
                 if let Ok(bytes) = std::fs::read(&e.path) {
-                    let text: String = String::from_utf8_lossy(&bytes[..bytes.len().min(4000)]).to_string();
+                    let text = crate::textfile::decode(&bytes[..bytes.len().min(4000)], &e.ext());
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new(t("Vorschau")).strong().color(c_text()));
                     egui::Frame::new().fill(c_bg()).stroke(Stroke::new(1.0, c_border())).inner_margin(Margin::same(6)).show(ui, |ui| {
@@ -5080,6 +5105,8 @@ impl ChallengerApp {
         self.device_picker_dialog(ctx);
         self.admin_dialog(ctx);
         self.open_many_dialog(ctx);
+        self.hex_windows(ctx);
+        self.terminal_dialog(ctx);
         self.write_dialog(ctx);
         self.batch_rename_dialog(ctx);
         self.settings_window(ctx);
@@ -5495,11 +5522,12 @@ impl ChallengerApp {
                 _ => {}
             }
         }
-        // Test aid: CHALLENGER_SHOT_PANE=details|preview opens that pane.
+        // Test aid: CHALLENGER_SHOT_PANE=details|preview|terminal opens that pane.
         if self.frame == 3 {
             match std::env::var("CHALLENGER_SHOT_PANE").as_deref() {
                 Ok("details") => self.pane = Some(Pane::Details),
                 Ok("preview") => self.pane = Some(Pane::Preview),
+                Ok("terminal") => self.pane = Some(Pane::Terminal),
                 _ => {}
             }
         }
@@ -5817,11 +5845,14 @@ impl ChallengerApp {
             format!("nav={}", b(self.show_nav)),
             format!("progress_mini={}", b(progress_ui::MINI.load(std::sync::atomic::Ordering::Relaxed))),
             format!("nav_width={}", self.nav_width.round()),
+            format!("terminal_width={}", self.terminal_width.round()),
+            format!("terminal_follow={}", b(self.terminal.follow)),
             format!(
                 "pane={}",
                 match self.pane {
                     Some(Pane::Preview) => "preview",
                     Some(Pane::Details) => "details",
+                    Some(Pane::Terminal) => "terminal",
                     None => "none",
                 }
             ),
@@ -5915,9 +5946,16 @@ impl ChallengerApp {
         if let Some(w) = m.get("nav_width").and_then(|v| v.parse::<f32>().ok()) {
             self.nav_width = w.clamp(150.0, 420.0);
         }
+        if let Some(w) = m.get("terminal_width").and_then(|v| v.parse::<f32>().ok()) {
+            self.terminal_width = w.clamp(260.0, 900.0);
+        }
+        if let Some(v) = flag("terminal_follow") {
+            self.terminal.follow = v;
+        }
         match m.get("pane").map(|s| s.as_str()) {
             Some("preview") => self.pane = Some(Pane::Preview),
             Some("details") => self.pane = Some(Pane::Details),
+            Some("terminal") => self.pane = Some(Pane::Terminal),
             Some("none") => self.pane = None,
             _ => {}
         }
@@ -6043,6 +6081,10 @@ impl ChallengerApp {
     /// Test aid (screenshot mode): CHALLENGER_SHOT_CLICK="x,y;x,y" clicks these
     /// points (in window points) at frames 30, 50, 70 …
     fn raw_input(&mut self, raw: &mut egui::RawInput) {
+        // Test aid: the window behaves as if it was in front (cursor of the terminal).
+        if self.screenshot.is_some() && std::env::var_os("CHALLENGER_SHOT_FOCUS").is_some() {
+            raw.focused = true;
+        }
         // A drag of our items ended: AppKit kept the mouse-up for itself, so
         // egui still thinks the button is held.
         if let Some(op) = crate::mac::take_drag_ended(self.win) {
@@ -6889,6 +6931,27 @@ fn section_title(ui: &mut Ui, t: &str) {
 
 /// A window inside Challenger's: see-through, what lies behind it is blurred. It opens and closes
 /// with `popup::POPPING`, if it is noted with `opens` when shown.
+/// A text in the preview pane. Pictures made of characters (NFO) get as small as needed to fit
+/// into the pane, down to a size that can still be read; their lines touch.
+fn text_preview(ui: &mut Ui, text: &str, ext: &str) {
+    let mut size = 11.5;
+    let mut text = egui::RichText::new(text).color(c_text());
+    if crate::textfile::is_dos_art(ext) {
+        let columns = text.text().lines().map(|l| l.trim_end().chars().count()).max().unwrap_or(0).max(1);
+        let wide = ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(100.0), '0')) / 100.0;
+        size = ((ui.available_width() - 8.0) / columns as f32 / wide).clamp(7.0, size);
+        text = text.line_height(Some(size * 1.16));
+    }
+    // Letters are read, the columns of a log or a table must stay.
+    let prose = matches!(ext, "txt" | "md");
+    egui::ScrollArea::new([!prose, true]).scroll_source(NO_DRAG_SCROLL).auto_shrink([false, false]).show(ui, |ui| {
+        // Clear of the scroll bar, which floats over the text.
+        ui.set_max_width(ui.available_width() - if prose { 12.0 } else { 0.0 });
+        let label = egui::Label::new(text.monospace().size(size));
+        ui.add(if prose { label.wrap() } else { label.extend() });
+    });
+}
+
 fn window<'a>(ctx: &egui::Context, title: impl Into<egui::WidgetText>) -> egui::Window<'a> {
     egui::Window::new(title).frame(window_frame(ctx)).fade_in(false).fade_out(false)
 }
@@ -7116,27 +7179,17 @@ fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
 }
 
 fn layout_icon(p: &egui::Painter, r: Rect, mode: ViewMode) {
-    let c = c_muted();
-    let st = Stroke::new(1.0, c);
-    match mode {
-        ViewMode::Icons(sz) if sz >= 64.0 => {
-            p.rect_stroke(r.shrink(1.0), CornerRadius::ZERO, st, StrokeKind::Inside);
-            p.rect_filled(r.shrink(4.0), CornerRadius::ZERO, Color32::from_rgb(70, 140, 210));
-        }
-        ViewMode::Icons(_) | ViewMode::Tiles => {
-            for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                let q = Rect::from_min_size(r.min + vec2(dx * r.width() / 2.0 + 1.0, dy * r.height() / 2.0 + 1.0), r.size() / 2.0 - vec2(2.0, 2.0));
-                p.rect_filled(q, CornerRadius::ZERO, Color32::from_rgb(70, 140, 210));
-            }
-        }
-        _ => {
-            for i in 0..4 {
-                let y = r.min.y + 2.0 + i as f32 * (r.height() - 4.0) / 3.0;
-                p.rect_filled(Rect::from_center_size(pos2(r.min.x + 3.0, y), vec2(3.0, 3.0)), CornerRadius::ZERO, Color32::from_rgb(70, 140, 210));
-                p.line_segment([pos2(r.min.x + 7.0, y), pos2(r.max.x, y)], st);
-            }
-        }
-    }
+    let k = match mode {
+        ViewMode::Icons(s) if s > 96.0 => 0,
+        ViewMode::Icons(s) if s > 64.0 => 1,
+        ViewMode::Icons(s) if s > 40.0 => 2,
+        ViewMode::Icons(_) => 3,
+        ViewMode::List => 4,
+        ViewMode::Details => 5,
+        ViewMode::Tiles => 6,
+        ViewMode::Content => 7,
+    };
+    view_icon::draw(p, r, k, view_icon::LAYOUT, c_muted(), Color32::from_rgb(70, 140, 210));
 }
 
 /// Collapsible section header used on the Schnellzugriff page. Returns true when clicked.

@@ -15,6 +15,7 @@ mod i18n;
 mod imageinfo;
 mod mac;
 mod remote;
+mod textfile;
 mod icons;
 mod update;
 mod volumes;

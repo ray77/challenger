@@ -112,6 +112,20 @@ impl Windows {
                     let (dir, name) = (src.parent().unwrap().to_path_buf(), fsops::shown_name(&src));
                     self.main.start_compress(dir, vec![src], name, crate::compress::Format::Zip, false);
                 }
+                // "term:1:ls" types into window 1's terminal (opens it first), "termend:1" answers
+                // its question with "Schließen".
+                "term" | "termend" => {
+                    let mut act = |app: &mut ChallengerApp| {
+                        if f[0] == "term" { eprintln!("TERMINAL {}", app.terminal_test(f.get(2).unwrap_or(&""))) } else { app.terminal_ends(ctx) }
+                    };
+                    match self.more.iter().find(|w| w.id == id) {
+                        Some(w) => {
+                            act(&mut w.app.lock().unwrap());
+                            ctx.request_repaint_of(w.viewport);
+                        }
+                        None => act(&mut self.main),
+                    }
+                }
                 "unpack" => self.main.start_extract(vec![f[2].into()]),
                 "fold" => progress_ui::fold(ctx),
                 // Clicks into the progress window.
@@ -266,6 +280,7 @@ impl ChallengerApp {
             crate::mac::window_focused(self.win);
         }
         self.take_common();
+        self.terminal_keys(ctx);
     }
 
     /// An egui id that belongs to this window (egui keeps panel widths and scroll positions per
@@ -324,7 +339,9 @@ impl ChallengerApp {
     /// if that ends with a question or an error).
     pub(super) fn close_step(&mut self, ctx: &egui::Context) {
         if self.screenshot.is_none() && ctx.input(|i| i.viewport().close_requested()) {
-            if self.win != 0 {
+            if self.win != 0 && self.hex_keeps_open() || self.terminal_keeps_open() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            } else if self.win != 0 {
                 self.closing = true;
                 // An error or question shown now is closed with the window.
                 if !self.busy() {

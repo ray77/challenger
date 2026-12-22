@@ -134,6 +134,7 @@ const FORMATS: &[(&str, &str)] = &[
     ("tif", "Tagged Image File Format"),
     ("tiff", "Tagged Image File Format"),
     ("txt", "Reiner Text"),
+    ("nfo", "NFO-Textdatei"),
     ("wav", "Waveform-Audiodatei"),
     ("webp", "WebP-Bild"),
     ("xlsx", "Microsoft Excel-Tabelle"),
@@ -190,7 +191,7 @@ pub fn kind_of(is_dir: bool, ext: &str) -> Kind {
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => Kind::Audio,
         "mp4" | "mov" | "mkv" | "avi" | "webm" => Kind::Video,
         "zip" | "tar" | "gz" | "7z" | "rar" | "xz" | "dmg" | "iso" => Kind::Archive,
-        "txt" | "md" | "log" | "ini" | "cfg" | "conf" => Kind::Text,
+        "txt" | "nfo" | "diz" | "md" | "log" | "ini" | "cfg" | "conf" => Kind::Text,
         "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "java" | "go" | "json" | "toml" | "yaml"
         | "yml" | "html" | "css" | "xml" | "sh" => Kind::Code,
         "pdf" => Kind::Pdf,
@@ -879,7 +880,7 @@ ZIP - ZIP Archive";
             let de = super::FORMATS.iter().find(|(e, _)| *e == ext).unwrap_or_else(|| panic!("{ext} missing")).1;
             assert_eq!(crate::i18n::english(de), name, "{ext}");
         }
-        assert_eq!(super::FORMATS.len(), LIST.lines().count() + 1, "list plus the htm alias");
+        assert_eq!(super::FORMATS.len(), LIST.lines().count() + 2, "list plus the htm alias and nfo");
     }
 }
 

@@ -12,17 +12,16 @@ with Quick access, and Details / List / Icons / Tiles / Content views.
 
 ## In motion
 
-Change the view and every file flies to its new place:
+A terminal next to your files, with your own shell: one click takes it to the open folder, the prompt is green while it
+is there, long lines fade out at the edge and scroll to the side:
 
-![Files flying from the details list to extra large icons, tiles and back](docs/effect-views.gif)
+![The terminal pane: listing a folder, scrolling to the side, going to the open folder](docs/effect-terminal.gif)
 
-| Windows of frosted glass flow out of the button you pressed *(slowed down here)*, their cross pulses | Dragged files become a card that the folder below pulls in |
+| Change the view and every file flies to its new place | Windows of frosted glass flow out of the button you pressed *(slowed down here)* |
 |---|---|
-| ![Windows opening and closing like a genie](docs/effect-windows.gif) | ![Files dragged onto folders](docs/effect-drag.gif) |
-| **Copying, packing and uploading in one window that folds to small bars** | **Panes slide in entry by entry** |
-| ![Progress window with several jobs, folded and unfolded](docs/effect-progress.gif) | ![Details, preview and navigation pane sliding in and out](docs/effect-panes.gif) |
-| **The ribbon glides between its tabs and folds** | **Long names fade out softly, the extension stays** |
-| ![Ribbon changing tabs and folding](docs/effect-ribbon.gif) | ![A column made narrower and wider](docs/effect-names.gif) |
+| ![Files flying from the details list to extra large icons, tiles and back](docs/effect-views.gif) | ![Windows opening and closing like a genie](docs/effect-windows.gif) |
+| **Dragged files become a card that the folder below pulls in** | **Copying, packing and uploading in one window that folds to small bars** |
+| ![Files dragged onto folders](docs/effect-drag.gif) | ![Progress window with several jobs, folded and unfolded](docs/effect-progress.gif) |
 | **Over the files of an Amiga floppy image the pointer turns into the Amiga's own** *(slowed down here)* | **Over those of a Commodore image into a glowing crosshair** |
 | ![The pointer turning into the Amiga's red arrow and back](docs/effect-amiga.gif) | ![The pointer turning into a crosshair and back](docs/effect-c64.gif) |
 
@@ -53,9 +52,11 @@ don't need this again.
   the files that were in sight stay in sight
 - Sortable, movable and resizable columns (Name, Status, Size, Date modified, Type, Date created)
 - "This Computer" (Dieser Rechner) with drives and free-space bars (blue, red when less than 10 % free), eject, live drive updates
-- Preview pane for pictures, text and source files; details pane with file information and,
+- Preview pane for pictures, text (also `.nfo` with its character graphics) and source files; details pane with file information and,
   for pictures, a preview, dimensions, colour profile and camera data (EXIF: date taken, camera, lens,
   exposure, focal length, location with a link to Maps, all metadata)
+- Terminal pane with your own shell: "Go to This Folder" takes it to the open folder, "Follow" keeps it there while you browse.
+  The prompt is only `>`, green while the terminal is in the open folder; point at it for the full path. Long lines scroll to the side
 - Show or hide hidden items and file name extensions, item check boxes, striped rows
 - Cloud status for iCloud "online only" files
 - Fast listing of network shares (NAS) through a change-aware cache
@@ -103,6 +104,7 @@ don't need this again.
   written too (see below), `.g64` and tapes are read-only. Files copied in get a Commodore name (16 characters, capitals);
   `.prg`, `.seq` and `.usr` set the file type, relative files (`.rel`) cannot be copied back
 - Over the files of an Amiga floppy image the mouse pointer turns into the Amiga's own, over those of a Commodore image into a crosshair
+- Hex editor for files on Amiga and Commodore disks (context menu): hex on the left, text on the right
 - Write to Amiga floppies (`.adf`), Commodore disks and images with FAT, NTFS or ext2/3/4: drop or paste files into the
   image and Challenger asks to allow writing, then copies them ("Allow Writing …" in the drive's context menu does the same
   beforehand). You can also create folders, rename and delete. Before the first change Challenger puts a backup of the

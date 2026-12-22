@@ -48,6 +48,8 @@ pub(super) struct WriteAsk {
     copy_size: Option<u64>,
     /// Why it is asked: this goes in afterwards.
     put: Option<Put>,
+    /// Or: changes from the hex editor are saved then.
+    pub saves: bool,
     shown: bool,
 }
 
@@ -506,7 +508,7 @@ impl ChallengerApp {
         let copy_size = (!same).then_some(size);
         // A full copy of more than 1 GB is not made without asking for it.
         let backup = same || size <= 1 << 30;
-        self.write_ask = Some(WriteAsk { id: d.id, image: d.image.clone(), kind: d.kind.clone(), backup, copy_size, put: None, shown: false });
+        self.write_ask = Some(WriteAsk { id: d.id, image: d.image.clone(), kind: d.kind.clone(), backup, copy_size, put: None, saves: false, shown: false });
     }
 
     /// Something is to go into a folder of a drive that is only read: asks whether to allow
@@ -540,7 +542,7 @@ impl ChallengerApp {
             let ids: Vec<u32> = self.conns.iter().filter(|c| matches!(&c.source, Source::Image { spec, .. } if spec.origin == o)).map(|c| c.id).collect();
             (o, ids)
         }) else { return };
-        if self.transfers.iter().any(|j| ids.contains(&j.conn)) {
+        if self.transfers.iter().any(|j| ids.contains(&j.conn)) || self.hex_saving(&origin) {
             self.error = Some(t("Es werden gerade Dateien von oder zu diesem Image kopiert. Bitte warte, bis das fertig ist.").to_string());
             return;
         }
@@ -577,6 +579,10 @@ impl ChallengerApp {
             ui.set_max_width(460.0);
             if ask.put.is_some() {
                 ui.add(egui::Label::new(egui::RichText::new(t("Das Image ist noch schreibgeschützt. Sobald du das Schreiben erlaubst, wird hineinkopiert.")).size(13.5)).wrap());
+                ui.add_space(6.0);
+            }
+            if ask.saves {
+                ui.add(egui::Label::new(egui::RichText::new(t("Das Image ist noch schreibgeschützt. Sobald du das Schreiben erlaubst, werden die Änderungen gespeichert.")).size(13.5)).wrap());
                 ui.add_space(6.0);
             }
             let may = if crate::remote::c64::is_kind(&ask.kind) {

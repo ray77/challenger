@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APP = os.path.join(REPO, "target/release/Challenger")
+APP = os.environ.get("CHALLENGER_APP") or os.path.join(REPO, "target/release/Challenger")
 VOLUME = "/Volumes/Challenger Demo"
 HOME = VOLUME + "/Alex"
 TRIP = HOME + "/Pictures/Norway"
@@ -89,6 +89,9 @@ def make_home():
         with open(f"{TRIP}/{name}", "wb") as f:
             f.write(b"Warm socks, rain jacket, camera\n" * 120)
             f.truncate(kb * 1024)  # (takes no room)
+    # For the terminal: a list without the names of the Mac's user and group.
+    with open(f"{HOME}/.zshrc", "w") as f:
+        f.write("export LANG=en_US.UTF-8\nalias ll='ls -goh'\nHISTFILE=/dev/null\nunsetopt beep\n")
     for i, name in enumerate(sorted(os.listdir(TRIP))):
         t = time.mktime((2026, 8, 3 + i, 9 + i % 9, (i * 17) % 60, 0, 0, 0, -1))
         os.utime(f"{TRIP}/{name}", (t, t))
@@ -168,7 +171,7 @@ FILMS = {
     "amiga": old_disk(269),
     "c64": old_disk(243),
     # Every file flies to its place in the new view. The thumbnails are loaded before it starts.
-    "views": {"width": 900, "script": f"""
+    "views": {"every": 2, "script": f"""
         move {LARGE} 0
         click
         wait 3
@@ -190,78 +193,44 @@ FILMS = {
         click
         wait 1.2
     """},
-    # Panes slide in entry by entry.
-    "panes": {"every": 2, "script": """
-        move 320,293 0
-        wait 1.5
-        click
-        wait 1.5
-        move 150,76 0
-        click
+    # The terminal: typing, a long line, going to the open folder. (Its shell starts before it rolls.)
+    "terminal": {"every": 2, "crop": "iw:ih*0.86:0:0", "settings": {"terminal_width": "460"}, "script": """
+        move 150,104 0
         wait 2
         click
-        wait 1.5
-        move 320,320 0
+        wait 6
+        click
+        wait 2
+        move 320,560 0
         wait 1
         roll
-        wait 0.5
-        move 150,76 0.5
-        click
-        wait 1.6
-        move 150,48 0.35
-        click
-        wait 1.6
+        wait 0.4
+        move 150,104 0.6
         click
         wait 1.0
-        move 44,75 0.4
-        click
-        wait 1.2
-        click
-        wait 1.3
-        move 320,320 0.4
-    """},
-    # The ribbon slides between its tabs and folds.
-    "ribbon": {"crop": "iw:ih*0.62:0:0", "script": """
-        move 235,40 0
-        wait 2
-        roll
-        wait 0.5
-        move 101,15 0.4
-        click
+        type ll
+        wait 0.15
+        key Enter
         wait 1.0
-        move 170,15 0.3
-        click
+        move 800,420 0.6
+        wheel -260,0
         wait 1.0
-        move 235,15 0.3
-        click
-        wait 1.0
-        move 954,15 0.7
-        click
-        wait 0.9
-        click
-        wait 1.0
-        move 235,40 0.7
-    """},
-    # Names too long for their column run out softly, the extension stays. (Close-up.)
-    "names": {"crop": "1160:490:400:390", "every": 2, "script": """
-        move 560,290 0
-        wait 2
-        roll
-        wait 0.5
-        move 543,210 0.5
+        wheel 260,0
+        wait 0.8
+        move 300,243 0.6
+        double
+        wait 1.1
+        move 925,210 0.7
         wait 0.2
-        down
-        move 360,212 1.1
-        wait 0.5
-        move 735,212 1.4
-        wait 0.6
-        move 543,210 0.8
-        up
-        wait 0.3
-        move 560,290 0.5
+        click
+        wait 0.7
+        type echo "Hello Norway"
+        wait 0.15
+        key Enter
+        wait 1.6
     """},
     # The folder below pulls the files in.
-    "drag": {"script": f"""
+    "drag": {"every": 2, "script": f"""
         move 300,423 0
         wait 2
         roll

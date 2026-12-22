@@ -25,7 +25,7 @@
 //! (`step`), a failed one is dropped by reading the filesystem again, and
 //! small volumes are checked after every change (`Writer`).
 
-use super::backend::{Backend, Error, Progress, RemoteEntry, Result};
+use super::backend::{changed_since, Backend, Error, Progress, RemoteEntry, Result};
 use super::c64;
 use crate::i18n::{t, tf};
 use fstool::block::{BlockDevice, MemoryBackend};
@@ -569,6 +569,8 @@ enum Op {
     /// A file or an empty folder.
     Remove(String),
     Rename(String, String),
+    /// Other bytes for a file where it is: what it holds, what it is to hold (AFFS).
+    Patch(String, Vec<u8>, Vec<u8>),
 }
 
 /// A volume of an image, read through Challenger's server machinery
@@ -899,7 +901,7 @@ impl Op {
     /// The folder the change happens in.
     fn dir(&self) -> String {
         match self {
-            Op::Mkdir(p) | Op::Put(p, _) | Op::Remove(p) | Op::Rename(_, p) => parent(p).to_string(),
+            Op::Mkdir(p) | Op::Put(p, _) | Op::Remove(p) | Op::Rename(_, p) | Op::Patch(p, ..) => parent(p).to_string(),
         }
     }
 }
@@ -999,6 +1001,164 @@ fn apply(fs: &mut AnyFs, dev: &mut dyn BlockDevice, op: Op, torn: &mut bool) -> 
             copy_tree(fs, dev, &from, &to, torn)?;
             remove_tree(fs, dev, &from, torn)
         }
+        Op::Patch(p, old, new) => patch(fs, dev, &p, &old, &new),
+    }
+}
+
+/// Puts `new` into the blocks of an AmigaDOS file; its header (date, comment, protection) and
+/// every other block stay as they are. fstool can only delete a file and add it again. Nothing is
+/// written unless the blocks found here hold exactly what fstool reads.
+fn patch(fs: &mut AnyFs, dev: &mut dyn BlockDevice, path: &str, old: &[u8], new: &[u8]) -> Result<()> {
+    let content = |fs: &mut AnyFs, dev: &mut dyn BlockDevice| -> Result<Vec<u8>> {
+        let mut now = vec![];
+        let mut body = fs.open_body_reader(dev, path).map_err(fs_err)?;
+        body.read_to_end(&mut now).map_err(|e| Error::Other(tf("Lesefehler: {}", &[&e])))?;
+        Ok(now)
+    };
+    if fs.kind_string() != "affs" {
+        return Err(read_only());
+    }
+    if old.len() != new.len() || content(fs, dev)? != old {
+        return Err(changed_since(path));
+    }
+    let refused = || Error::Other(tf("\"{}\" kann Challenger nicht Byte für Byte ändern.", &[&super::file_name(path)]));
+    let blocks = affs_file(dev, path).ok_or_else(refused)?;
+    if !blocks.iter().flat_map(|b| b.data()).eq(old) {
+        return Err(refused());
+    }
+    let mut at = 0;
+    let mut changed = vec![];
+    for b in blocks {
+        let part = &new[at..at + b.len];
+        at += b.len;
+        if b.data() != part {
+            changed.push((b.with(part), b));
+        }
+    }
+    let failed = |e: &dyn std::fmt::Display| Error::Other(tf("Das Image konnte nicht geschrieben werden: {}", &[e]));
+    let mut written = changed.iter().try_for_each(|(new, _)| new.write(dev)).and_then(|()| dev.sync()).map_err(|e| failed(&describe(&e)));
+    if written.is_ok() && content(fs, dev)? != new {
+        written = Err(Error::Other(damaged()));
+    }
+    // As it was before.
+    written.inspect_err(|_| {
+        for (_, old) in &changed {
+            let _ = old.write(dev);
+        }
+        let _ = dev.sync();
+    })
+}
+
+const AFFS_BLOCK: usize = 512;
+
+/// A block of an AmigaDOS volume with bytes of a file.
+struct AffsBlock {
+    number: u64,
+    bytes: [u8; AFFS_BLOCK],
+    /// The file's bytes in it. The old filesystem has a header before them, with a checksum.
+    from: usize,
+    len: usize,
+}
+
+impl AffsBlock {
+    fn read(dev: &mut dyn BlockDevice, number: u64) -> Option<AffsBlock> {
+        let mut bytes = [0u8; AFFS_BLOCK];
+        if number == 0 || number >= dev.total_size() / AFFS_BLOCK as u64 {
+            return None;
+        }
+        dev.read_at(number * AFFS_BLOCK as u64, &mut bytes).ok()?;
+        Some(AffsBlock { number, bytes, from: 0, len: 0 })
+    }
+
+    fn long(&self, i: usize) -> u32 {
+        u32::from_be_bytes([self.bytes[i * 4], self.bytes[i * 4 + 1], self.bytes[i * 4 + 2], self.bytes[i * 4 + 3]])
+    }
+
+    fn data(&self) -> &[u8] {
+        &self.bytes[self.from..self.from + self.len]
+    }
+
+    fn with(&self, data: &[u8]) -> AffsBlock {
+        let mut b = AffsBlock { bytes: self.bytes, ..*self };
+        b.bytes[self.from..self.from + self.len].copy_from_slice(data);
+        if self.from != 0 {
+            // The longs of the block add up to 0.
+            b.bytes[20..24].fill(0);
+            let sum = (0..AFFS_BLOCK / 4).fold(0u32, |a, i| a.wrapping_add(b.long(i)));
+            b.bytes[20..24].copy_from_slice(&sum.wrapping_neg().to_be_bytes());
+        }
+        b
+    }
+
+    fn write(&self, dev: &mut dyn BlockDevice) -> fstool::Result<()> {
+        dev.write_at(self.number * AFFS_BLOCK as u64, &self.bytes)
+    }
+}
+
+/// The blocks with the bytes of the AmigaDOS file `path`, in order; `None`: there is none, or it
+/// is laid out in a way not known here.
+fn affs_file(dev: &mut dyn BlockDevice, path: &str) -> Option<Vec<AffsBlock>> {
+    const FILE: u32 = -3i32 as u32;
+    let blocks = dev.total_size() / AFFS_BLOCK as u64;
+    let mut boot = [0u8; 4];
+    dev.read_at(0, &mut boot).ok()?;
+    // "DOS" and the kind: odd ones are the fast filesystem, whose blocks hold nothing but data.
+    let fast = boot.strip_prefix(b"DOS")?[0] & 1 == 1;
+    let mut at = AffsBlock::read(dev, blocks.div_ceil(2))?;
+    for name in path.split('/').filter(|n| !n.is_empty()) {
+        // Root (1) or a folder (2): 72 chains of what is in it.
+        if !matches!(at.long(127), 1 | 2) {
+            return None;
+        }
+        let mut found = None;
+        let mut hops = 0;
+        'chains: for i in 6..78 {
+            let mut next = at.long(i);
+            while next != 0 {
+                hops += 1;
+                if hops > blocks {
+                    return None;
+                }
+                let entry = AffsBlock::read(dev, next as u64)?;
+                let len = entry.bytes[432] as usize;
+                let same = entry.bytes.get(433..433 + len)?.iter().map(|b| *b as char).eq(name.chars());
+                if same {
+                    found = Some(entry);
+                    break 'chains;
+                }
+                next = entry.long(124);
+            }
+        }
+        at = found?;
+    }
+    if at.long(127) != FILE {
+        return None;
+    }
+    let mut left = at.long(81) as usize;
+    let mut out: Vec<AffsBlock> = vec![];
+    // The header lists the first 72 data blocks (backwards), extension blocks the others.
+    let mut hops = 0;
+    loop {
+        for i in (6..78).rev() {
+            if left == 0 {
+                return Some(out);
+            }
+            let mut b = AffsBlock::read(dev, at.long(i) as u64)?;
+            (b.from, b.len) = if fast { (0, left.min(AFFS_BLOCK)) } else { (24, b.long(3) as usize) };
+            if b.len == 0 || b.len > left || b.from + b.len > AFFS_BLOCK || (!fast && b.long(0) != 8) {
+                return None;
+            }
+            left -= b.len;
+            out.push(b);
+        }
+        hops += 1;
+        if left == 0 {
+            return Some(out);
+        }
+        if hops > blocks {
+            return None;
+        }
+        at = AffsBlock::read(dev, at.long(126) as u64)?;
     }
 }
 
@@ -1277,6 +1437,10 @@ impl Backend for ImageBackend {
             }
         }
         self.write(Op::Put(remote.to_string(), tmp.0.clone()))
+    }
+
+    fn patch(&mut self, path: &str, old: &[u8], new: &[u8]) -> Result<()> {
+        self.write(Op::Patch(path.to_string(), old.to_vec(), new.to_vec()))
     }
 
     fn space(&mut self) -> Option<(u64, u64)> {
@@ -1818,6 +1982,71 @@ mod tests {
         make_adf(&img);
         exercise(&img);
         assert_eq!(affs_checksums(&img), 3);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Other bytes in a file (hex editor): on the disk nothing changes but these bytes and the
+    /// checksums of their blocks, with both filesystems, in a folder and beyond the 72 blocks a
+    /// header lists.
+    #[test]
+    fn patch_adf() {
+        let d = temp("w-patch");
+        for ffs in [false, true] {
+            let img = d.join(format!("patch-{ffs}.adf"));
+            blank(&img, 901_120);
+            {
+                let mut dev = fstool::block::open_image(&img).unwrap();
+                let mut opts = fstool::fs::affs::AffsFormatOpts::default();
+                (opts.volume_name, opts.ffs) = ("Test".into(), ffs);
+                let mut a = fstool::fs::affs::Affs::format(dev.as_mut(), &opts).unwrap();
+                fstool::fs::Filesystem::flush(&mut a, dev.as_mut()).unwrap();
+            }
+            let old = pattern(100_000);
+            let (mut b, spec) = backend(&img, true);
+            b.mkdir("/Größe").unwrap();
+            put(&mut b, "/Größe/Spiel", &old).unwrap();
+            for i in 0..90 {
+                put(&mut b, &format!("/Größe/f{i}"), b"kurz").unwrap();
+            }
+            let before = fs::read(&img).unwrap();
+            let mut new = old.clone();
+            for at in [0, 487, 488, 511, 512, 40_000, 99_999] {
+                new[at] ^= 0xFF;
+            }
+            b.patch("/Größe/Spiel", &old, &new).unwrap();
+            assert_eq!(get(&mut b, "/Größe/Spiel"), new);
+            // Nothing to change; what it held before; a file that is not there, a folder.
+            b.patch("/Größe/Spiel", &new, &new).unwrap();
+            assert!(b.patch("/Größe/Spiel", &old, &new).is_err());
+            assert!(b.patch("/Größe/Spiel", &new, &new[1..]).is_err());
+            assert!(b.patch("/Größe/fehlt", b"kurz", b"lang").is_err());
+            assert!(b.patch("/Größe", b"", b"").is_err());
+            drop((b, spec));
+            let after = fs::read(&img).unwrap();
+            let changed: Vec<usize> = (0..before.len()).filter(|i| before[*i] != after[*i]).collect();
+            let blocks: std::collections::BTreeSet<usize> = changed.iter().map(|i| i / 512).collect();
+            if ffs {
+                assert_eq!((changed.len(), blocks.len()), (7, 4));
+            } else {
+                // Each block's checksum (4 bytes) with them, and the data blocks add up to 0.
+                assert_eq!(blocks.len(), 4);
+                assert!(changed.iter().filter(|i| !(20..24).contains(&(*i % 512))).count() == 7);
+                for b in &blocks {
+                    assert_eq!(after[b * 512..b * 512 + 512].chunks(4).fold(0u32, |a, c| a.wrapping_add(u32::from_be_bytes(c.try_into().unwrap()))), 0);
+                }
+            }
+            assert_eq!(affs_checksums(&img), 92);
+            let (mut r, _) = backend(&img, false);
+            assert_eq!(get(&mut r, "/Größe/Spiel"), new);
+            assert!(r.patch("/Größe/Spiel", &new, &old).is_err());
+        }
+        // Other filesystems are not patched.
+        let img = d.join("p.img");
+        make_fat(&img);
+        let (mut b, _) = backend(&img, true);
+        put(&mut b, "/a.txt", b"alt").unwrap();
+        assert!(b.patch("/a.txt", b"alt", b"neu").is_err());
+        assert_eq!(get(&mut b, "/a.txt"), b"alt");
         fs::remove_dir_all(&d).unwrap();
     }
 

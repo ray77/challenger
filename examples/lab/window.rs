@@ -8,7 +8,7 @@ use crate::popup;
 use crate::fold;
 use crate::motion::{self, Pane, Side};
 use crate::switch::{self, Items};
-use crate::{icons, look, names, pointer, tree};
+use crate::{icons, look, names, pointer, symbols, terminals, tree, view_icon};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Id, Margin, Mesh, Painter, Rangef, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
 };
@@ -73,6 +73,12 @@ pub struct Window {
     pub names: names::Style,
     pub name_width: f32,
     pub compare: bool,
+    /// The symbols of the views in the ribbon; all looks side by side instead of the files.
+    pub symbols: view_icon::Look,
+    pub symbol_cards: bool,
+    /// The third pane on the right; whether the files are those of its folders.
+    pub terminal: terminals::Side,
+    pub in_terminal: bool,
     /// Windows inside the window: which are open (the last one on top), how they open, the one
     /// opened last; the buttons they open from (none: where the mouse was pressed), clicked ones.
     pub shown: Vec<Popup>,
@@ -95,9 +101,11 @@ pub struct Window {
     from: [Rect; 4],
     clicked: Vec<Popup>,
     dialogs: dialogs::State,
-    /// The buttons of the three panes.
-    buttons: [Rect; 3],
+    /// The buttons of the four panes.
+    buttons: [Rect; 4],
     selected: usize,
+    /// What the narrow pane shows or showed last.
+    pane_before: u64,
 }
 
 /// What moved in this frame.
@@ -135,6 +143,10 @@ impl Window {
             names: names::Style::new(names::End::Medium),
             name_width: 288.0,
             compare: true,
+            symbols: view_icon::LAYOUT,
+            symbol_cards: false,
+            terminal: terminals::Side::new(),
+            in_terminal: false,
             shown: vec![],
             pops: popup::Pops::default(),
             popping: popup::POPPING,
@@ -150,18 +162,24 @@ impl Window {
             from: [Rect::NOTHING; 4],
             clicked: vec![],
             dialogs: dialogs::State::default(),
-            buttons: [Rect::NOTHING; 3],
+            buttons: [Rect::NOTHING; 4],
             selected: 3,
+            pane_before: 1,
         }
     }
 
-    /// Navigation pane 0, preview 1, details 2.
+    /// Navigation pane 0, preview 1, details 2, terminal 3.
     pub fn toggle(&mut self, which: u64) {
         match which {
             0 => self.nav = !self.nav,
             n if self.right == Some(n) => self.right = None,
             n => (self.right, self.last) = (Some(n), n),
         }
+    }
+
+    /// Opens it if it is not.
+    pub fn toggle_to(&mut self, which: u64) {
+        (self.right, self.last) = (Some(which), which);
     }
 
     pub fn all(&mut self, open: bool) {
@@ -184,7 +202,12 @@ impl Window {
                     Some(pointer::Kind::C64) => ("Dieser Rechner  ›  Spiele.d64", "Spiele.d64"),
                     None => ("Dieser Rechner  ›  Bilder  ›  Sommer 2026", "Sommer 2026"),
                 };
-                look::field(ui, width * 0.72, path, if self.disk.is_some() { icons::disk_image } else { icons::folder });
+                let (mut path, mut name) = (path.to_string(), name.to_string());
+                if self.in_terminal {
+                    name = self.terminal.name();
+                    path = format!("Dieser Rechner  ›  Bilder  ›  {name}");
+                }
+                look::field(ui, width * 0.72, &path, if self.disk.is_some() { icons::disk_image } else { icons::folder });
                 look::field(ui, ui.available_width(), &format!("\"{name}\" durchsuchen"), |p, r| icons::search(p, r, look::muted()));
             })
         });
@@ -195,7 +218,7 @@ impl Window {
 
         (self.targets, self.places) = (vec![], vec![]);
         // All variants need the whole width.
-        let compare = self.long && self.compare;
+        let compare = self.long && self.compare || self.symbol_cards;
         let nav = Pane {
             id: Id::new("nav"),
             side: Side::Left,
@@ -206,7 +229,19 @@ impl Window {
             button: Some(self.buttons[0]),
         };
         let mut panes = nav.show(ctx, self.nav && !compare, self.panes, |ui| self.tree.show(ui)).moving;
-        let kind = self.last;
+        // The terminal is wider and has a pane of its own, so both keep their width.
+        let wide = Pane {
+            id: Id::new("terminal pane"),
+            side: Side::Right,
+            width: 470.0,
+            range: Rangef::new(260.0, 900.0),
+            frame: plain.inner_margin(Margin { left: 8, right: 8, top: 4, bottom: 4 }),
+            content: 3,
+            button: Some(self.buttons[3]),
+        };
+        panes |= wide.show(ctx, self.right == Some(3) && !compare, self.panes, |ui| self.terminal.show(ui)).moving;
+        let kind = if self.last == 3 { self.pane_before } else { self.last };
+        self.pane_before = kind;
         let right = Pane {
             id: Id::new("right"),
             side: Side::Right,
@@ -216,8 +251,12 @@ impl Window {
             content: kind,
             button: Some(self.buttons[kind as usize]),
         };
-        panes |= right.show(ctx, self.right.is_some() && !compare, self.panes, |ui| if kind == 1 { preview(ui) } else { details(ui) }).moving;
+        panes |= right.show(ctx, self.right.is_some_and(|r| r != 3) && !compare, self.panes, |ui| if kind == 1 { preview(ui) } else { details(ui) }).moving;
         let views = egui::CentralPanel::default().frame(plain.inner_margin(Margin { left: 4, right: 0, top: 2, bottom: 0 })).show(ctx, |ui| {
+            if self.symbol_cards {
+                symbols::cards(ui, &mut self.symbols, self.view);
+                return false;
+            }
             if compare {
                 self.variants(ui);
                 return false;
@@ -404,8 +443,8 @@ impl Window {
                 click = Some(0);
             }
             ui.vertical(|ui| {
-                for (n, name) in [(1, "Vorschaufenster"), (2, "Detailbereich")] {
-                    let r = look::ribbon_button(ui, name, self.right == Some(n), false, |p, r| icons::panes(p, r, 1, look::muted()));
+                for (n, name) in [(1, "Vorschaufenster"), (2, "Detailbereich"), (3, "Terminal")] {
+                    let r = look::ribbon_button(ui, name, self.right == Some(n), false, |p, r| if n == 3 { icons::terminal(p, r, look::muted()) } else { icons::panes(p, r, 1, look::muted()) });
                     self.buttons[n as usize] = r.rect;
                     if r.clicked() {
                         click = Some(n);
@@ -425,7 +464,7 @@ impl Window {
                 } else if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::ZERO, look::hover());
                 }
-                view_icon(ui.painter(), Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(15.0, 15.0)), view);
+                symbols::view(ui.painter(), pos2(r.min.x + 13.0, r.center().y), view, self.symbols);
                 ui.painter().text(pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, view.name(), FontId::proportional(13.0), look::text());
                 if resp.clicked() {
                     self.view = view;
@@ -522,7 +561,7 @@ impl Window {
         match self.disk {
             Some(pointer::Kind::Amiga) => &AMIGA,
             Some(pointer::Kind::C64) => &C64,
-            None if self.long => &LONG,
+            None if self.long || self.in_terminal && self.terminal.open == 1 => &LONG,
             None => &FILES,
         }
     }
@@ -745,33 +784,9 @@ fn type_name(kind: Kind) -> &'static str {
     }
 }
 
-/// As `layout_icon` in `src/app.rs`.
-fn view_icon(p: &Painter, r: Rect, view: View) {
-    let blue = Color32::from_rgb(70, 140, 210);
-    let line = Stroke::new(1.0_f32, look::muted());
-    match view {
-        View::ExtraLarge | View::Large | View::Medium => {
-            p.rect_stroke(r.shrink(1.0), CornerRadius::ZERO, line, StrokeKind::Inside);
-            p.rect_filled(r.shrink(4.0), CornerRadius::ZERO, blue);
-        }
-        View::Small | View::Tiles => {
-            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                p.rect_filled(Rect::from_min_size(r.min + vec2(x, y) * r.size() / 2.0 + vec2(1.0, 1.0), r.size() / 2.0 - vec2(2.0, 2.0)), CornerRadius::ZERO, blue);
-            }
-        }
-        _ => {
-            for i in 0..4 {
-                let y = r.min.y + 2.0 + i as f32 * (r.height() - 4.0) / 3.0;
-                p.rect_filled(Rect::from_center_size(pos2(r.min.x + 3.0, y), vec2(3.0, 3.0)), CornerRadius::ZERO, blue);
-                p.line_segment([pos2(r.min.x + 7.0, y), pos2(r.max.x, y)], line);
-            }
-        }
-    }
-}
-
 // ------------------------------------------------------------------ what it shows
 
-const LONG: [File; 16] = [
+pub const LONG: [File; 16] = [
     ("Sommerurlaub.2026.Tag.03.Wanderung.zum.Gipfelkreuz.bei.Sonnenaufgang.4K.HDR.mov", Kind::Video, "12.08.2026 18:04", "4,18 GB"),
     ("Hafenfest.2026.Feuerwerk.komplett.ungeschnitten.1080p.Originalton.mov", Kind::Video, "13.08.2026 23:30", "2,96 GB"),
     ("Segelkurs.2026.Wenden.und.Halsen.bei.starkem.Wind.German.1080p.mkv", Kind::Video, "11.08.2026 11:49", "1,72 GB"),
@@ -816,7 +831,7 @@ const C64: [File; 8] = [
     ("MUSIK 1.prg", Kind::Other, "", "5 KB"),
 ];
 
-const FILES: [File; 37] = [
+pub const FILES: [File; 37] = [
     ("Originale", Kind::Folder, "12.08.2026 18:04", ""),
     ("Bearbeitet", Kind::Folder, "14.08.2026 09:31", ""),
     ("Videos", Kind::Folder, "14.08.2026 11:02", ""),
