@@ -17,6 +17,7 @@ VOLUME = "/Volumes/Challenger Demo"
 HOME = VOLUME + "/Alex"
 TRIP = HOME + "/Pictures/Norway"
 RETRO = HOME + "/Documents/Retro"
+IMAGES = HOME + "/Documents/Disk images"
 SIZE = (1000, 680)
 
 # ------------------------------------------------------------------ the folder
@@ -97,11 +98,16 @@ def make_home():
         os.utime(f"{TRIP}/{name}", (t, t))
 
 
-def make_disks():
-    """An Amiga and a C64 floppy image, written by Challenger's own tests."""
-    os.makedirs(RETRO)
-    subprocess.run(["cargo", "test", "--quiet", "--offline", "--bins", "--", "--ignored", "film_disk"], cwd=REPO, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "CHALLENGER_MAKE_IMAGES": RETRO})
+def make_disks(folder):
+    """An Amiga and a C64 floppy image, or the NTFS disk of a PC; written by Challenger's own tests."""
+    os.makedirs(folder)
+    names = ["film_disk_ntfs"] if folder == IMAGES else ["film_disk_amiga", "film_disk_c64"]
+    subprocess.run(["cargo", "test", "--quiet", "--offline", "--bins", "--", "--ignored", *names], cwd=REPO, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "CHALLENGER_MAKE_IMAGES": folder, "CHALLENGER_FILM_PHOTOS": TRIP})
+    if folder == IMAGES:  # (Only seen, never opened.)
+        for name, mb in {"Camera card.vhd": 62, "NAS backup.qcow2": 840}.items():
+            with open(f"{folder}/{name}", "wb") as f:
+                f.truncate(mb << 20)
 
 
 def unmount():
@@ -199,6 +205,33 @@ FILMS = {
         click
         wait 2.0
     """},
+    # The NTFS disk of an old PC opens like a drive; a photo is taken out of it.
+    "image": {"every": 2, "folder": IMAGES, "script": """
+        move 600,520 0
+        wait 2
+        roll
+        wait 0.3
+        move 300,293 0.6
+        wait 0.2
+        double
+        wait 1.6
+        move 300,241 0.5
+        double
+        wait 1.2
+        move 300,345 0.5
+        right
+        wait 0.6
+        move 385,391 0.35
+        wait 0.2
+        click
+        wait 1.0
+        move 96,270 0.6
+        click
+        wait 1.0
+        move 279,52 0.6
+        click
+        wait 2.2
+    """},
     # Every file flies to its place in the new view. The thumbnails are loaded before it starts.
     "views": {"every": 2, "script": f"""
         move {LARGE} 0
@@ -291,42 +324,6 @@ FILMS = {
         drop
         wait 1.4
     """},
-    # Windows flow out of the button that opened them (four times slower here), the cross pulses.
-    "windows": {"script": """
-        move 900,200 0
-        wait 2
-        roll
-        wait 0.3
-        move 981,15 0.5
-        wait 0.1
-        click
-        slow 4
-        wait 0.2
-        slow 1
-        wait 0.9
-        move 577,90 0.5
-        wait 0.1
-        click
-        slow 4
-        wait 0.2
-        slow 1
-        wait 0.7
-        move 662,171 0.5
-        wait 2.0
-        click
-        slow 4
-        wait 0.14
-        slow 1
-        wait 0.3
-        move 745,41 0.5
-        wait 1.1
-        click
-        slow 4
-        wait 0.14
-        slow 1
-        wait 0.3
-        move 900,200 0.5
-    """},
     # The progress window flows out of the click that started the job, and folds.
     "progress": {"script": """
         move 101,15 0
@@ -413,8 +410,8 @@ def main():
         for name, film in FILMS.items():
             if not names or name in names:
                 make_home()
-                if film.get("folder") == RETRO:
-                    make_disks()
+                if film.get("folder") in (RETRO, IMAGES):
+                    make_disks(film["folder"])
                 frames = challenger(work, name, film["script"], film.get("settings", {}), film.get("folder", TRIP))
                 gif(frames, f"{REPO}/docs/effect-{name}.gif", film.get("crop"), film.get("every", 1), film.get("width", 800))
     finally:

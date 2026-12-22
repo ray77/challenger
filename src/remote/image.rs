@@ -1880,6 +1880,25 @@ mod tests {
         }
     }
 
+    /// The disk of an old Windows PC with the photos from a folder, for the README's film.
+    #[test]
+    #[ignore]
+    fn film_disk_ntfs() {
+        let (Ok(dir), Ok(photos)) = (std::env::var("CHALLENGER_MAKE_IMAGES"), std::env::var("CHALLENGER_FILM_PHOTOS")) else { return };
+        let path = Path::new(&dir).join("Windows PC.img");
+        make_ntfs(&path);
+        let (mut b, _) = backend(&path, true);
+        for folder in ["Holiday photos", "Program Files", "Users", "Windows"] {
+            b.mkdir(&format!("/{folder}")).unwrap();
+        }
+        let mut put = |to: String, data: Vec<u8>| b.upload(&mut data.as_slice(), data.len() as u64, &to, &mut |_| true).unwrap();
+        put("/boot.ini".into(), b"[boot loader]\r\ntimeout=30\r\n".to_vec());
+        put("/Letter to Emma.doc".into(), vec![7; 26_000]);
+        for e in fs::read_dir(photos).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "jpg")) {
+            put(format!("/Holiday photos/{}", e.file_name().to_string_lossy()), fs::read(e.path()).unwrap());
+        }
+    }
+
     fn make_ntfs(path: &Path) {
         blank(path, 16 << 20);
         let mut dev = fstool::block::open_image(path).unwrap();

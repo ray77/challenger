@@ -22,9 +22,9 @@ written, after a backup of the disk:
 
 ![A high score on a C64 disk changed in the hex editor and saved](docs/effect-hex.gif)
 
-| Change the view and every file flies to its new place | Windows of frosted glass flow out of the button you pressed *(slowed down here)* |
+| Change the view and every file flies to its new place | The NTFS disk of an old PC opens with a double-click, thanks to [fstool](https://github.com/KarpelesLab/fstool); a photo is taken out of it |
 |---|---|
-| ![Files flying from the details list to extra large icons, tiles and back](docs/effect-views.gif) | ![Windows opening and closing like a genie](docs/effect-windows.gif) |
+| ![Files flying from the details list to extra large icons, tiles and back](docs/effect-views.gif) | ![An NTFS image opened like a drive, a photo downloaded from it](docs/effect-image.gif) |
 | **Dragged files become a card that the folder below pulls in** | **Copying, packing and uploading in one window that folds to small bars** |
 | ![Files dragged onto folders](docs/effect-drag.gif) | ![Progress window with several jobs, folded and unfolded](docs/effect-progress.gif) |
 | **Over the files of an Amiga floppy image the pointer turns into the Amiga's own** *(slowed down here)* | **Over those of a Commodore image into a glowing crosshair** |
