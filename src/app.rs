@@ -36,6 +36,7 @@ mod settings_ui;
 mod switch;
 mod take_out;
 mod term;
+mod term_files;
 mod term_ui;
 mod unfold;
 mod update_ui;
@@ -614,10 +615,13 @@ pub struct ChallengerApp {
     /// They were, a moment ago; how far they are dimmed (0..1).
     drag_left: HashSet<PathBuf>,
     drag_dim: f32,
-    /// The folder in the navigation pane the mouse was pressed on; it is only copied.
-    nav_press: Option<(PathBuf, bool)>,
+    /// The folder in the navigation pane or file in the terminal the mouse was pressed on; it is
+    /// only copied.
+    side_press: Option<(PathBuf, bool)>,
     /// What the dragged files would land in now, and the frame that glides there (how visible).
     drop_mark: Option<Rect>,
+    /// Where the pointer is while files are dragged over the window.
+    dnd_at: Option<egui::Pos2>,
     drop_frame: Option<(Rect, f32)>,
     /// The windows inside this one (questions, settings …) opening and closing.
     pops: popup::Pops,
@@ -807,8 +811,9 @@ impl ChallengerApp {
             drag_set: HashSet::new(),
             drag_left: HashSet::new(),
             drag_dim: 0.0,
-            nav_press: None,
+            side_press: None,
             drop_mark: None,
+            dnd_at: None,
             drop_frame: None,
             pops: popup::Pops::default(),
             dnd_hover: false,
@@ -1152,7 +1157,7 @@ impl ChallengerApp {
         if self.drag_this_press || crate::mac::drag_active() {
             return;
         }
-        let nav = self.nav_press.clone();
+        let nav = self.side_press.clone();
         let Some(path) = nav.as_ref().map(|n| n.0.clone()).or_else(|| self.long_press_target.clone()) else { return };
         let (down, moved) = ctx.input(|i| {
             let moved = match (i.pointer.press_origin(), i.pointer.latest_pos()) {
@@ -1208,8 +1213,8 @@ impl ChallengerApp {
     /// shortcut (`pin`) stands for a folder elsewhere: that is only copied, like folders macOS needs
     /// where they are.
     fn nav_drag(&mut self, ui: &Ui, row: &egui::Response, depth: usize, path: &Path, pin: bool) {
-        if self.nav_press.is_none() && row.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
-            self.nav_press = Some((path.to_path_buf(), pin || fsops::stays(path)));
+        if self.side_press.is_none() && row.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
+            self.side_press = Some((path.to_path_buf(), pin || fsops::stays(path)));
             self.press_icon = Some(nav_icon(row.rect, depth));
         }
         self.dim_dragged(ui, row.rect, path);
@@ -1273,6 +1278,7 @@ impl ChallengerApp {
     /// highlights the folder under the pointer, tells the drag what a drop would
     /// do, and moves / copies / uploads on drop.
     fn handle_drop(&mut self, ctx: &egui::Context, central: Rect) -> Option<Over> {
+        self.dnd_at = None;
         let (hovered, dropped) = ctx.input(|i| {
             let paths = |v: &[egui::HoveredFile]| v.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>();
             (paths(&i.raw.hovered_files), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>())
@@ -1300,6 +1306,7 @@ impl ChallengerApp {
         }
         let filmed = self.film.as_ref().and_then(|f| f.drags_at());
         let pos = filmed.or_else(|| self.shot_drop().map(|(p, _)| p)).or_else(|| self.shot_drag().map(|[_, to]| to)).or_else(|| crate::mac::mouse_in_view().map(|(x, y)| pos2(x, y)));
+        self.dnd_at = pos;
         let zone = pos.and_then(|p| {
             self.drop_zones
                 .iter()
@@ -6506,7 +6513,7 @@ impl ChallengerApp {
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.long_press_done = None;
             self.long_press_target = None;
-            self.nav_press = None;
+            self.side_press = None;
             self.drag_this_press = false;
             self.press_icon = None;
         }

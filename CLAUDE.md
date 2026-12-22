@@ -305,7 +305,7 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   meshes (egui puts text on whole pixels, which trembles in slow motion), the frame around the target glides (`drag_marks`).
   Folders of the navigation pane can be dragged too (`nav_drag`; not drives): shortcuts, and folders macOS needs where they are (`fsops::stays`), are only copied
   (`mac::only_copied`, also in another window). On the right the preview / details pane takes files into the open folder and shows them (`DropDest::Pane`), the
-  terminal gets their paths typed (`DropDest::Terminal`). Tabs inside a folder that was moved go along (`follow`).
+  terminal see `term_ui.rs`. Tabs inside a folder that was moved go along (`follow`).
   None of it with "Reduce motion". The right mouse button calls our drag off (`mac::watch_drag`, polled in `moved`,
   `draggingUpdated:` and the source window's frames): AppKit cannot end a drag before the button is let go, so
   `cancel_drag` empties the drag pasteboard (nothing anywhere can take it), refuses every operation and empties its
@@ -380,7 +380,13 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   no shortcut or question acts on them too; only ⌘N, ⌘W, ⌘F1, ⌘, and ⌘Q stay Challenger's. Focus: `Memory::has_focus`, not
   `Response::has_focus` (false in a window behind others, as all test windows are). Test, always with `HOME=<scratch folder>`:
   `CHALLENGER_SHOT_PANE=terminal` + `CHALLENGER_SHOT_TYPE` / `_PRESS=enter`, `CHALLENGER_SHOT_FOCUS=1` (as if in front: full cursor), `CHALLENGER_SHOT_TERMINAL_ASK=1` (question at frame 150),
-  `CHALLENGER_WINDOWS_DO` steps `term:<window>:<line>` (prints `TERMINAL …`), `termend:<window>`
+  `CHALLENGER_WINDOWS_DO` steps `term:<window>:<line>` (prints `TERMINAL …`), `termend:<window>`.
+  Files dragged over it (`terminal_offers`): above "In „x“ ablegen" (`DropDest::Dir` of the shell's folder, with the folder icon they fly into), below
+  "Pfad eintippen"; files that are there already can only be typed
+- `src/app/term_files.rs` – which file a text in the terminal names (`Finder`, on a thread, one question at a time): `Term::spot` is what the mouse
+  is over with where it was printed (folder of the prompt above, the command's arguments, "dir:" headings of `ls`), the longest name in those folders or path
+  around it wins. The answer (`Term::named`) is underlined, and pressing it sets `Term::pulled` instead of marking text (⌥ marks), then `side_press` like a row of
+  the navigation pane. Not in full-screen programs. Test: `CHALLENGER_SHOT_PANE=terminal` + `_TYPE="ls -1"` `_PRESS=enter` + `CHALLENGER_SHOT_DRAG` from a name
 - `src/i18n.rs` – translations
 
 ## Conventions

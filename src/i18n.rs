@@ -200,6 +200,8 @@ const PAIRS: &[(&str, &str)] = &[
     ("Bitte Challenger zuerst in den Ordner „Programme“ ziehen und von dort starten.", "Please drag Challenger into the Applications folder first and start it from there."),
     ("Die Einstellung konnte nicht geändert werden: {}", "The setting could not be changed: {}"),
     // Deleting with an administrator password (admin.rs, app/admin_ui.rs)
+    ("In „{}“ ablegen", "Put into “{}”"),
+    ("Pfad eintippen", "Type the path"),
     ("„{}“ gehört dem System oder einem anderen Benutzer.", "“{}” belongs to the system or another user."),
     ("{} Objekte gehören dem System oder einem anderen Benutzer.", "{} items belong to the system or another user."),
     ("Administratorrechte erforderlich", "Administrator rights required"),

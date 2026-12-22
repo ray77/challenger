@@ -320,6 +320,10 @@ impl Line {
         (row, col)
     }
 
+    fn cell_texts(&self) -> Vec<String> {
+        self.cells[..self.len].iter().map(|c| if c.is_wide_continuation() { String::new() } else if c.has_contents() { c.contents().to_string() } else { " ".into() }).collect()
+    }
+
     /// Text of some cells, without the empty ones at the end.
     fn text(&self, from: usize, to: usize) -> String {
         let cells = &self.cells[from.min(self.len)..to.min(self.len)];
@@ -479,6 +483,59 @@ pub struct Term {
     waits: Option<std::time::Instant>,
     /// The folder of the prompt the mouse is over.
     pub over: Option<PathBuf>,
+    /// What the mouse is over; the file named there, told by whoever shows the terminal
+    /// (`term_files.rs`): underlined, and the mouse pulls it instead of marking text (but with ⌥).
+    pub spot: Option<Spot>,
+    pub named: Option<Named>,
+    /// The mouse was pressed on that name and is still held: the file, where the name is.
+    pub pulled: Option<(PathBuf, Rect)>,
+    /// Where the first lines in sight come from, if their prompt is further up.
+    began: Option<(u64, usize, Option<Origin>)>,
+}
+
+/// A place in what was printed.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Spot {
+    /// The line, cell by cell (nothing for the second half of a wide one), and the cell.
+    pub line: Vec<String>,
+    pub col: usize,
+    /// The folder of the prompt above, and what was typed there (with the prompt).
+    pub folder: PathBuf,
+    pub command: String,
+    /// The last line since then that ended with ":" ("ls" of several folders prints that).
+    pub heading: Option<String>,
+}
+
+/// The file named at a spot, in these cells of its line.
+#[derive(Clone, Debug)]
+pub struct Named {
+    pub spot: Spot,
+    pub cols: std::ops::Range<usize>,
+    pub path: PathBuf,
+}
+
+impl Named {
+    pub fn is_at(&self, spot: &Spot) -> bool {
+        let of = |s: &Spot| Spot { col: 0, ..s.clone() };
+        self.cols.contains(&spot.col) && of(&self.spot) == of(spot)
+    }
+}
+
+/// Folder, command and heading of a `Spot`.
+type Origin = (PathBuf, String, Option<String>);
+
+/// Finds them for what comes after these lines.
+fn origin(lines: &[Line], answers: &Answers) -> (Option<Origin>, Option<String>) {
+    let mut heading = None;
+    for l in lines.iter().rev() {
+        if let Some(folder) = l.cells.first().and_then(|c| answers.folder_at(c)) {
+            return (Some((folder.clone(), l.text(0, usize::MAX), heading.clone())), heading);
+        }
+        if heading.is_none() {
+            heading = l.text(0, usize::MAX).trim_end().strip_suffix(':').map(str::to_string);
+        }
+    }
+    (None, heading)
 }
 
 /// Line in sight and cell in it.
@@ -710,7 +767,7 @@ impl Term {
             let _ = child.wait();
             wake();
         });
-        Ok(Term { parser, news, seen: vec![], seen_for: None, scrolled: 0, above: 0, side: 0.0, along: true, master, keys, shell, size, selection: None, wheel: 0.0, focus: true, typed: 0.0, steady: false, waits: None, over: None })
+        Ok(Term { parser, news, seen: vec![], seen_for: None, scrolled: 0, above: 0, side: 0.0, along: true, master, keys, shell, size, selection: None, wheel: 0.0, focus: true, typed: 0.0, steady: false, waits: None, over: None, spot: None, named: None, pulled: None, began: None })
     }
 
     pub fn ended(&self) -> bool {
@@ -754,6 +811,7 @@ impl Term {
 
     /// Files were dropped here: their paths, as if typed (names the shell would take for keys are
     /// left out).
+    #[allow(dead_code)] // The lab has no files to drop.
     pub fn type_paths(&mut self, paths: &[PathBuf]) {
         let text: String = paths.iter().filter_map(|p| Some(String::from_utf8(quoted(p)?).ok()? + " ")).collect();
         if !text.is_empty() {
@@ -857,6 +915,34 @@ impl Term {
         self.seen_for = now(self.scrolled);
     }
 
+    /// What is at this place of the lines in sight, unless a program has the whole screen.
+    fn spot(&mut self, row: usize, col: usize) -> Option<Spot> {
+        let line = self.seen.get(row).filter(|l| col < l.len)?.cell_texts();
+        let mut p = lock(&self.parser);
+        let s = p.screen();
+        if s.alternate_screen() || s.mouse_protocol_mode() != vt100::MouseProtocolMode::None {
+            return None;
+        }
+        let (mut from, heading) = origin(&self.seen[..=row], p.callbacks());
+        if from.is_none() {
+            // The prompt is further up: looked for once.
+            let (news, back) = (self.news.load(Relaxed), self.scrolled + self.seen.len());
+            if self.began.as_ref().is_none_or(|b| (b.0, b.1) != (news, back)) {
+                let more = above(&mut p).min(back + 2000);
+                let mut all = lines(rows(&mut p, more).0, true);
+                all.truncate(all.len().saturating_sub(back));
+                self.began = Some((news, back, origin(&all, p.callbacks()).0));
+            }
+            from = self.began.as_ref().and_then(|b| b.2.clone());
+            if let (Some(from), Some(_)) = (&mut from, &heading) {
+                from.2 = heading;
+            }
+        }
+        drop(p);
+        let (folder, command, heading) = from.or_else(|| Some((self.folder()?, String::new(), None)))?;
+        Some(Spot { line, col, folder, command, heading })
+    }
+
     fn paste(&mut self, text: &str) {
         // An end mark in the text would turn the rest into typed keys.
         let clean: String = text.replace("\r\n", "\r").chars().map(|c| if c == '\n' { '\r' } else { c }).filter(|c| !c.is_control() || matches!(c, '\r' | '\t')).collect();
@@ -906,6 +992,25 @@ impl Term {
         }
         self.look();
         let (rows, side) = (self.size.0, self.side);
+        // The file named under the mouse: held, it is pulled away.
+        let (pressed, down, marks) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers.alt));
+        if !down {
+            self.pulled = None;
+        }
+        let mut name = None;
+        self.spot = None;
+        if let Some(m) = resp.hover_pos().filter(|m| m.y >= at.y && m.x >= at.x) {
+            let (row, col) = (((m.y - at.y) / line) as usize, ((m.x - at.x + side) / cw) as usize);
+            self.spot = self.spot(row, col);
+            let named = self.named.as_ref().filter(|n| self.spot.as_ref().is_some_and(|s| n.is_at(s)));
+            name = named.filter(|_| !marks).map(|n| {
+                let x = |col: usize| at.x - side + col as f32 * cw;
+                (n.path.clone(), Rect::from_x_y_ranges(x(n.cols.start)..=x(n.cols.end), at.y + row as f32 * line..=at.y + (row + 1) as f32 * line))
+            });
+            if pressed && resp.is_pointer_button_down_on() {
+                self.pulled = name.clone();
+            }
+        }
         self.mouse(ui, &resp, |m: Pos2| (((m.y - at.y) / line).clamp(0.0, rows as f32 - 1.0) as usize, ((m.x - at.x + side) / cw).max(0.0)));
         self.look();
         self.over = None;
@@ -915,6 +1020,9 @@ impl Term {
             let row = ((m.y - at.y) / line).max(0.0) as usize;
             let first = self.seen.get(row).and_then(|l| l.cells.first()).filter(|_| m.x - at.x + self.side < 2.0 * cw);
             self.over = first.and_then(|c| lock(&self.parser).callbacks().folder_at(c).cloned());
+            if name.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
         }
 
         // What was marked has moved or changed.
@@ -992,6 +1100,9 @@ impl Term {
             if self.side > 0.0 && l.len > 0 {
                 darken(&p, Rect::from_x_y_ranges(inner.min.x..=inner.min.x + DARK_EDGE, y), colors.back, true);
             }
+        }
+        if let Some((_, r)) = self.pulled.as_ref().or(name.as_ref()) {
+            inside.hline(r.x_range(), r.max.y - 1.0, Stroke::new(1.0_f32, colors.text.gamma_multiply(0.7)));
         }
         if let Some((row, col)) = cursor.filter(|_| !self.ended()) {
             let r = Rect::from_min_size(place(row, col), vec2(cw, line)).round_to_pixels(ppp);
@@ -1135,12 +1246,12 @@ impl Term {
             }
         } else if resp.clicked() {
             self.selection = None;
-        } else if resp.drag_started() {
+        } else if resp.drag_started() && self.pulled.is_none() {
             let from = ui.input(|i| i.pointer.press_origin()).map_or((row, x), &cell);
             let from = (from.0, from.1.round() as usize);
             self.selection = Some(Selection { from, to: from, text: String::new() });
         }
-        if let Some(s) = self.selection.as_mut().filter(|_| resp.dragged()) {
+        if let Some(s) = self.selection.as_mut().filter(|_| resp.dragged() && self.pulled.is_none()) {
             s.to = (row, x.round() as usize);
             s.text = between(&self.seen, s.ends());
         }
@@ -1573,6 +1684,76 @@ mod tests {
         frame(&mut t, vec![Event::Text("y".into())], Modifiers::NONE);
         assert_eq!(t.side, 0.0);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A name in the output that is known to be a file is pulled, not marked; with ⌥ it is marked.
+    #[test]
+    fn pulls_a_named_file() {
+        use egui::PointerButton::Primary;
+        let d = temp("pull");
+        let mut t = sh(&d);
+        until("prompt", || t.text().contains('>'));
+        t.send(*b"echo; echo 'unter:'; echo 'nr 1 Brief 1.txt da'\r");
+        until("printed", || t.text().contains("\nnr 1 Brief"));
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |t: &mut Term, events: Vec<Event>, m: Modifiers| {
+            time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 400.0))), time: Some(time), events, modifiers: m, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| t.show(ui, egui::Id::new("t"), 12.0, Colors::black(true), vec![]));
+            });
+        };
+        for _ in 0..3 {
+            frame(&mut t, vec![], Modifiers::NONE);
+        }
+        let row = t.text().lines().position(|l| l.starts_with("nr 1")).unwrap() as f32;
+        let (cw, line) = ctx.fonts_mut(|f| (f.glyph_width(&FontId::monospace(12.0), '0'), f.row_height(&FontId::monospace(12.0)).round()));
+        let at = |col: f32| Pos2::new(8.0 + col * cw, 6.0 + (row + 0.5) * line);
+        frame(&mut t, vec![Event::PointerMoved(at(7.5))], Modifiers::NONE);
+        frame(&mut t, vec![], Modifiers::NONE);
+        let spot = t.spot.clone().unwrap();
+        assert_eq!((spot.col, spot.line.concat().as_str(), &spot.folder, spot.heading.as_deref()), (7, "nr 1 Brief 1.txt da", &d, None), "(no prompt of ours: no heading either)");
+        let file = d.join("Brief 1.txt");
+        t.named = Some(Named { spot, cols: 5..16, path: file.clone() });
+        for (from, m, pulls) in [(9.2, Modifiers::NONE, true), (2.2, Modifiers::NONE, false), (9.2, Modifiers::ALT, false)] {
+            let button = |pos, pressed| Event::PointerButton { pos, button: Primary, pressed, modifiers: m };
+            frame(&mut t, vec![Event::PointerMoved(at(from))], m);
+            frame(&mut t, vec![], m);
+            frame(&mut t, vec![button(at(from), true)], m);
+            for col in [from + 4.0, from + 6.0] {
+                frame(&mut t, vec![Event::PointerMoved(at(col))], m);
+            }
+            assert_eq!(t.pulled.as_ref().map(|p| &p.0), pulls.then_some(&file), "from {from}");
+            assert_eq!(t.selection.is_none(), pulls, "from {from}");
+            if let Some((_, r)) = &t.pulled {
+                assert!((r.min.x - at(5.0).x).abs() < 0.1 && (r.max.x - at(16.0).x).abs() < 0.1 && r.contains(at(9.0)), "{r:?}");
+            }
+            frame(&mut t, vec![button(at(from + 6.0), false)], m);
+            frame(&mut t, vec![], m);
+            assert!(t.pulled.is_none());
+            t.selection = None;
+            for _ in 0..20 {
+                frame(&mut t, vec![], Modifiers::NONE);
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Folder, command and heading come from the prompt above, also when that is out of sight.
+    #[test]
+    fn where_it_was_printed() {
+        let mut p = parser((6, 40), "");
+        let print = |p: &mut Parser, text: &str| Filter::default().feed(p, text.as_bytes());
+        for f in ["/a", "/b"] {
+            let mark = p.callbacks_mut().mark_folder(f.into());
+            print(&mut p, &format!("\x1b[38;2;1;2;3m{mark}>\x1b[m ls {f}\r\nsub:\r\nx.txt\r\n"));
+        }
+        let all = lines(rows(&mut p, 100).0, true);
+        let of = |upto: usize| origin(&all[..upto], p.callbacks()).0;
+        assert_eq!(of(3), Some(("/a".into(), "> ls /a".into(), Some("sub".into()))));
+        assert_eq!(of(4), Some(("/b".into(), "> ls /b".into(), None)));
+        assert_eq!(origin(&all[1..3], p.callbacks()), (None, Some("sub".into())));
     }
 
     fn parser(size: (u16, u16), text: &str) -> Parser {

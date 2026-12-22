@@ -79,9 +79,10 @@ don't need this again.
 - Drag & drop like Finder: drag items to Finder, the Desktop, other apps or the Trash in the Dock; drop on a folder in the
   list, the navigation pane or the open folder (same volume = move, other volume = copy, ⌥ copies, ⌘ moves), also files
   dragged in from Finder. Folders of the navigation pane can be dragged too (shortcuts and folders like Documents are only
-  copied). Dropped on the preview a file is shown there, dropped on the terminal its path is typed. What lands on the
-  desktop is copied by Challenger, with its own progress window and ⌘-Z (needs Accessibility, otherwise Finder copies).
-  Holding the button to rename gives way as soon as the mouse moves
+  copied). Dropped on the preview a file is shown there. The terminal has two places to drop: into its folder, or type the
+  path; and a file named in its output (`ls`, `git status` …) can be dragged out of it (hold ⌥ to mark text there). What
+  lands on the desktop is copied by Challenger, with its own progress window and ⌘-Z (needs Accessibility, otherwise Finder
+  copies). Holding the button to rename gives way as soon as the mouse moves
 - Select with Shift-click or Shift-↑/↓ (also Home / End), ⌘-click to add single items
 - Move to / Copy to a folder of choice; select all, select none, invert selection; copy path
 - Batch rename like Finder (add text, replace text, format with index / counter / date), undo with ⌘-Z

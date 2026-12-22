@@ -21,6 +21,10 @@ pub(super) struct TermPane {
     keys: Vec<egui::Event>,
     /// The program that keeps the window from closing: asks.
     ends: Option<String>,
+    /// Files named in it, to be dragged out.
+    files: term_files::Finder,
+    /// Files are dragged over it: the folder it offers to put them into.
+    offers: Option<PathBuf>,
 }
 
 /// The same place: the shell knows it without links ("/tmp" is "/private/tmp"). Nothing is looked
@@ -75,9 +79,6 @@ impl ChallengerApp {
             return;
         };
         let (ended, busy, at) = (term.ended(), term.busy(), term.folder());
-        if self.dnd_hover && !ended {
-            self.drop_zones.push((ui.max_rect().intersect(ui.clip_rect()), Rect::NOTHING, DropDest::Terminal));
-        }
         let there = at.as_ref().zip(folder.as_ref()).is_some_and(|(a, f)| same(a, f));
         let mut apply = None;
         // Waits while a program runs.
@@ -142,10 +143,56 @@ impl ChallengerApp {
         }
         term.steady = crate::mac::reduce_motion();
         let resp = term.show(ui, id, FONT, term::Colors::black(there), keys);
+        let ctx = ui.ctx().clone();
+        pane.files.update(term, move || ctx.request_repaint_of(windows::viewport_of(win)));
+        let (pulled, area) = (term.pulled.clone(), resp.rect);
         // Where a command was typed: the prompt itself is only ">".
         if let Some(at) = &term.over {
             resp.on_hover_text_at_pointer(fsops::shown_path(at));
         }
+        self.terminal_drag(pulled);
+        self.terminal_offers(ui, area, at);
+    }
+
+    /// Files dragged over the terminal: above they go into the folder it is in, below their paths
+    /// are typed. Files that are there already can only be typed.
+    fn terminal_offers(&mut self, ui: &Ui, area: Rect, at: Option<PathBuf>) {
+        let (mut above, mut below) = area.split_top_bottom_at_fraction(0.6);
+        (above.max.y, below.min.y) = (above.max.y - 3.0, below.min.y + 3.0);
+        let icon = Rect::from_center_size(above.center() - vec2(0.0, 14.0), vec2(48.0, 48.0));
+        let mut here = false;
+        if self.dnd_hover {
+            let into = at.filter(|f| self.drop_op(&self.dnd_paths.1, &DropDest::Dir(f.clone())).is_some());
+            here = into.is_some() && self.dnd_at.is_some_and(|p| area.contains(p));
+            let whole = ui.max_rect().intersect(ui.clip_rect());
+            match into {
+                Some(f) => {
+                    self.drop_zones.push((below, Rect::NOTHING, DropDest::Terminal));
+                    self.drop_zones.push((above, icon, DropDest::Dir(f.clone())));
+                    self.terminal.offers = Some(f);
+                }
+                None => self.drop_zones.push((whole, Rect::NOTHING, DropDest::Terminal)),
+            }
+        }
+        let secs = if crate::mac::reduce_motion() { 0.0 } else { 0.2 };
+        let k = ui.ctx().animate_bool_with_time(self.own_id("terminal offers"), here, secs);
+        let Some(folder) = self.terminal.offers.as_ref().filter(|_| k > 0.0) else { return };
+        let p = ui.painter().with_clip_rect(area);
+        p.rect_filled(area, CornerRadius::ZERO, Color32::from_black_alpha(200).gamma_multiply(k));
+        for r in [above, below] {
+            p.rect(r.shrink(4.0), CornerRadius::same(6), Color32::from_white_alpha(10).gamma_multiply(k), Stroke::new(1.0_f32, Color32::from_white_alpha(50).gamma_multiply(k)), StrokeKind::Inside);
+        }
+        let text = Color32::from_gray(230).gamma_multiply(k);
+        let mut faded = p.clone();
+        faded.multiply_opacity(k);
+        icons::folder(&faded, icon);
+        let line = |y: f32, words: String| {
+            let galley = p.layout(words, FontId::proportional(13.5), text, area.width() - 40.0);
+            p.galley(pos2(area.center().x - galley.size().x / 2.0, y), galley, text);
+        };
+        line(icon.max.y + 8.0, tf("In „{}“ ablegen", &[&display_name(folder)]));
+        p.text(below.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, ">_", FontId::monospace(20.0), Color32::from_rgb(90, 200, 90).gamma_multiply(k));
+        line(below.center().y + 6.0, t("Pfad eintippen").into());
     }
 
     /// Files were dropped on it.

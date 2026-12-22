@@ -252,13 +252,14 @@ impl Default for Drag {
 
 fn smooth(k: f32) -> f32 {
     let k = k.clamp(0.0, 1.0);
-    k * k * (3.0 - 2.0 * k)
+    (k * k * (3.0 - 2.0 * k)).min(1.0)
 }
 
 /// Like `smooth`, but it also speeds up and slows down softly.
 fn soft(k: f32) -> f32 {
     let k = k.clamp(0.0, 1.0);
-    k * k * k * (k * (6.0 * k - 15.0) + 10.0)
+    // (Rounded it can get a trace past 1, and "1 - soft" is used as a colour's strength.)
+    (k * k * k * (k * (6.0 * k - 15.0) + 10.0)).min(1.0)
 }
 
 /// What is left of the speed at the start on the way (`soft` for the rest of it).
@@ -919,6 +920,14 @@ mod tests {
                 ends.push(at_half);
             }
             assert!((ends[0] - ends[1]).length() < 6.0, "{to:?}: {ends:?}");
+        }
+    }
+
+    #[test]
+    fn never_past_the_end() {
+        for i in 0..=2_000_000 {
+            let k = i as f32 / 2_000_000.0;
+            assert!((0.0..=1.0).contains(&soft(k)) && (0.0..=1.0).contains(&smooth(k)), "{k}");
         }
     }
 
