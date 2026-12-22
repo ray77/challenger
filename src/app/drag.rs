@@ -1,8 +1,14 @@
 //! Files dragged inside a window: a card with the first file's name (and how many there are) follows
 //! the pointer instead of macOS's drag image. `mac` empties that image while the pointer is over a
 //! Challenger window, for its own drags and for files from Finder or other programs; outside, macOS
-//! draws its own again. Challenger's effect is `DRAGGING`: the magnet. The folder the files would land
-//! in pulls the card towards its icon and glows; dropped, the card flies into the icon.
+//! draws its own again. Challenger's effect is `DRAGGING`: rubber band and magnet. The band ties the card
+//! to where the files are, the card springs after the pointer, a folder under it glows and pulls it over;
+//! dropped, it flies on into the folder's icon, refused, it snaps back. Files from elsewhere have no place
+//! here: the card springs without a band.
+//!
+//! Nothing starts, stops or jumps at once: the springs run in small fixed steps (the same at every
+//! frame rate), a landing goes on at the speed the card had, and everything is drawn as meshes, whose
+//! places are not rounded to whole pixels as egui does with text.
 //!
 //! Needs only egui (the lab shows all effects, `examples/lab/dragging.rs`). Like `motion`, the card is
 //! drawn once, its shapes are taken back and added again where each picture of it is.
@@ -12,7 +18,7 @@ use super::motion::{bend, fade_shape, take_back};
 use crate::fsops::Kind;
 use crate::icons;
 use eframe::egui::{
-    emath::TSTransform, epaint::ClippedShape, pos2, vec2, Align2, Color32, Context, CornerRadius, FontId, Id, LayerId, Mesh, Order, Painter, Pos2, Rect, Shape, Stroke,
+    epaint::ClippedShape, pos2, vec2, Align2, Color32, Context, CornerRadius, FontId, Id, LayerId, Mesh, Order, Painter, Pos2, Rect, Shape, Stroke,
     StrokeKind, Vec2,
 };
 use std::collections::VecDeque;
@@ -30,11 +36,24 @@ pub enum Effect {
     Comet,
     Swing,
     Magnet,
+    /// The rubber band, and the folder under the pointer pulls.
+    Both,
+}
+
+impl Effect {
+    fn has_band(self) -> bool {
+        matches!(self, Effect::Rubber | Effect::Both)
+    }
+
+    fn has_magnet(self) -> bool {
+        matches!(self, Effect::Magnet | Effect::Both)
+    }
 }
 
 #[allow(dead_code)] // the lab's
 impl Effect {
-    pub const ALL: [Effect; 8] = [Effect::Cut, Effect::Trail, Effect::Blur, Effect::Rubber, Effect::Snake, Effect::Comet, Effect::Swing, Effect::Magnet];
+    pub const ALL: [Effect; 9] =
+        [Effect::Cut, Effect::Trail, Effect::Blur, Effect::Rubber, Effect::Snake, Effect::Comet, Effect::Swing, Effect::Magnet, Effect::Both];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -46,6 +65,7 @@ impl Effect {
             Effect::Comet => "Komet",
             Effect::Swing => "Pendel",
             Effect::Magnet => "Magnet",
+            Effect::Both => "Gummiband + Magnet",
         }
     }
 
@@ -59,6 +79,7 @@ impl Effect {
             Effect::Comet => "Ein leuchtender Kopf mit Funken, die hinter ihm verglühen. Je schneller, desto mehr Funken.",
             Effect::Swing => "Die Dateien hängen am Zeiger und schwingen mit, wie ein Schild an einer Kette.",
             Effect::Magnet => "Der Ordner unter dem Zeiger zieht die Dateien zu sich und leuchtet; losgelassen fliegen sie hinein.",
+            Effect::Both => "Das Gummiband hält die Dateien, und der Ordner unter dem Zeiger zieht sie zu sich. Losgelassen fliegen sie hinein, daneben schnalzen sie zurück.",
         }
     }
 }
@@ -70,10 +91,25 @@ pub struct Style {
     pub secs: f32,
     /// 1, slower for slow motion.
     pub pace: f32,
+    /// Zeros and ones rise from the folder the files go into.
+    pub digits: bool,
 }
 
-/// Challenger's: the magnet, landing in 430 ms.
-pub const DRAGGING: Style = Style { effect: Effect::Magnet, secs: 0.43, pace: 1.0 };
+/// One of them: a 0 or 1 on its way up. Before `age` is 0 it is not there yet.
+#[derive(Clone, Copy)]
+struct Digit {
+    at: Pos2,
+    v: Vec2,
+    age: f32,
+    life: f32,
+    one: bool,
+    size: f32,
+    /// How much of the text's colour is in it.
+    pale: f32,
+}
+
+/// Challenger's: rubber band and magnet, landing in 430 ms, with zeros and ones.
+pub const DRAGGING: Style = Style { effect: Effect::Both, secs: 0.43, pace: 1.0, digits: true };
 
 /// What is dragged: the first few files (name, how many bytes of its end stay whole, kind) and how
 /// many there are in all.
@@ -103,10 +139,14 @@ pub enum Land {
 
 /// Blue of the lines, the glow and the sparks.
 const ACCENT: Color32 = Color32::from_rgb(52, 152, 230);
+/// How much of the rubber band is to be seen: what lies below shows through.
+const BAND: f32 = 0.5;
 /// How long the trail is (seconds of the way); the part right behind the pointer lies below the card.
 const TRAIL: f32 = 0.5;
 /// How long the ring after landing lasts.
-const RING: f32 = 0.55;
+const RING: f32 = 0.7;
+/// The springs run in steps of this many seconds at most.
+const STEP: f32 = 0.002;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -161,17 +201,20 @@ pub struct Drag {
     /// Pendulum.
     angle: f32,
     spin: f32,
-    /// Magnet: how strongly the folder pulls (springs from 0 to 1), the point it pulls to (follows
-    /// the icon), the folder's icon now and the last one.
+    /// Magnet: how strongly the folder pulls (springs from 0 to 1), the point it pulls to and how
+    /// large it glows (both follow the icon), the folder's icon now and the last one.
     pull: f32,
     pull_v: f32,
     anchor: Pos2,
+    reach: f32,
     target: Option<Rect>,
     last: Rect,
     sparks: Vec<Spark>,
+    digits: Vec<Digit>,
     seed: u32,
-    /// Where each picture was when the button was let go.
+    /// Where each picture was when the button was let go, and how fast.
     left: Vec<Pose>,
+    left_v: Vec2,
     /// A ring where they landed: middle, radius, age.
     ring: Option<(Pos2, f32, f32)>,
 }
@@ -194,11 +237,14 @@ impl Default for Drag {
             pull: 0.0,
             pull_v: 0.0,
             anchor: Pos2::ZERO,
+            reach: 0.0,
             target: None,
             last: Rect::NOTHING,
             sparks: vec![],
+            digits: vec![],
             seed: 7,
             left: vec![],
+            left_v: Vec2::ZERO,
             ring: None,
         }
     }
@@ -209,11 +255,23 @@ fn smooth(k: f32) -> f32 {
     k * k * (3.0 - 2.0 * k)
 }
 
+/// Like `smooth`, but it also speeds up and slows down softly.
+fn soft(k: f32) -> f32 {
+    let k = k.clamp(0.0, 1.0);
+    k * k * k * (k * (6.0 * k - 15.0) + 10.0)
+}
+
+/// What is left of the speed at the start on the way (`soft` for the rest of it).
+fn coast(k: f32) -> f32 {
+    let k = k.clamp(0.0, 1.0);
+    k - k * k * k * (6.0 - 8.0 * k + 3.0 * k * k)
+}
+
 impl Drag {
     /// `count` files come under the pointer at `pointer`, from `origin` if that is in this window.
     pub fn start(&mut self, count: usize, origin: Option<Pos2>, pointer: Pos2) {
-        let (seed, ring, sparks) = (self.seed, self.ring, std::mem::take(&mut self.sparks));
-        *self = Drag { phase: Phase::Dragging, count: count.max(1), origin, pointer, ghost: origin.unwrap_or(pointer), seed, ring, sparks, ..Drag::default() };
+        let (seed, ring, sparks, digits) = (self.seed, self.ring, std::mem::take(&mut self.sparks), std::mem::take(&mut self.digits));
+        *self = Drag { phase: Phase::Dragging, count: count.max(1), origin, pointer, ghost: origin.unwrap_or(pointer), seed, ring, sparks, digits, ..Drag::default() };
     }
 
     pub fn dragging(&self) -> bool {
@@ -226,9 +284,9 @@ impl Drag {
         self.phase != Phase::Idle
     }
 
-    /// Still to be seen (on its way, landing, a ring or sparks).
+    /// Still to be seen (on its way, landing, a glow, a ring, sparks or digits).
     pub fn moving(&self) -> bool {
-        self.phase != Phase::Idle || self.ring.is_some() || !self.sparks.is_empty()
+        self.phase != Phase::Idle || self.pull > 0.02 || self.ring.is_some() || !self.sparks.is_empty() || !self.digits.is_empty()
     }
 
     /// Gone at once: the pointer left the window, macOS draws them now.
@@ -248,6 +306,8 @@ impl Drag {
             return;
         }
         self.left = self.poses(style);
+        self.left_v = if style.effect.has_band() { self.ghost_v * style.secs } else { Vec2::ZERO };
+        self.left_v *= (700.0 / self.left_v.length().max(1.0)).min(1.0);
         let to = if to == Land::Back && self.origin.is_none() { Land::Fade } else { to };
         self.phase = Phase::Landing { to, t: 0.0 };
     }
@@ -260,13 +320,23 @@ impl Drag {
     /// Where the files are held: the pointer, or where the band or magnet takes them.
     fn grip(&self, style: Style) -> Pos2 {
         match style.effect {
-            Effect::Rubber => self.ghost,
-            Effect::Magnet => {
-                let d = self.anchor - self.pointer;
-                self.pointer + d.normalized() * (d.length() * 0.8).min(90.0) * self.pull
-            }
+            Effect::Rubber | Effect::Both => self.ghost,
+            Effect::Magnet => self.drawn(self.pointer),
             _ => self.pointer,
         }
+    }
+
+    /// Where the magnet takes what is held at `p`.
+    fn drawn(&self, p: Pos2) -> Pos2 {
+        let d = self.anchor - p;
+        p + d.normalized() * (d.length() * 0.8).min(90.0) * self.pull
+    }
+
+    /// The magnet's spring for `dt` seconds: snaps a little past and back.
+    fn magnet(&mut self, on: bool, dt: f32) {
+        let (goal, k) = (if on { 1.0 } else { 0.0 }, 300.0);
+        self.pull_v += ((goal - self.pull) * k - self.pull_v * (2.0 * k.sqrt() * 0.75)) * dt;
+        self.pull += self.pull_v * dt;
     }
 
     /// One frame of `dt` seconds: the pointer (if known) and the icon of the folder the files would
@@ -280,13 +350,29 @@ impl Drag {
             s.v = s.v * (1.0 - 2.5 * dt) + vec2(0.0, 90.0 * dt);
         }
         self.sparks.retain(|s| s.age < s.life);
+        for d in &mut self.digits {
+            d.age += dt;
+            if d.age > 0.0 {
+                d.at += d.v * dt;
+                d.v *= (-1.6 * dt).exp();
+            }
+        }
+        self.digits.retain(|d| d.age < d.life);
         if let Some((_, _, age)) = &mut self.ring {
             *age += dt;
         }
         self.ring = self.ring.filter(|r| r.2 < RING);
+        let steps = (dt / STEP).ceil().max(1.0) as usize;
+        let h = dt / steps as f32;
+        // What held them lets go: when they are in the folder, else at once.
+        if self.phase != Phase::Dragging {
+            let holds = matches!(self.phase, Phase::Landing { to: Land::Into(_), t } if t < 0.7);
+            (0..steps).for_each(|_| self.magnet(holds, h));
+        }
         match self.phase {
             Phase::Idle => {}
             Phase::Dragging => {
+                let before = self.pointer;
                 if let Some(p) = pointer {
                     let v = (p - self.pointer) / dt.max(1e-4);
                     let speed = self.speed + (v - self.speed) * (dt * 30.0).min(1.0);
@@ -295,30 +381,30 @@ impl Drag {
                 }
                 if let Some(t) = target {
                     if self.pull < 0.05 {
-                        self.anchor = t.center();
+                        (self.anchor, self.reach) = (t.center(), t.size().max_elem() * 0.5);
                     }
                     self.last = t;
                 }
                 self.target = target;
-                let goal = if target.is_some() { 1.0 } else { 0.0 };
-                for _ in 0..4 {
-                    let h = dt / 4.0;
-                    // The band: a spring that swings a little.
-                    let k = 240.0;
-                    self.ghost_v += ((self.pointer - self.ghost) * k - self.ghost_v * (2.0 * k.sqrt() * 0.42)) * h;
+                for i in 0..steps {
+                    self.magnet(target.is_some(), h);
+                    // From one folder to the next smoothly (none yet: `last` is nothing).
+                    if self.last.is_positive() {
+                        let k = 1.0 - (-h * 18.0).exp();
+                        self.anchor += (self.last.center() - self.anchor) * k;
+                        self.reach += (self.last.size().max_elem() * 0.5 - self.reach) * k;
+                    }
+                    // The band: a spring that swings a little, after the pointer on its way since
+                    // the last frame.
+                    let at = before + (self.pointer - before) * ((i + 1) as f32 / steps as f32);
+                    let at = if style.effect == Effect::Both { self.drawn(at) } else { at };
+                    let k = 230.0;
+                    self.ghost_v += ((at - self.ghost) * k - self.ghost_v * (2.0 * k.sqrt() * 0.72)) * h;
                     self.ghost += self.ghost_v * h;
                     // The pendulum: pushed by how the pointer speeds up.
                     let push = self.push.x.clamp(-6000.0, 6000.0);
                     self.spin += (-70.0 * self.angle - 4.5 * self.spin + push * 0.012) * h;
                     self.angle = (self.angle + self.spin * h).clamp(-1.1, 1.1);
-                    // The magnet snaps a little past and back.
-                    let k = 420.0;
-                    self.pull_v += ((goal - self.pull) * k - self.pull_v * (2.0 * k.sqrt() * 0.6)) * h;
-                    self.pull += self.pull_v * h;
-                }
-                // From one folder to the next smoothly (none yet: `last` is nothing).
-                if self.last.is_positive() {
-                    self.anchor += (self.last.center() - self.anchor) * (1.0 - (-dt * 24.0).exp());
                 }
                 if style.effect == Effect::Comet {
                     let fast = self.speed.length();
@@ -335,25 +421,45 @@ impl Drag {
                 self.path.push_back((self.clock, grip));
             }
             Phase::Landing { to, t } => {
+                let before = t;
                 let t = t + dt / style.secs.max(0.05);
+                // Half in it comes apart.
+                if let (Land::Into(icon), true) = (to, style.digits && before < 0.55 && t >= 0.55) {
+                    self.dissolve(icon);
+                }
+                let all = self.stagger(style) * (self.left.len().max(1) - 1) as f32;
+                // The ring takes over while the last one goes in.
+                if let (Land::Into(icon), true) = (to, before < 0.8 + all && t >= 0.8 + all) {
+                    self.ring = Some((icon.center(), (icon.size().max_elem() * 0.5).max(9.0), 0.0));
+                }
                 self.phase = Phase::Landing { to, t };
                 if let Some(head) = self.poses(style).last() {
                     self.path.push_back((self.clock, head.grip));
                 }
                 // The last one lands later.
-                if t >= 1.0 + self.stagger(style) * (self.left.len().max(1) - 1) as f32 {
+                if t >= 1.0 + all {
                     self.phase = Phase::Idle;
-                    let head = self.left.last().map_or(self.pointer, |p| p.grip);
-                    self.ring = match to {
-                        Land::Into(icon) => Some((icon.center(), (icon.size().max_elem() * 0.5).max(9.0), 0.0)),
-                        Land::Here => Some((head, 12.0, 0.0)),
-                        _ => None,
-                    };
+                } else if to == Land::Here && before == 0.0 {
+                    self.ring = self.left.last().map(|p| (p.grip + self.left_v * 0.1, 12.0, 0.0));
                 }
             }
         }
         while self.path.front().is_some_and(|p| self.clock - p.0 > TRAIL.max(1.2)) {
             self.path.pop_front();
+        }
+    }
+
+    /// The files go into `icon` as zeros and ones, which rise from it one after the other.
+    fn dissolve(&mut self, icon: Rect) {
+        let wide = icon.width().clamp(16.0, 110.0);
+        for i in 0..8 + (wide * 0.1) as usize + 3 * self.count.min(5) {
+            let side = self.random() * 2.0 - 1.0;
+            let at = icon.center() + vec2(side * wide * 0.42, -self.random() * wide * 0.3);
+            // They fan out: near a small icon there is no room for all.
+            let v = vec2(side * (46.0 + wide * 0.25) + (self.random() - 0.5) * 20.0, -(80.0 + self.random() * 90.0 + wide * 0.75));
+            let (life, size) = (0.7 + 0.5 * self.random(), 10.0 + 4.0 * self.random() + wide * 0.05);
+            let (one, pale) = (self.random() < 0.5, self.random() * 0.7);
+            self.digits.push(Digit { at, v, age: -0.022 * i as f32, life, one, size, pale });
         }
     }
 
@@ -390,37 +496,41 @@ impl Drag {
                     // The front one lands first.
                     let k = (t - self.stagger(style) * (self.left.len() - 1 - i) as f32).clamp(0.0, 1.0);
                     let mut pose = *from;
-                    let e = smooth(k);
+                    let e = soft(k);
                     match to {
                         Land::Into(icon) => {
-                            pose.grip = from.grip + (icon.center() - from.grip) * e;
+                            pose.grip = from.grip + (icon.center() - from.grip) * e + self.left_v * coast(k);
                             pose.size = from.size * (1.0 - 0.85 * e);
                             pose.fade = from.fade * (1.0 - smooth((k - 0.55) / 0.45));
                         }
                         Land::Here => {
+                            pose.grip = from.grip + self.left_v * coast(k);
                             pose.size = from.size * (1.0 - 0.45 * e);
                             pose.fade = from.fade * (1.0 - e);
                         }
                         Land::Back => {
-                            // With a little snap past it for the band.
-                            let e = if style.effect == Effect::Rubber {
-                                let s = k - 1.0;
-                                1.0 + 2.7 * s * s * s + 1.7 * s * s
-                            } else {
-                                1.0 - (1.0 - k).powi(3)
-                            };
                             let home = self.origin.unwrap_or(from.grip);
-                            pose.grip = from.grip + (home - from.grip) * e;
-                            pose.size = from.size * (1.0 - 0.35 * k);
+                            pose.grip = if style.effect.has_band() {
+                                // The band pulls it home, a little past it and back; it takes a
+                                // moment to pull with all its strength.
+                                let spring = |k: f32| ((-6.0 * k).exp(), (6.0 * k).sin(), (6.0 * k).cos());
+                                let (left, sin, cos) = spring(k - 0.14 * (1.0 - (-k / 0.14).exp()));
+                                let (slower, swing, _) = spring(k);
+                                home + (from.grip - home) * left * (cos + sin) + self.left_v * slower * swing / 6.0
+                            } else {
+                                from.grip + (home - from.grip) * (1.0 - (1.0 - k).powi(3))
+                            };
+                            pose.size = from.size * (1.0 - 0.35 * e);
                             pose.fade = from.fade * (1.0 - smooth((k - 0.6) / 0.4));
                         }
                         Land::Fade => {
-                            pose.size = from.size * (1.0 - 0.2 * k);
+                            pose.grip = from.grip + self.left_v * coast(k);
+                            pose.size = from.size * (1.0 - 0.2 * e);
                             pose.fade = from.fade * (1.0 - smooth(k * 1.6));
                         }
                     }
-                    pose.turn = from.turn * (1.0 - k);
-                    pose.stretch = from.stretch * (1.0 - k);
+                    pose.turn = from.turn * (1.0 - e);
+                    pose.stretch = from.stretch * (1.0 - e);
                     pose
                 })
                 .collect(),
@@ -432,9 +542,12 @@ impl Drag {
                         // Each one where the first was a moment before.
                         return (0..n.min(5)).rev().map(|i| Pose { size: 1.0 - 0.07 * i as f32, fade: 1.0 - 0.13 * i as f32, ..Pose::at(self.back_along(i as f32 * 40.0)) }).collect();
                     }
-                    Effect::Rubber => {
+                    Effect::Rubber | Effect::Both => {
                         let v = self.ghost_v;
-                        main.stretch = v.normalized() * (v.length() / 2600.0).min(0.4);
+                        main.stretch = v.normalized() * 0.36 * (v.length() / 2600.0).tanh();
+                        // At rest on whole pixels: the name is sharp there.
+                        let rest = 1.0 - smooth(v.length() / 30.0);
+                        main.grip += (grip.round() - grip) * rest;
                     }
                     Effect::Swing => {
                         // It hangs from the pointer at its upper edge.
@@ -442,14 +555,19 @@ impl Drag {
                         main.pivot = vec2(-4.0, -17.0);
                         main.turn = self.angle;
                     }
-                    Effect::Magnet => {
-                        let close = 1.0 - ((self.anchor - self.pointer).length() / 150.0).min(1.0);
-                        main.size = 1.0 - 0.22 * self.pull.clamp(0.0, 1.0) * close;
-                    }
                     _ => {}
                 }
+                if style.effect.has_magnet() {
+                    let close = 1.0 - smooth((self.anchor - self.pointer).length() / 150.0);
+                    main.size = 1.0 - 0.22 * self.pull.clamp(0.0, 1.0) * close;
+                }
+                if style.effect != Effect::Cut {
+                    // It comes out of the file.
+                    main.size *= 0.6 + 0.4 * soft(self.clock / 0.22);
+                    main.fade = smooth(self.clock / 0.14);
+                }
                 // More than one: a small pile behind the first.
-                let mut out: Vec<Pose> = (1..n.min(3)).rev().map(|i| Pose { grip: main.grip + vec2(5.0, 5.0) * i as f32, fade: 0.75 - 0.2 * i as f32, ..main }).collect();
+                let mut out: Vec<Pose> = (1..n.min(3)).rev().map(|i| Pose { grip: main.grip + vec2(5.0, 5.0) * i as f32, fade: main.fade * (0.75 - 0.2 * i as f32), ..main }).collect();
                 out.push(main);
                 out
             }
@@ -461,12 +579,25 @@ impl Drag {
         let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("drag ghost")));
         if let Some((c, r, age)) = self.ring {
             let k = age / RING;
-            painter.circle_stroke(c, r + 3.0 + 34.0 * smooth(k), Stroke::new(4.0 * (1.0 - k) + 0.5, ACCENT.gamma_multiply(1.0 - k)));
+            // Fast at first, then slower and slower while it fades.
+            let (out, light) = (1.0 - (1.0 - k).powi(3), (1.0 - k).powi(2) * smooth(age / 0.12));
+            painter.circle_stroke(c, r + 36.0 * out, Stroke::new(3.5 * (1.0 - k) + 0.5, ACCENT.gamma_multiply(light)));
         }
         for s in &self.sparks {
             let k = s.age / s.life;
             let color = Color32::WHITE.lerp_to_gamma(ACCENT, (k * 1.6).min(1.0)).gamma_multiply(1.0 - k);
             painter.circle_filled(s.at, 0.8 + 3.2 * (1.0 - k), color);
+        }
+        let sheet = LayerId::new(Order::Tooltip, Id::new("drag sheet"));
+        if self.digits.iter().any(|d| d.age > 0.0) {
+            painter.extend(self.risen(ctx, sheet, colors));
+        }
+        // The folder that pulls, also while it lets go.
+        if style.effect.has_magnet() && self.pull > 0.02 && self.last.is_positive() {
+            let (c, s) = (self.anchor, smooth(self.pull));
+            let beat = (self.clock * 5.0).sin() * 0.5 + 0.5;
+            painter.add(glow(c, self.reach * 1.8 + 14.0, (0.35 + 0.15 * beat) * s));
+            painter.circle_stroke(c, self.reach * 1.4 + 4.0 + 3.0 * beat, Stroke::new(1.5_f32, ACCENT.gamma_multiply(0.9 * s)));
         }
         let poses = self.poses(style);
         let Some(head) = poses.last().copied() else { return };
@@ -477,28 +608,22 @@ impl Drag {
             Effect::Trail => {
                 painter.add(self.trail());
             }
-            Effect::Rubber => {
-                if head.fade > 0.05 && self.origin.is_some() {
+            Effect::Rubber | Effect::Both => {
+                if self.origin.is_some() {
                     painter.add(self.band(head.grip, head.fade));
-                    painter.circle_filled(self.ghost_home(), 3.5, ACCENT.gamma_multiply(head.fade));
+                    painter.circle_filled(self.ghost_home(), 3.5, ACCENT.gamma_multiply(1.4 * BAND * head.fade));
                 }
             }
             Effect::Comet if self.phase == Phase::Dragging => {
                 painter.add(glow(head.grip, 30.0 + (self.speed.length() * 0.012).min(26.0), 0.42));
             }
             Effect::Magnet if self.phase == Phase::Dragging && self.pull > 0.03 => {
-                let (icon, s) = (self.last, self.pull.clamp(0.0, 1.0));
-                let beat = (self.clock * 7.0).sin() * 0.5 + 0.5;
-                let r = icon.size().max_elem() * 0.5;
-                painter.add(glow(icon.center(), r * 1.8 + 14.0, (0.35 + 0.15 * beat) * s));
-                painter.circle_stroke(icon.center(), r * 1.4 + 4.0 + 3.0 * beat, Stroke::new(1.5_f32, ACCENT.gamma_multiply(0.9 * s)));
-                dotted(&painter, head.grip, icon.center(), ACCENT.gamma_multiply(s));
+                dotted(&painter, head.grip, self.anchor, ACCENT.gamma_multiply(smooth(self.pull)));
             }
             _ => {}
         }
         // The card once, taken back, then put where each picture is.
-        let sheet = LayerId::new(Order::Tooltip, Id::new("drag sheet"));
-        let from = ctx.content_rect().center();
+        let from = ctx.content_rect().center().round();
         let (front, width) = take_back_card(ctx, sheet, from, &card.files[0], card.count, None, colors);
         // The snake shows each file; a pile is empty cards as wide as the first.
         let others: Vec<Vec<ClippedShape>> = if style.effect == Effect::Snake {
@@ -532,6 +657,38 @@ impl Drag {
         }
     }
 
+    /// The zeros and ones on their way up: one of each is drawn and taken back, all are copies of it.
+    fn risen(&self, ctx: &Context, sheet: LayerId, colors: Colors) -> Vec<Shape> {
+        const SIZE: f32 = 16.0;
+        let from = ctx.content_rect().center().round();
+        let glyphs = ["0", "1"].map(|text| {
+            let first = ctx.graphics_mut(|g| g.entry(sheet).next_idx().0);
+            ctx.layer_painter(sheet).text(from, Align2::CENTER_CENTER, text, FontId::monospace(SIZE), Color32::WHITE);
+            bend(ctx, take_back(ctx, sheet, first), |p| p, 1.0)
+        });
+        let mut out = vec![];
+        for d in self.digits.iter().filter(|d| d.age > 0.0) {
+            let k = d.age / d.life;
+            let fade = smooth(d.age / 0.14) * (1.0 - soft((k - 0.3) / 0.7));
+            let color = ACCENT.lerp_to_gamma(colors.text, d.pale).gamma_multiply(fade);
+            let size = d.size / SIZE * (0.5 + 0.5 * soft(d.age / 0.25));
+            // They sway a little, each in its own time.
+            let at = d.at + vec2(4.0 * k * (d.age * 4.0 + d.pale * 40.0).sin(), 0.0);
+            // With a shadow, for the yellow of the folder.
+            for (by, color) in [(1.0, Color32::from_black_alpha(130).gamma_multiply(fade)), (0.0, color)] {
+                for shape in &glyphs[d.one as usize] {
+                    let Shape::Mesh(mesh) = shape else { continue };
+                    let mut mesh = Mesh::clone(mesh);
+                    for v in &mut mesh.vertices {
+                        (v.pos, v.color) = (at + vec2(by, by) + (v.pos - from) * size, v.color * color);
+                    }
+                    out.push(Shape::mesh(mesh));
+                }
+            }
+        }
+        out
+    }
+
     fn ghost_home(&self) -> Pos2 {
         self.origin.unwrap_or(self.pointer)
     }
@@ -561,14 +718,16 @@ impl Drag {
             })
             .collect();
         let mut mesh = Mesh::default();
-        strip(&mut mesh, &points, |t| ((3.6 - 1.6 * t) * thin, ACCENT.gamma_multiply(0.85 * fade)));
+        strip(&mut mesh, &points, |t| ((3.6 - 1.6 * t) * thin, ACCENT.gamma_multiply(BAND * fade)));
         Shape::mesh(mesh)
     }
 }
 
 /// A band through `points`, as wide and coloured as `look` says for each (it gets the point's
-/// number between 0 and 1).
+/// number between 0 and 1), with soft edges.
 fn strip(mesh: &mut Mesh, points: &[(Pos2, f32)], look: impl Fn(f32) -> (f32, Color32)) {
+    /// Half as wide as the edge that fades.
+    const EDGE: f32 = 0.5;
     if points.len() < 2 {
         return;
     }
@@ -578,13 +737,16 @@ fn strip(mesh: &mut Mesh, points: &[(Pos2, f32)], look: impl Fn(f32) -> (f32, Co
         let along = (b - a).normalized();
         let across = vec2(-along.y, along.x);
         let (width, color) = look(*k);
-        mesh.colored_vertex(*p + across * width / 2.0, color);
-        mesh.colored_vertex(*p - across * width / 2.0, color);
+        for (out, color) in [(width / 2.0 + EDGE, Color32::TRANSPARENT), ((width / 2.0 - EDGE).max(0.0), color), ((EDGE - width / 2.0).min(0.0), color), (-width / 2.0 - EDGE, Color32::TRANSPARENT)] {
+            mesh.colored_vertex(*p + across * out, color);
+        }
     }
     for i in 0..points.len() as u32 - 1 {
-        let v = first + 2 * i;
-        mesh.add_triangle(v, v + 1, v + 2);
-        mesh.add_triangle(v + 1, v + 2, v + 3);
+        for side in 0..3 {
+            let v = first + 4 * i + side;
+            mesh.add_triangle(v, v + 1, v + 4);
+            mesh.add_triangle(v + 1, v + 4, v + 5);
+        }
     }
 }
 
@@ -640,16 +802,6 @@ fn put(ctx: &Context, base: &[ClippedShape], from: Pos2, pose: &Pose, out: &mut 
     if pose.fade <= 0.01 || pose.size <= 0.01 {
         return;
     }
-    if pose.turn.abs() < 1e-3 && pose.stretch.length() < 1e-3 {
-        let by = TSTransform::new(pose.grip.to_vec2() - from.to_vec2() * pose.size, pose.size);
-        for s in base {
-            let mut shape = s.shape.clone();
-            shape.transform(by);
-            fade_shape(&mut shape, pose.fade);
-            out.push(shape);
-        }
-        return;
-    }
     let (sin, cos) = pose.turn.sin_cos();
     let (dir, amount) = (pose.stretch.normalized(), pose.stretch.length());
     let (pivot_from, pivot) = (from + pose.pivot, pose.grip + pose.pivot * pose.size);
@@ -677,40 +829,146 @@ mod tests {
     /// The magnet pulls towards the folder and lets go again; landing ends with a ring.
     #[test]
     fn magnet_pulls_and_lands() {
+        const MAGNET: Style = Style { effect: Effect::Magnet, secs: 0.43, pace: 1.0, digits: false };
         let mut d = Drag::default();
         d.start(3, Some(pos2(10.0, 10.0)), pos2(150.0, 100.0));
         for _ in 0..60 {
-            d.step(1.0 / 60.0, Some(pos2(150.0, 100.0)), Some(icon()), DRAGGING);
+            d.step(1.0 / 60.0, Some(pos2(150.0, 100.0)), Some(icon()), MAGNET);
         }
-        let held = d.grip(DRAGGING);
+        let held = d.grip(MAGNET);
         assert!(held.x < 115.0 && held.x > 100.0, "pulled to the icon: {held:?}");
         for _ in 0..60 {
-            d.step(1.0 / 60.0, Some(pos2(150.0, 100.0)), None, DRAGGING);
+            d.step(1.0 / 60.0, Some(pos2(150.0, 100.0)), None, MAGNET);
         }
-        assert!((d.grip(DRAGGING).x - 150.0).abs() < 1.0, "let go: {:?}", d.grip(DRAGGING));
-        d.step(1.0 / 60.0, Some(pos2(150.0, 100.0)), Some(icon()), DRAGGING);
-        d.land(Land::Into(icon()), DRAGGING);
+        assert!((d.grip(MAGNET).x - 150.0).abs() < 1.0, "let go: {:?}", d.grip(MAGNET));
+        d.step(1.0 / 60.0, Some(pos2(150.0, 100.0)), Some(icon()), MAGNET);
+        d.land(Land::Into(icon()), MAGNET);
         let mut frames = 0;
         while d.dragging() || matches!(d.phase, Phase::Landing { .. }) {
-            d.step(1.0 / 60.0, None, None, DRAGGING);
+            d.step(1.0 / 60.0, None, None, MAGNET);
             frames += 1;
         }
-        assert!((24..=28).contains(&frames), "430 ms: {frames} frames");
+        assert!((25..=27).contains(&frames), "430 ms: {frames} frames");
         assert!(d.ring.is_some_and(|r| r.0 == icon().center()));
         while d.moving() {
-            d.step(1.0 / 60.0, None, None, DRAGGING);
+            d.step(1.0 / 60.0, None, None, MAGNET);
         }
     }
 
-    /// No folder yet: the card is at the pointer.
+    /// The band lets the card come after the pointer, past it and to it; refused, it snaps past its
+    /// place and lands there.
+    #[test]
+    fn band_springs_and_snaps_back() {
+        let home = pos2(10.0, 100.0);
+        let mut d = Drag::default();
+        d.start(1, Some(home), home);
+        let to = pos2(300.0, 100.0);
+        let mut seen = vec![];
+        for _ in 0..120 {
+            d.step(1.0 / 60.0, Some(to), None, DRAGGING);
+            seen.push(d.grip(DRAGGING).x);
+        }
+        assert!(seen[0] < 60.0 && seen.iter().any(|x| *x > 303.0) && (seen[119] - 300.0).abs() < 1.0, "{seen:?}");
+        d.land(Land::Back, DRAGGING);
+        let (mut frames, mut least) = (0, f32::MAX);
+        while let Phase::Landing { .. } = d.phase {
+            least = d.poses(DRAGGING).last().map_or(least, |p| least.min(p.grip.x));
+            d.step(1.0 / 60.0, None, None, DRAGGING);
+            frames += 1;
+        }
+        assert!((25..=27).contains(&frames) && least < home.x - 3.0, "430 ms: {frames} frames, {least}");
+    }
+
+    /// Let go while it flies: no jump and no jolt, whatever happens to it, at 60 and 120 pictures a
+    /// second, which also show the same way.
+    #[test]
+    fn nothing_jolts() {
+        let way = |s: f32| pos2(100.0 + 500.0 * smooth(s / 0.5), 300.0 - 200.0 * smooth(s / 0.5));
+        let folder = Rect::from_center_size(pos2(640.0, 90.0), vec2(60.0, 60.0));
+        for to in [Land::Into(folder), Land::Here, Land::Back] {
+            let mut ends = vec![];
+            for rate in [60usize, 120] {
+                let dt = 1.0 / rate as f32;
+                let mut d = Drag::default();
+                d.start(2, Some(way(0.0)), way(0.0));
+                let (mut places, mut at_half) = (vec![], Pos2::ZERO);
+                for i in 1..=rate {
+                    let s = i as f32 * dt;
+                    // Let go at 0.4 s, in the middle of the way, the folder under the pointer since 0.3 s.
+                    let over = (s > 0.3 && matches!(to, Land::Into(_))).then_some(folder);
+                    if s <= 0.4 + 1e-4 {
+                        d.step(dt, Some(way(s)), over, DRAGGING);
+                        if s >= 0.4 - 1e-4 {
+                            d.land(to, DRAGGING);
+                        }
+                    } else {
+                        d.step(dt, None, None, DRAGGING);
+                    }
+                    let Some(p) = d.poses(DRAGGING).last().copied() else { break };
+                    places.push(p.grip);
+                    if i == rate / 2 {
+                        at_half = p.grip;
+                    }
+                }
+                // How much its speed changes from one picture to the next.
+                let speed: Vec<Vec2> = places.windows(2).map(|p| (p[1] - p[0]) / dt).collect();
+                let jolt = speed.windows(2).map(|v| (v[1] - v[0]).length() / dt).fold(0.0, f32::max);
+                // The band snaps.
+                let most = if to == Land::Back { 65_000.0 } else { 25_000.0 };
+                assert!(jolt < most, "{to:?} at {rate}: {jolt}");
+                ends.push(at_half);
+            }
+            assert!((ends[0] - ends[1]).length() < 6.0, "{to:?}: {ends:?}");
+        }
+    }
+
+    /// Both: the band's card is drawn to the folder, and stays with the pointer without one.
+    #[test]
+    fn band_and_magnet() {
+        let mut d = Drag::default();
+        let hold = pos2(150.0, 100.0);
+        d.start(1, Some(pos2(10.0, 10.0)), hold);
+        for (over, near) in [(Some(icon()), icon().center() + vec2(10.0, 0.0)), (None, hold)] {
+            for _ in 0..90 {
+                d.step(1.0 / 60.0, Some(hold), over, DRAGGING);
+            }
+            assert!((d.grip(DRAGGING) - near).length() < 2.0, "{over:?}: {:?}", d.grip(DRAGGING));
+        }
+        assert!(d.pull < 0.02);
+    }
+
+    /// Zeros and ones rise from the folder and are gone after a moment; only when files go into one.
+    #[test]
+    fn digits_rise_and_fade() {
+        for (to, some) in [(Land::Into(icon()), true), (Land::Here, false), (Land::Back, false)] {
+            let mut d = Drag::default();
+            d.start(3, Some(pos2(10.0, 10.0)), pos2(100.0, 100.0));
+            d.step(1.0 / 60.0, Some(pos2(100.0, 100.0)), Some(icon()), DRAGGING);
+            d.land(to, DRAGGING);
+            let (mut most, mut highest, mut frames, mut kinds) = (0, f32::MAX, 0, [false; 2]);
+            while d.moving() {
+                d.step(1.0 / 60.0, None, None, DRAGGING);
+                most = most.max(d.digits.len());
+                for x in &d.digits {
+                    highest = highest.min(x.at.y);
+                    kinds[x.one as usize] = true;
+                }
+                frames += 1;
+                assert!(frames < 140, "still moving");
+            }
+            assert_eq!((most > 12, highest < 70.0, kinds), (some, some, [some; 2]), "{to:?}");
+        }
+    }
+
+    /// No folder yet: the card is at the pointer (files from Finder: after a moment).
     #[test]
     fn no_folder_no_pull() {
         let mut d = Drag::default();
         d.start(2, None, pos2(50.0, 50.0));
-        for _ in 0..10 {
+        for _ in 0..90 {
             d.step(1.0 / 60.0, Some(pos2(60.0, 70.0)), None, DRAGGING);
         }
-        assert_eq!(d.poses(DRAGGING).last().map(|p| p.grip), Some(pos2(60.0, 70.0)));
+        assert!(d.poses(DRAGGING).last().is_some_and(|p| (p.grip - pos2(60.0, 70.0)).length() < 0.5));
     }
 
     /// Refused without a home in this window: it fades where it is.

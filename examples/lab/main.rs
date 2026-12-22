@@ -312,7 +312,8 @@ impl eframe::App for Lab {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let f = self.frames;
-                    if f.count > 1 {
+                    // Not over the names of the experiments.
+                    if f.count > 1 && ui.available_width() > 440.0 {
                         let n = f.count as f32;
                         let text = format!("letzte Bewegung: {:.0} Bilder/s, Rechenzeit im Schnitt {:.1} ms, höchstens {:.1} ms", n / f.time, f.work / n * 1000.0, f.longest * 1000.0);
                         ui.label(RichText::new(text).small().color(Color32::GRAY));

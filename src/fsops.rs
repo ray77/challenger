@@ -631,6 +631,17 @@ pub fn put_back(orig: &Path, trashed: &Path) -> io::Result<()> {
     move_path(trashed, orig)
 }
 
+/// Folders that stay where they are when someone drags them by mistake: the home folder, what macOS
+/// puts into it and what lies right under "/" (drives too). They are only ever copied.
+pub fn stays(path: &Path) -> bool {
+    const HOME: [&str; 9] = ["Applications", "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public"];
+    let Some(parent) = path.parent() else { return true };
+    if ["/", "/Users", "/Volumes"].iter().any(|p| parent == Path::new(p)) {
+        return true;
+    }
+    dirs::home_dir().is_some_and(|h| path == h || parent == h && path.file_name().is_some_and(|n| HOME.iter().any(|x| n == *x)))
+}
+
 pub fn trash_dir() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     Some(home.join(".Trash"))
@@ -1104,5 +1115,22 @@ mod move_tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
         assert!(locked.join("App.app").exists());
+    }
+}
+
+#[cfg(test)]
+mod stays_tests {
+    use super::*;
+
+    /// Home, what macOS puts there and what lies right under "/" are only copied when dragged.
+    #[test]
+    fn some_folders_stay() {
+        let home = dirs::home_dir().unwrap();
+        for p in [Path::new("/"), Path::new("/Applications"), Path::new("/Volumes/Stick"), &home, &home.join("Documents"), &home.join("Library")] {
+            assert!(stays(p), "{p:?}");
+        }
+        for p in [home.join("Projekt"), home.join("Documents/Library"), "/Volumes/Stick/Fotos".into(), "/private/tmp/Desktop".into()] {
+            assert!(!stays(&p), "{p:?}");
+        }
     }
 }

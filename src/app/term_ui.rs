@@ -75,6 +75,9 @@ impl ChallengerApp {
             return;
         };
         let (ended, busy, at) = (term.ended(), term.busy(), term.folder());
+        if self.dnd_hover && !ended {
+            self.drop_zones.push((ui.max_rect().intersect(ui.clip_rect()), Rect::NOTHING, DropDest::Terminal));
+        }
         let there = at.as_ref().zip(folder.as_ref()).is_some_and(|(a, f)| same(a, f));
         let mut apply = None;
         // Waits while a program runs.
@@ -142,6 +145,13 @@ impl ChallengerApp {
         // Where a command was typed: the prompt itself is only ">".
         if let Some(at) = &term.over {
             resp.on_hover_text_at_pointer(fsops::shown_path(at));
+        }
+    }
+
+    /// Files were dropped on it.
+    pub(super) fn terminal_takes(&mut self, paths: &[PathBuf]) {
+        if let Some(t) = &mut self.terminal.term {
+            t.type_paths(paths);
         }
     }
 

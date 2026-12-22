@@ -25,10 +25,14 @@ written, after a backup of the disk:
 | Change the view and every file flies to its new place | The NTFS disk of an old PC opens with a double-click, thanks to [fstool](https://github.com/KarpelesLab/fstool); a photo is taken out of it |
 |---|---|
 | ![Files flying from the details list to extra large icons, tiles and back](docs/effect-views.gif) | ![An NTFS image opened like a drive, a photo downloaded from it](docs/effect-image.gif) |
-| **Dragged files become a card that the folder below pulls in** | **Copying, packing and uploading in one window that folds to small bars** |
+| **Dragged files hang on a rubber band, the folder pulls them in like a magnet** | **Copying, packing and uploading in one window that folds to small bars** |
 | ![Files dragged onto folders](docs/effect-drag.gif) | ![Progress window with several jobs, folded and unfolded](docs/effect-progress.gif) |
 | **Over the files of an Amiga floppy image the pointer turns into the Amiga's own** *(slowed down here)* | **Over those of a Commodore image into a glowing crosshair** |
 | ![The pointer turning into the Amiga's red arrow and back](docs/effect-amiga.gif) | ![The pointer turning into a crosshair and back](docs/effect-c64.gif) |
+
+And in slow motion: the band stretches, the folder pulls, the files go in as zeros and ones; let go in the wrong place they snap back:
+
+![Three photos dragged onto a folder on a rubber band, a file snapping back, in slow motion](docs/effect-rubber.gif)
 
 With macOS's "Reduce motion" Challenger does without the motion, with "Reduce transparency" without the glass.
 
@@ -57,7 +61,7 @@ don't need this again.
   the files that were in sight stay in sight
 - Sortable, movable and resizable columns (Name, Status, Size, Date modified, Type, Date created)
 - "This Computer" (Dieser Rechner) with drives and free-space bars (blue, red when less than 10 % free), eject, live drive updates
-- Preview pane for pictures, text (also `.nfo` with its character graphics) and source files; details pane with file information and,
+- Preview pane for pictures (animated GIF, PNG and WebP play), text (also `.nfo` with its character graphics) and source files; details pane with file information and,
   for pictures, a preview, dimensions, colour profile and camera data (EXIF: date taken, camera, lens,
   exposure, focal length, location with a link to Maps, all metadata)
 - Terminal pane with your own shell: "Go to This Folder" takes it to the open folder, "Follow" keeps it there while you browse.
@@ -74,8 +78,10 @@ don't need this again.
 - Copied files go on the system clipboard: paste them in Finder or on the Desktop, and paste files copied in Finder here
 - Drag & drop like Finder: drag items to Finder, the Desktop, other apps or the Trash in the Dock; drop on a folder in the
   list, the navigation pane or the open folder (same volume = move, other volume = copy, ⌥ copies, ⌘ moves), also files
-  dragged in from Finder. What lands on the desktop is copied by Challenger, with its own progress window and ⌘-Z (needs
-  Accessibility, otherwise Finder copies). Holding the button to rename gives way as soon as the mouse moves
+  dragged in from Finder. Folders of the navigation pane can be dragged too (shortcuts and folders like Documents are only
+  copied). Dropped on the preview a file is shown there, dropped on the terminal its path is typed. What lands on the
+  desktop is copied by Challenger, with its own progress window and ⌘-Z (needs Accessibility, otherwise Finder copies).
+  Holding the button to rename gives way as soon as the mouse moves
 - Select with Shift-click or Shift-↑/↓ (also Home / End), ⌘-click to add single items
 - Move to / Copy to a folder of choice; select all, select none, invert selection; copy path
 - Batch rename like Finder (add text, replace text, format with index / counter / date), undo with ⌘-Z

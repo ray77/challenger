@@ -1,6 +1,6 @@
 //! Pictures in the preview and details panes: the picture itself, and in the
 //! details pane its size, colour and EXIF data. Decoding runs on a background
-//! thread (`imageinfo::load`, macOS ImageIO); one picture at a time.
+//! thread (`imageinfo::load`, macOS ImageIO); one picture at a time. Animated ones play (`Player`).
 //! Thumbnails for the large icon views (`Thumbs`): only visible pictures,
 //! decoded by a few background threads, kept in a small cache.
 
@@ -25,12 +25,69 @@ pub(super) struct Pictures {
     busy: Option<Key>,
     tx: Sender<Loaded>,
     rx: Receiver<Loaded>,
+    player: Option<Player>,
+}
+
+/// Long side of the pictures of an animation: there are many of them.
+const MOVING_PX: usize = 1200;
+
+/// An animated picture being shown: a thread decodes a few pictures ahead and waits then.
+struct Player {
+    key: Key,
+    frames: Receiver<(egui::ColorImage, f64)>,
+    /// When the next one is to be seen, in egui's time.
+    due: f64,
+    /// The pass it was last seen in.
+    pass: u64,
+}
+
+impl Player {
+    fn new(key: Key) -> Player {
+        let (tx, frames) = std::sync::mpsc::sync_channel(3);
+        let path = key.0.clone();
+        let _ = std::thread::Builder::new().name("animation".into()).spawn(move || {
+            imageinfo::play(&path, MOVING_PX, |pv, secs| tx.send((egui::ColorImage::from_rgba_premultiplied([pv.w, pv.h], &pv.rgba), secs)).is_ok());
+        });
+        Player { key, frames, due: 0.0, pass: 0 }
+    }
+
+    fn step(&mut self, ctx: &egui::Context, tex: &egui::TextureHandle) {
+        let now = ctx.input(|i| i.time);
+        self.pass = ctx.cumulative_pass_nr();
+        if now >= self.due {
+            match self.frames.try_recv() {
+                Ok((img, secs)) => {
+                    tex.clone().set(img, picture_look());
+                    // After a pause it goes on from here, it does not hurry.
+                    self.due = if now - self.due > 0.2 { now } else { self.due } + secs;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.due = now + 0.01,
+                // It cannot be played.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.due = f64::MAX,
+            }
+        }
+        if self.due < f64::MAX {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((self.due - now).max(0.0)));
+        }
+    }
+}
+
+/// Mipmaps: the picture is often shown smaller than decoded.
+fn picture_look() -> egui::TextureOptions {
+    egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR }
+}
+
+impl Pictures {
+    /// At the end of a frame: what is no longer to be seen does not play on.
+    pub(super) fn rest(&mut self, ctx: &egui::Context) {
+        self.player.take_if(|p| p.pass < ctx.cumulative_pass_nr());
+    }
 }
 
 impl Default for Pictures {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Pictures { shown: None, busy: None, tx, rx }
+        Pictures { shown: None, busy: None, tx, rx, player: None }
     }
 }
 
@@ -39,6 +96,8 @@ pub(super) struct Pic {
     pub tex: Option<egui::TextureHandle>,
     pub info: Option<Arc<ImageInfo>>,
     pub alpha: bool,
+    /// Animated.
+    moves: bool,
     /// macOS could not read it as a picture.
     pub failed: bool,
 }
@@ -69,10 +128,8 @@ impl ChallengerApp {
             match res {
                 Some((pv, info)) => {
                     let img = egui::ColorImage::from_rgba_premultiplied([pv.w, pv.h], &pv.rgba);
-                    // Mipmaps: the picture is often shown smaller than decoded.
-                    let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
-                    pic.tex = Some(ctx.load_texture("picture-preview", img, opts));
-                    pic.alpha = pv.alpha;
+                    pic.tex = Some(ctx.load_texture("picture-preview", img, picture_look()));
+                    (pic.alpha, pic.moves) = (pv.alpha, pv.moves);
                     pic.info = Some(Arc::new(info));
                 }
                 None => pic.failed = true,
@@ -83,6 +140,10 @@ impl ChallengerApp {
             pics.shown = Some((key.clone(), Pic::default()));
         }
         let pic = pics.shown.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
+        if let Some(tex) = pic.tex.as_ref().filter(|_| pic.moves && !crate::mac::reduce_motion()) {
+            pics.player.take_if(|p| p.key != key);
+            pics.player.get_or_insert_with(|| Player::new(key.clone())).step(ctx, tex);
+        }
         if pic.tex.is_none() && !pic.failed && pics.busy.is_none() {
             pics.busy = Some(key.clone());
             let (tx, ctx2, window) = (pics.tx.clone(), ctx.clone(), ctx.viewport_id());

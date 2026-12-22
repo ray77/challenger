@@ -3,7 +3,7 @@ description = "Challenger – a file manager in the style of the classic Windows
 authors = ["Synthetic Development"]
 license = "MIT"
 name = "challenger"
-version = "0.8.9"
+version = "0.8.10"
 edition = "2021"
 build = "build.rs"
 

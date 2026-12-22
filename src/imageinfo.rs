@@ -33,6 +33,7 @@ struct CGRect {
 
 #[link(name = "ImageIO", kind = "framework")]
 extern "C" {
+    fn CGImageSourceCreateWithData(data: core_foundation::data::CFDataRef, options: CFDictionaryRef) -> CGImageSourceRef;
     fn CGImageSourceCreateWithURL(url: CFURLRef, options: CFDictionaryRef) -> CGImageSourceRef;
     fn CGImageSourceGetCount(src: CGImageSourceRef) -> usize;
     fn CGImageSourceCopyPropertiesAtIndex(src: CGImageSourceRef, index: usize, options: CFDictionaryRef) -> CFDictionaryRef;
@@ -135,6 +136,8 @@ pub struct Preview {
     pub h: usize,
     pub rgba: Vec<u8>,
     pub alpha: bool,
+    /// It has more pictures to be shown one after the other (`play`).
+    pub moves: bool,
 }
 
 /// Preview no larger than `max_px` on its long side plus the picture's details.
@@ -176,14 +179,88 @@ fn open(path: &Path, max_px: usize, details: bool) -> Option<(Preview, Option<Im
         } else {
             None
         };
-        let opts = CFDictionary::from_CFType_pairs(&[
+        let img = CGImageSourceCreateThumbnailAtIndex(src, 0, scaled(max_px).as_concrete_TypeRef());
+        drop(src_cf);
+        let (w, h, rgba) = bitmap(img)?;
+        let alpha = match &props {
+            Some(p) => p.get("HasAlpha").and_then(Val::num).unwrap_or(0.0) != 0.0,
+            None => see_through(&rgba),
+        };
+        let moves = frames > 1 && props.as_ref().is_some_and(|p| delay(p).is_some());
+        Some((Preview { w, h, rgba, alpha, moves }, props.map(|p| describe(&p, frames))))
+    }
+}
+
+/// Larger animations stay still: they are kept in memory while they play.
+const MOST_BYTES: u64 = 200 << 20;
+
+/// Plays an animated picture (GIF, APNG, WebP …) over and over: `each` gets every picture, complete
+/// and no larger than `max_px`, with the seconds it stays, until it says false. The file is read
+/// at once, so it can be changed and its drive ejected meanwhile.
+pub fn play(path: &Path, max_px: usize, mut each: impl FnMut(Preview, f64) -> bool) {
+    if std::fs::metadata(path).map_or(true, |m| m.len() > MOST_BYTES) {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else { return };
+    let data = core_foundation::data::CFData::from_arc(std::sync::Arc::new(bytes));
+    // SAFETY: as in `open`.
+    unsafe {
+        let src = CGImageSourceCreateWithData(data.as_concrete_TypeRef(), std::ptr::null());
+        if src.is_null() {
+            return;
+        }
+        let _src = CFType::wrap_under_create_rule(src as CFTypeRef);
+        let (count, opts) = (CGImageSourceGetCount(src), scaled(max_px));
+        let picture = |n| {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, n, std::ptr::null());
+            let secs = if props.is_null() { None } else { delay(&to_val(&CFType::wrap_under_create_rule(props as CFTypeRef))) };
+            let (w, h, rgba) = bitmap(CGImageSourceCreateThumbnailAtIndex(src, n, opts.as_concrete_TypeRef()))?;
+            let alpha = see_through(&rgba);
+            Some((Preview { w, h, rgba, alpha, moves: true }, secs.unwrap_or(0.1)))
+        };
+        let mut shown = true;
+        while count > 1 && shown {
+            shown = false;
+            for n in 0..count {
+                // (A damaged one is left out; none at all ends it.)
+                let Some((pv, secs)) = objc2::rc::autoreleasepool(|_| picture(n)) else { continue };
+                shown = true;
+                if !each(pv, secs) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Seconds a picture of an animation stays; nothing for pages, bursts and other files with several.
+fn delay(p: &Val) -> Option<f64> {
+    let kind = ["{GIF}", "{PNG}", "{WebP}", "{HEICS}"].iter().find_map(|k| p.get(k).filter(|v| v.get("DelayTime").is_some()))?;
+    let secs = kind.get("UnclampedDelayTime").and_then(Val::num).filter(|s| *s > 0.0).or(kind.get("DelayTime")?.num())?;
+    // "As fast as you can" was meant for old computers: like browsers.
+    Some(if secs < 0.011 { 0.1 } else { secs })
+}
+
+fn see_through(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).any(|px| px[3] < 255)
+}
+
+/// How ImageIO shall decode: upright, no larger than `max_px`.
+fn scaled(max_px: usize) -> CFDictionary<CFType, CFType> {
+    // SAFETY: constant strings of ImageIO.
+    unsafe {
+        CFDictionary::from_CFType_pairs(&[
             (CFString::wrap_under_get_rule(kCGImageSourceCreateThumbnailFromImageAlways).as_CFType(), CFBoolean::true_value().as_CFType()),
             (CFString::wrap_under_get_rule(kCGImageSourceCreateThumbnailWithTransform).as_CFType(), CFBoolean::true_value().as_CFType()),
             (CFString::wrap_under_get_rule(kCGImageSourceThumbnailMaxPixelSize).as_CFType(), CFNumber::from(max_px as i64).as_CFType()),
             (CFString::wrap_under_get_rule(kCGImageSourceShouldCache).as_CFType(), CFBoolean::false_value().as_CFType()),
-        ]);
-        let img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts.as_concrete_TypeRef());
-        drop(src_cf);
+        ])
+    }
+}
+
+/// The pixels of `img`, which is released: size, premultiplied sRGB RGBA.
+unsafe fn bitmap(img: CGImageRef) -> Option<(usize, usize, Vec<u8>)> {
+    unsafe {
         if img.is_null() {
             return None;
         }
@@ -201,14 +278,7 @@ fn open(path: &Path, max_px: usize, details: bool) -> Option<(Preview, Option<Im
         }
         CGColorSpaceRelease(cs);
         CGImageRelease(img);
-        if ctx.is_null() {
-            return None;
-        }
-        let alpha = match &props {
-            Some(p) => p.get("HasAlpha").and_then(Val::num).unwrap_or(0.0) != 0.0,
-            None => rgba.chunks_exact(4).any(|px| px[3] < 255),
-        };
-        Some((Preview { w, h, rgba, alpha }, props.map(|p| describe(&p, frames))))
+        (!ctx.is_null()).then_some((w, h, rgba))
     }
 }
 
@@ -448,6 +518,70 @@ mod tests {
 
     fn map(pairs: &[(&str, Val)]) -> Val {
         Val::Map(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    }
+
+    /// Two pictures of 2 × 2 dots, the second one changes a single dot.
+    fn moving_gif() -> Vec<u8> {
+        let mut gif = b"GIF89a\x02\0\x02\0\x91\0\0".to_vec();
+        gif.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        gif.extend(b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\0\0\0");
+        // Codes of three bits, the dictionary emptied (4) after every two dots, 5 at the end.
+        let mut picture = |hundredths: u8, [x, y, w, h]: [u8; 4], codes: &[u32]| {
+            gif.extend([0x21, 0xF9, 4, 4, hundredths, 0, 0, 0, 0x2C, x, 0, y, 0, w, 0, h, 0, 0, 2]);
+            let bits = codes.iter().rev().fold(0u32, |n, c| n << 3 | c);
+            let bytes = &bits.to_le_bytes()[..(codes.len() * 3).div_ceil(8)];
+            gif.push(bytes.len() as u8);
+            gif.extend(bytes);
+            gif.push(0);
+        };
+        picture(20, [0, 0, 2, 2], &[4, 0, 1, 4, 2, 3, 5]);
+        picture(0, [1, 1, 1, 1], &[4, 0, 5]);
+        gif.push(0x3B);
+        gif
+    }
+
+    /// Every picture complete, in the file's time, and again from the start; a still one does not play.
+    #[test]
+    fn plays_a_gif() {
+        let path = std::env::temp_dir().join(format!("challenger-moves-{}.gif", std::process::id()));
+        std::fs::write(&path, moving_gif()).unwrap();
+        assert!(load(&path, 100).unwrap().0.moves && !thumbnail(&path, 100).unwrap().moves);
+        let mut seen = vec![];
+        play(&path, 100, |pv, secs| {
+            assert_eq!((pv.w, pv.h, pv.alpha), (2, 2, false));
+            // Red, green, blue or white, whatever the colour profile makes of them.
+            let dots: String = pv.rgba.chunks_exact(4).map(|p| match (p[0] > 128, p[1] > 128, p[2] > 128) {
+                (true, true, true) => 'w',
+                (true, ..) => 'r',
+                (_, true, _) => 'g',
+                _ => 'b',
+            }).collect();
+            seen.push((dots, (secs * 100.0).round() as i32));
+            seen.len() < 5
+        });
+        let (first, second) = (("rgbw".to_string(), 20), ("rgbr".to_string(), 10));
+        assert_eq!(seen, [first.clone(), second.clone(), first.clone(), second, first]);
+
+        let logo = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/logo.png");
+        assert!(!load(Path::new(logo), 100).unwrap().0.moves);
+        play(Path::new(logo), 100, |_, _| panic!("plays"));
+        std::fs::write(&path, &moving_gif()[..40]).unwrap();
+        play(&path, 100, |_, _| false);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `CHALLENGER_TEST_GIF=<file> cargo test --release -- --ignored gif_speed --nocapture`
+    #[test]
+    #[ignore]
+    fn gif_speed() {
+        let Ok(path) = std::env::var("CHALLENGER_TEST_GIF") else { return };
+        let (start, mut n, mut secs, mut slowest, mut last) = (std::time::Instant::now(), 0, 0.0, 0.0f64, std::time::Instant::now());
+        play(Path::new(&path), 1200, |_, s| {
+            (n, secs, slowest) = (n + 1, secs + s, slowest.max(last.elapsed().as_secs_f64()));
+            last = std::time::Instant::now();
+            start.elapsed().as_secs_f64() < 5.0
+        });
+        println!("{n} pictures for {secs:.1} s took {:.1} s, the slowest {:.0} ms", start.elapsed().as_secs_f64(), slowest * 1000.0);
     }
 
     #[test]

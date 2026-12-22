@@ -129,6 +129,8 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
 - `src/app/picture.rs` – picture in the preview / details pane (background thread, one at a time) and `Thumbs`:
   thumbnails in the picture area of the file icon for large / extra large icons (only visible items are queued,
   3 worker threads, LRU texture cache). Files only in iCloud are never read (would download them).
+  Animated ones (GIF, APNG, WebP) play in both panes (`Player`): a thread decodes a few pictures ahead (`imageinfo::play`, the file
+  read into memory, up to 200 MB) and ends when the picture is no longer drawn (`Pictures::rest`); still with "Reduce motion".
 - `src/app/windows.rs` – all windows live in one process and under one Dock icon: each is a `ChallengerApp`; the first
   (`win` 0) is egui's root viewport and only ever hidden, the others are deferred viewports shown from the root's pass
   (`Windows::update`). `new_window` / the Dock menu ask for one (`mac::request_window`), `open_next` opens it. Threads must
@@ -295,10 +297,15 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   hidden extensions). Used for names in details, list, small icons, tiles, content, Quick access and the navigation pane.
 - `src/app/drag.rs` – files dragged over a window (ours or from Finder): a card with the first name and the count follows
   the pointer instead of macOS's picture (`ChallengerApp::drag_effect`, after `handle_drop`, which says what is under the
-  pointer); outside the window macOS draws the drag. `DRAGGING` = `Effect::Magnet`, 430 ms: the folder the files would
-  land in (only the real drop target, never one close by) pulls the card to its icon and glows; dropped, the card flies
-  into the icon (content views, Quick access, the folder tree, the Trash, "Dieser Rechner"), into the open folder it
-  fades where it is, refused it flies back to where our drag started. Dragged items are dimmed while away (`drag_set`).
+  pointer); outside the window macOS draws the drag. `DRAGGING` = `Effect::Both`, 430 ms: a see-through rubber
+  band ties the card to where the files are (files from Finder have none here: no band), the card springs after the pointer, the folder under it pulls (magnet); dropped, it flies
+  into the icon of the folder, from which zeros and ones rise and fade (`Style::digits`) (content views, Quick access, the folder tree, the Trash, "Dieser Rechner"), into the open folder it
+  fades where it is, refused it snaps back to where our drag started. Dragged items are dimmed while away (`drag_set`, `dim_dragged`).
+  No jumps anywhere (test `nothing_jolts`): springs in fixed small steps, a landing goes on at the card's speed, the card and the digits are drawn as
+  meshes (egui puts text on whole pixels, which trembles in slow motion), the frame around the target glides (`drag_marks`).
+  Folders of the navigation pane can be dragged too (`nav_drag`; not drives): shortcuts, and folders macOS needs where they are (`fsops::stays`), are only copied
+  (`mac::only_copied`, also in another window). On the right the preview / details pane takes files into the open folder and shows them (`DropDest::Pane`), the
+  terminal gets their paths typed (`DropDest::Terminal`). Tabs inside a folder that was moved go along (`follow`).
   None of it with "Reduce motion". The right mouse button calls our drag off (`mac::watch_drag`, polled in `moved`,
   `draggingUpdated:` and the source window's frames): AppKit cannot end a drag before the button is let go, so
   `cancel_drag` empties the drag pasteboard (nothing anywhere can take it), refuses every operation and empties its
@@ -336,7 +343,7 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   (`trait Experiment`); `look.rs`: Challenger's colours and ribbon buttons; `window.rs`: made-up Challenger window with all
   panes and views, same sizes as in `src/app.rs`; `panes.rs` / `views.rs` / `names.rs` (long names running out
   at the end of their column, `LAB_COMPARE=0` = in the list) / `ribbon.rs` / `dragging.rs` (dragging files with the real mouse onto
-  the made-up folders, or a demo: `LAB_COUNT=1..5` files, `LAB_AT` holds the demo, played frame by frame up to there) /
+  the made-up folders, or a demo: `LAB_COUNT=1..5` files, `LAB_AT` holds the demo, played frame by frame up to there; `LAB_VIEW=0` = extra large icons, `LAB_SLOW=1`, `LAB_ENDLESS=1`) /
   `tree.rs` (branches of the navigation pane opening and closing), `popups.rs` (windows opening: copy window, shortcuts, question, settings, made up in `dialogs.rs`;
   `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. `tree.rs` takes `LAB_LONG=1`; `pointers.rs` (the real mouse pointer, enlarged in a card; `LAB_KIND=c64`, `LAB_DOTS=n`), `symbols.rs` (symbols of the views, all looks side by side; `LAB_COMPARE=0` = the files), `terminals.rs` (the terminal as a third pane on the right with a real shell, in made-up folders in the temporary folder; `LAB_SKIN`, `LAB_FOLDER=1`, `LAB_TYPE`, `LAB_APPLY=1`, `LAB_FOLLOW=1`; with `LAB_SHOT` always `HOME=<scratch folder>`). Tests: `LAB_TAB=0..9` (the order in `main.rs`, 9 by default), `LAB_WAIT=secs` before the picture, `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
   there), `LAB_FROM` / `LAB_TO` (views in ribbon order, or ribbon tabs), `LAB_RIGHT=details`, `LAB_LIGHT=1`; `LAB_BENCH=1` plays every

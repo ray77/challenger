@@ -1906,6 +1906,21 @@ pub fn mouse_in_view() -> Option<(f32, f32)> {
     .flatten()
 }
 
+/// What of our last drag may only be copied, wherever it is dropped (also in another window, and
+/// when the drop is told after the drag's end).
+static ONLY_COPIED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// A drag of `paths` starts; `copies`: they are never moved.
+pub fn note_dragged(paths: &[PathBuf], copies: bool) {
+    *ONLY_COPIED.lock().unwrap() = if copies { paths.iter().map(|p| disk_path(p)).collect() } else { vec![] };
+}
+
+/// One of these was dragged by us and may only be copied.
+pub fn only_copied(paths: &[PathBuf]) -> bool {
+    let only = ONLY_COPIED.lock().unwrap();
+    !only.is_empty() && paths.iter().any(|p| only.contains(p))
+}
+
 /// The window the drag of our items started in.
 static DRAG_FROM: AtomicU32 = AtomicU32::new(0);
 static DRAG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2078,6 +2093,10 @@ unsafe extern "C" fn dragging_entered(this: *mut AnyObject, cmd: objc2::runtime:
     let winit = WINIT_ENTERED.load(Ordering::Relaxed);
     if winit == 0 {
         return objc2::runtime::Bool::NO;
+    }
+    if !drag_active() {
+        // From another program.
+        ONLY_COPIED.lock().unwrap().clear();
     }
     let files = std::mem::transmute::<usize, DragCall<objc2::runtime::Bool>>(winit)(this, cmd, info);
     if files.as_bool() && !reduce_motion() {
@@ -2290,6 +2309,16 @@ pub fn start_drag(paths: &[PathBuf], copies: bool) -> bool {
 mod drag_image_tests {
     use super::*;
     use objc2::runtime::Bool;
+
+    /// Only what was dragged to be copied, until the next drag.
+    #[test]
+    fn copied_only_until_the_next_drag() {
+        let (a, b) = (PathBuf::from("/nowhere/a"), PathBuf::from("/nowhere/b"));
+        note_dragged(std::slice::from_ref(&a), true);
+        assert!(only_copied(&[b.clone(), a.clone()]) && !only_copied(std::slice::from_ref(&b)));
+        note_dragged(std::slice::from_ref(&a), false);
+        assert!(!only_copied(&[a, b]));
+    }
 
     /// The NSDraggingItem the made-up drag carries.
     static ITEM: AtomicUsize = AtomicUsize::new(0);

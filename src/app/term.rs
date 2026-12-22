@@ -752,6 +752,16 @@ impl Term {
         Ok(())
     }
 
+    /// Files were dropped here: their paths, as if typed (names the shell would take for keys are
+    /// left out).
+    pub fn type_paths(&mut self, paths: &[PathBuf]) {
+        let text: String = paths.iter().filter_map(|p| Some(String::from_utf8(quoted(p)?).ok()? + " ")).collect();
+        if !text.is_empty() {
+            self.paste(&text);
+        }
+        self.take_focus();
+    }
+
     pub fn send(&mut self, bytes: impl Into<Vec<u8>>) {
         self.scrolled = 0;
         let _ = self.keys.send(bytes.into());

@@ -291,8 +291,8 @@ FILMS = {
         key Enter
         wait 1.6
     """},
-    # The folder below pulls the files in.
-    "drag": {"every": 2, "script": f"""
+    # A rubber band ties the files to their place, the card springs after the pointer.
+    "drag": {"script": f"""
         move 300,423 0
         wait 2
         roll
@@ -323,6 +323,42 @@ FILMS = {
         wait 0.5
         drop
         wait 1.4
+    """},
+    # Rubber band and magnet in slow motion with large icons, 50 pictures a second: into a folder (zeros and ones rise), then snapping back.
+    "rubber": {"width": 860, "settings": {"view": "icons:128", "ribbon_open": "0"}, "script": f"""
+        move 900,560 0
+        wait 3
+        roll
+        wait 0.3
+        move 812,340 0.5
+        click
+        wait 0.1
+        move 660,530 0.35
+        click command
+        wait 0.1
+        move 640,340 0.35
+        click command
+        wait 0.2
+        slow 4
+        grab {TRIP}/Cabin.jpg|{TRIP}/Geiranger.jpg|{TRIP}/Morning fog.jpg
+        move 830,480 0.4
+        move 474,170 0.45
+        wait 0.35
+        drop
+        wait 1.2
+        slow 1
+        wait 0.6
+        move 296,520 0.5
+        click
+        wait 0.2
+        slow 4
+        grab {TRIP}/Packing list.txt
+        move 760,420 0.5
+        wait 0.35
+        drop
+        wait 0.5
+        slow 1
+        wait 1.2
     """},
     # The progress window flows out of the click that started the job, and folds.
     "progress": {"script": """
