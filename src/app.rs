@@ -2453,7 +2453,7 @@ impl ChallengerApp {
                         targets.push((display_name(&h), h));
                     }
                     for (n, p) in targets {
-                        if menu_item(ui, &n, "", |pa, r| icons::folder(pa, r)) {
+                        if menu_item(ui, &n, "", |pa, r| folder_icon(pa, r, &p)) {
                             self.pending.push(Action::TransferTo(p, cut));
                         }
                     }
@@ -2854,8 +2854,7 @@ impl ChallengerApp {
                     let selected = cur == Loc::Dir(p.clone());
                     let badge = name.clone();
                     let (_, resp) = nav_row(ui, 1, None, selected, &name, |pa, r| {
-                        icons::folder(pa, r);
-                        icons::folder_badge(pa, r, &badge);
+                        named_folder(pa, r, &p, &badge);
                     });
                     let r = resp.rect;
                     this.drop_zone(ui, r, nav_icon(r, 1), DropDest::Dir(p.clone()));
@@ -2901,8 +2900,7 @@ impl ChallengerApp {
                 for (name, p) in known_folders() {
                     let selected = cur == Loc::Dir(p.clone());
                     let (_, resp) = nav_row(ui, 1, None, selected, name, |pa, r| {
-                        icons::folder(pa, r);
-                        icons::folder_badge(pa, r, name);
+                        named_folder(pa, r, &p, name);
                     });
                     if resp.clicked() {
                         this.pending.push(Action::Navigate(Loc::Dir(p.clone())));
@@ -2974,10 +2972,7 @@ impl ChallengerApp {
         let selected = *cur == Loc::Dir(path.to_path_buf());
         let branch = self.nav_branch(ui, depth, path, selected, name, |p, r| match volume {
             Some(kind) => volume_icon(p, r, kind),
-            None => {
-                icons::folder(p, r);
-                icons::folder_badge(p, r, name);
-            }
+            None => named_folder(p, r, path, name),
         });
         let row = &branch.row;
         // Built-in ones stay (the context menu still has it).
@@ -4142,8 +4137,7 @@ impl ChallengerApp {
                     }
                     let name = display_name(p);
                     let ir = Rect::from_center_size(pos2(r.min.x + 36.0, r.center().y), vec2(56.0, 56.0));
-                    icons::folder(ui.painter(), ir);
-                    icons::folder_badge(ui.painter(), ir, &name);
+                    named_folder(ui.painter(), ir, p, &name);
                     let sub = match (p.parent(), &home) {
                         (Some(par), Some(h)) if par == h.as_path() => t("Dieser Rechner").to_string(),
                         (Some(par), _) => display_name(par),
@@ -4284,8 +4278,7 @@ impl ChallengerApp {
                     ui.painter().rect_filled(r, CornerRadius::same(6), c_hover());
                 }
                 let fr = Rect::from_center_size(pos2(r.min.x + 30.0, r.center().y), vec2(36.0, 36.0));
-                icons::folder(ui.painter(), fr);
-                icons::folder_badge(ui.painter(), fr, name);
+                named_folder(ui.painter(), fr, p, name);
                 ui.painter().text(pos2(r.min.x + 60.0, r.center().y), Align2::LEFT_CENTER, *name, FontId::proportional(13.5), c_text());
                 if resp.double_clicked() || resp.clicked() {
                     self.pending.push(Action::Navigate(Loc::Dir(p.clone())));
@@ -6275,13 +6268,14 @@ impl ChallengerApp {
                 }
             }
         }
-        // CHALLENGER_SHOT_WHEEL="x,y,dy": scroll by dy points over x,y at frames 60 and 90.
-        if (58..=60).contains(&self.frame) || (88..=90).contains(&self.frame) {
-            if let Ok(spec) = std::env::var("CHALLENGER_SHOT_WHEEL") {
-                let v: Vec<f32> = spec.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-                if v.len() == 3 {
+        // CHALLENGER_SHOT_WHEEL="x,y,dy[,frame]": scroll by dy points over x,y at frames 60 and 90, or there.
+        if let Ok(spec) = std::env::var("CHALLENGER_SHOT_WHEEL") {
+            let v: Vec<f32> = spec.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            let at = if v.len() == 4 { [v[3] as u32; 2] } else { [60, 90] };
+            if at.iter().any(|f| (f.saturating_sub(2)..=*f).contains(&self.frame)) {
+                if let 3 | 4 = v.len() {
                     raw.events.push(egui::Event::PointerMoved(pos2(v[0], v[1])));
-                    if self.frame == 60 || self.frame == 90 {
+                    if at.contains(&self.frame) {
                         raw.events.push(egui::Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Point,
                             delta: vec2(0.0, -v[2]),
@@ -6882,9 +6876,25 @@ fn paint_loc_icon(p: &egui::Painter, r: Rect, loc: &Loc) {
             } else if fsops::trash_dir().as_deref() == Some(path.as_path()) {
                 icons::trash(p, r, c_muted())
             } else {
-                icons::folder(p, r)
+                folder_icon(p, r, path)
             }
         }
+    }
+}
+
+/// A folder on the Mac; the user's desktop is blue (only that one, not every folder of this name).
+fn folder_icon(p: &egui::Painter, r: Rect, path: &Path) {
+    named_folder(p, r, path, "");
+}
+
+/// The same with the picture of a folder known by its name ("Downloads").
+fn named_folder(p: &egui::Painter, r: Rect, path: &Path, name: &str) {
+    static DESKTOP: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    if DESKTOP.get_or_init(dirs::desktop_dir).as_deref() == Some(path) {
+        icons::desktop(p, r);
+    } else {
+        icons::folder(p, r);
+        icons::folder_badge(p, r, name);
     }
 }
 
@@ -7535,7 +7545,10 @@ fn entry_icon(p: &egui::Painter, r: Rect, e: &Entry) {
         }
         return;
     }
-    icons::for_kind(p, r, e.kind());
+    match e.kind() {
+        Kind::Folder => folder_icon(p, r, &e.path),
+        kind => icons::for_kind(p, r, kind),
+    }
 }
 
 thread_local! {

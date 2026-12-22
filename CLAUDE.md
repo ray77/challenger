@@ -259,7 +259,8 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   DMGs may then be anywhere, e.g. file://), `CHALLENGER_SHOT_UPDATE=1|install` (with `CHALLENGER_SHOT_FRAME=500` for
   installs; screenshot runs never relaunch). Test with copies of the bundle signed by `scripts/sign-macos.sh`; the Intel
   build runs here under Rosetta (`arch -x86_64`).
-- `src/icons.rs` – icons painted with egui `Painter`
+- `src/icons.rs` – icons painted with egui `Painter`. The user's desktop is a blue folder (`desktop`, chosen in the lab) wherever a folder with a path is
+  drawn: use `folder_icon` / `named_folder` in `app.rs`, not `icons::folder`. Other folders called "Desktop" stay yellow
 - `src/app/motion.rs` – side panes coming and going (`motion::Pane::show` instead of `egui::SidePanel::show`, used by
   `ChallengerApp::side_panes`: `Effect::Cascade`, 530 ms, none with macOS's "Reduce motion" and on server tabs). Needs only
   egui; the lab shows all its effects. A moving pane is drawn in its final width into a layer of its own (not clickable),
@@ -345,7 +346,7 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   at the end of their column, `LAB_COMPARE=0` = in the list) / `ribbon.rs` / `dragging.rs` (dragging files with the real mouse onto
   the made-up folders, or a demo: `LAB_COUNT=1..5` files, `LAB_AT` holds the demo, played frame by frame up to there; `LAB_VIEW=0` = extra large icons, `LAB_SLOW=1`, `LAB_ENDLESS=1`) /
   `tree.rs` (branches of the navigation pane opening and closing), `popups.rs` (windows opening: copy window, shortcuts, question, settings, made up in `dialogs.rs`;
-  `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. `tree.rs` takes `LAB_LONG=1`; `pointers.rs` (the real mouse pointer, enlarged in a card; `LAB_KIND=c64`, `LAB_DOTS=n`), `symbols.rs` (symbols of the views, all looks side by side; `LAB_COMPARE=0` = the files), `terminals.rs` (the terminal as a third pane on the right with a real shell, in made-up folders in the temporary folder; `LAB_SKIN`, `LAB_FOLDER=1`, `LAB_TYPE`, `LAB_APPLY=1`, `LAB_FOLLOW=1`; with `LAB_SHOT` always `HOME=<scratch folder>`). Tests: `LAB_TAB=0..9` (the order in `main.rs`, 9 by default), `LAB_WAIT=secs` before the picture, `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
+  `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. `tree.rs` takes `LAB_LONG=1`; `pointers.rs` (the real mouse pointer, enlarged in a card; `LAB_KIND=c64`, `LAB_DOTS=n`), `symbols.rs` (symbols of the views, all looks side by side; `LAB_COMPARE=0` = the files), `terminals.rs` (the terminal as a third pane on the right with a real shell, in made-up folders in the temporary folder; `LAB_SKIN`, `LAB_FOLDER=1`, `LAB_TYPE`, `LAB_APPLY=1`, `LAB_FOLLOW=1`; with `LAB_SHOT` always `HOME=<scratch folder>`), `desktops.rs` (the folder "Desktop" in blue, five looks; `LAB_COMPARE=0` = the files). Tests: `LAB_TAB=0..10` (the order in `main.rs`, 10 by default), `LAB_WAIT=secs` before the picture, `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
   there), `LAB_FROM` / `LAB_TO` (views in ribbon order, or ribbon tabs), `LAB_RIGHT=details`, `LAB_LIGHT=1`; `LAB_BENCH=1` plays every
   effect and prints the frame times.
 - `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows (`ChallengerApp::logo`: scaled on
@@ -362,7 +363,7 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   characters, which the shell would take for keys even within quotes. Where the shell is comes from the kernel (`folder`), so
   nothing has to be set up in it. Output cannot reach the clipboard (OSC 52 ignored). A line too long for the pane stays one
   line (`lines` joins the rows `vt100` broke it into): the view moves to the side (trackpad, bar below, along with the cursor
-  while typing) and lines that go on get dark at the edge (`darken`); full-screen programs are shown as they are. `vt100` cuts lines when
+  while typing) and lines that go on get dark at the edge (`darken`), as do the first and last ones when there are more above (`more_above`) or below; full-screen programs are shown as they are. `vt100` cuts lines when
   it gets narrower, so `printed_again` prints everything anew into a screen of the new size (when the mouse is let go). The shell
   hears of a new width only when that does not break the command being typed anew (`breaks_anew`) and not between the end of a
   command and the prompt (at most 0.3 s), else zsh and bash draw it
@@ -399,7 +400,7 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   (e.g. `CHALLENGER_SHOT_SYSINT`, `CHALLENGER_SHOT_KEYS`, `CHALLENGER_SHOT_ABOUT`, `CHALLENGER_SHOT_REVEAL=path`) open dialogs or
   trigger actions at fixed frames (`CHALLENGER_SHOT_LIGHT` = light mode, any value, even empty). `CHALLENGER_AE_LOG=file` logs Apple events.
   `CHALLENGER_SHOT_PANE=details|preview|terminal` opens a pane, `CHALLENGER_SHOT_VIEW=xl|large|medium|tiles|content` sets the view, `CHALLENGER_SHOT_SIZE=WxH` sets the window size (the screen may
-  limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy"` scrolls at frames 60 and 90, `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 …
+  limit it), `CHALLENGER_SHOT_WHEEL="x,y,dy[,frame]"` scrolls at frames 60 and 90 (or that one), `CHALLENGER_SHOT_CLICK="x,y;…"` clicks at frames 30, 50, 70 …
   (`r` before a point = right-click), `CHALLENGER_SHOT_PRESS="down;shift+down;…"` presses keys every 5 frames from frame 80
   (down, up, home, end, enter, delete, escape), `CHALLENGER_SHOT_TYPE=text` types at frame 40, `CHALLENGER_SHOT_OPEN=path` double-clicks it at frame 10,
   `CHALLENGER_SHOT_IMAGE=path` opens a disk image in Challenger at frame 10 (`CHALLENGER_SHOT_IMAGE_PASS` = its password;

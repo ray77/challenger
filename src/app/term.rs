@@ -462,6 +462,8 @@ pub struct Term {
     /// Lines turned back, and how many were above the screen then.
     scrolled: usize,
     above: usize,
+    /// There are lines above those in sight.
+    more_above: bool,
     /// Points moved to the side; whether it goes along with the cursor (until moved by hand).
     side: f32,
     along: bool,
@@ -767,7 +769,7 @@ impl Term {
             let _ = child.wait();
             wake();
         });
-        Ok(Term { parser, news, seen: vec![], seen_for: None, scrolled: 0, above: 0, side: 0.0, along: true, master, keys, shell, size, selection: None, wheel: 0.0, focus: true, typed: 0.0, steady: false, waits: None, over: None, spot: None, named: None, pulled: None, began: None })
+        Ok(Term { parser, news, seen: vec![], seen_for: None, scrolled: 0, above: 0, more_above: false, side: 0.0, along: true, master, keys, shell, size, selection: None, wheel: 0.0, focus: true, typed: 0.0, steady: false, waits: None, over: None, spot: None, named: None, pulled: None, began: None })
     }
 
     pub fn ended(&self) -> bool {
@@ -882,7 +884,7 @@ impl Term {
             return;
         }
         if p.screen().alternate_screen() {
-            self.scrolled = 0;
+            (self.scrolled, self.more_above) = (0, false);
             self.seen = lines(rows(&mut p, 0).0, false);
             self.seen_for = now(0);
             return;
@@ -907,6 +909,7 @@ impl Term {
         self.scrolled = self.scrolled.min(all.len().saturating_sub(height));
         let end = all.len() - self.scrolled;
         all.truncate(end);
+        self.more_above = end > height || more < usable;
         // The rows of the screen are counted from its first one.
         for l in &mut all {
             l.rows = l.rows.iter().filter(|r| r.0 >= more).map(|r| (r.0 - more, r.1)).collect();
@@ -1095,10 +1098,22 @@ impl Term {
             // It goes on beyond an edge: into the dark there.
             let y = egui::Rangef::new(place(row, 0).y, place(row + 1, 0).y);
             if !whole && l.len as f32 * cw > self.side + width + 0.5 {
-                darken(&p, Rect::from_x_y_ranges(inner.max.x - DARK_EDGE..=inner.max.x, y), colors.back, false);
+                darken(&p, Rect::from_x_y_ranges(inner.max.x - DARK_EDGE..=inner.max.x, y), colors.back, Edge::Right);
             }
             if self.side > 0.0 && l.len > 0 {
-                darken(&p, Rect::from_x_y_ranges(inner.min.x..=inner.min.x + DARK_EDGE, y), colors.back, true);
+                darken(&p, Rect::from_x_y_ranges(inner.min.x..=inner.min.x + DARK_EDGE, y), colors.back, Edge::Left);
+            }
+        }
+        // So do the lines above and, turned back, those below.
+        let high = 6.0 + 2.5 * line;
+        for (edge, more) in [(Edge::Top, self.more_above), (Edge::Bottom, self.scrolled > 0)] {
+            let k = ui.ctx().animate_bool_with_time(id.with(edge), more, if self.steady { 0.0 } else { 0.2 });
+            let r = match edge {
+                Edge::Top => area.with_max_y(area.min.y + high),
+                _ => area.with_min_y(area.max.y - high),
+            };
+            if k > 0.0 {
+                darken(&p, r, colors.back.gamma_multiply(k), edge);
             }
         }
         if let Some((_, r)) = self.pulled.as_ref().or(name.as_ref()) {
@@ -1375,11 +1390,20 @@ fn between(lines: &[Line], (a, b): (Place, Place)) -> String {
 /// Where a line goes on beyond the edge it gets dark over this many points.
 const DARK_EDGE: f32 = 44.0;
 
-fn darken(p: &egui::Painter, r: Rect, back: Color32, to_the_left: bool) {
+#[derive(Clone, Copy, PartialEq, Hash)]
+enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Darker and darker towards that edge of `r`.
+fn darken(p: &egui::Painter, r: Rect, back: Color32, edge: Edge) {
     let mut mesh = egui::Mesh::default();
-    let (left, right) = if to_the_left { (back, Color32::TRANSPARENT) } else { (Color32::TRANSPARENT, back) };
-    for (pos, color) in [(r.left_top(), left), (r.right_top(), right), (r.left_bottom(), left), (r.right_bottom(), right)] {
-        mesh.colored_vertex(pos, color);
+    // Left or right, top or bottom of it.
+    for (pos, at) in [(r.left_top(), [Edge::Left, Edge::Top]), (r.right_top(), [Edge::Right, Edge::Top]), (r.left_bottom(), [Edge::Left, Edge::Bottom]), (r.right_bottom(), [Edge::Right, Edge::Bottom])] {
+        mesh.colored_vertex(pos, if at.contains(&edge) { back } else { Color32::TRANSPARENT });
     }
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(1, 2, 3);
@@ -1660,12 +1684,17 @@ mod tests {
         until("pasted", || t.text().contains("dr2i"));
         // ⌃C ends a program; the lines above come back with the page keys and go when one types.
         frame(&mut t, vec![Event::Text("seq 1 200; sleep 60".into()), key(Key::Enter, Modifiers::NONE)], Modifiers::NONE);
+        assert!(!t.more_above);
         until("busy", || t.busy().as_deref() == Some("sleep") && t.text().contains("200"));
         frame(&mut t, vec![key(Key::C, Modifiers::CTRL)], Modifiers::CTRL);
         until("not busy", || t.busy().is_none());
         frame(&mut t, vec![key(Key::PageUp, Modifiers::NONE)], Modifiers::NONE);
         let seen = t.seen();
         assert!(!seen.contains("200") && seen.contains("170"), "{seen}");
+        assert!(t.more_above && t.scrolled > 0, "dark at both ends");
+        frame(&mut t, vec![key(Key::PageUp, Modifiers::NONE); 30], Modifiers::NONE);
+        t.look();
+        assert!(!t.more_above && t.scrolled > 0, "at the first line");
         frame(&mut t, vec![Event::Text("x".into())], Modifiers::NONE);
         assert!(t.seen().contains("200"));
         // A long line is one line, to be moved to the side; typing moves back to the cursor.

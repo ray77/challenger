@@ -8,7 +8,7 @@ use crate::popup;
 use crate::fold;
 use crate::motion::{self, Pane, Side};
 use crate::switch::{self, Items};
-use crate::{icons, look, names, pointer, symbols, terminals, tree, view_icon};
+use crate::{desktops, icons, look, names, pointer, symbols, terminals, tree, view_icon};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Id, Margin, Mesh, Painter, Rangef, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
 };
@@ -76,6 +76,9 @@ pub struct Window {
     /// The symbols of the views in the ribbon; all looks side by side instead of the files.
     pub symbols: view_icon::Look,
     pub symbol_cards: bool,
+    /// All looks of the folder "Desktop" side by side, this one chosen; the one clicked there.
+    pub desktop_cards: Option<desktops::Look>,
+    pub desktop_clicked: Option<desktops::Look>,
     /// The third pane on the right; whether the files are those of its folders.
     pub terminal: terminals::Side,
     pub in_terminal: bool,
@@ -145,6 +148,8 @@ impl Window {
             compare: true,
             symbols: view_icon::LAYOUT,
             symbol_cards: false,
+            desktop_cards: None,
+            desktop_clicked: None,
             terminal: terminals::Side::new(),
             in_terminal: false,
             shown: vec![],
@@ -255,6 +260,10 @@ impl Window {
         let views = egui::CentralPanel::default().frame(plain.inner_margin(Margin { left: 4, right: 0, top: 2, bottom: 0 })).show(ctx, |ui| {
             if self.symbol_cards {
                 symbols::cards(ui, &mut self.symbols, self.view);
+                return false;
+            }
+            if let Some(chosen) = self.desktop_cards {
+                self.desktop_clicked = desktops::cards(ui, chosen);
                 return false;
             }
             if compare {

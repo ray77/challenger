@@ -4,7 +4,7 @@
 
 use crate::unfold::{self, Effect, Unfolding};
 use crate::window::Window;
-use crate::{icons, look, pressed, step, var, Bench, Experiment, Timing};
+use crate::{desktops, icons, look, pressed, step, var, Bench, Experiment, Timing};
 use eframe::egui::{self, pos2, vec2, Context, Id, Key, Painter, Rect, Sense, Ui};
 use std::collections::HashSet;
 
@@ -35,7 +35,12 @@ static TREE: [Node; 4] = [
     Node {
         name: "Schnellzugriff",
         icon: |p, r| icons::star_filled(p, r, icons::ACCENT),
-        inside: &[empty("Schreibtisch"), empty("Downloads"), empty("Dokumente"), empty("Bilder")],
+        inside: &[
+            leaf("Desktop", desktops::chosen),
+            leaf("Downloads", |p, r| desktops::badged(p, r, "Downloads")),
+            leaf("Dokumente", |p, r| desktops::badged(p, r, "Dokumente")),
+            leaf("Bilder", |p, r| desktops::badged(p, r, "Bilder")),
+        ],
     },
     Node { name: "Dieser Rechner", icon: icons::pc, inside: &[Node { name: "Macintosh HD (/)", icon: icons::drive, inside: &[empty("Benutzer"), empty("Library"), empty("Programme"), empty("System")] }] },
     Node {
@@ -84,7 +89,7 @@ impl Tree {
     const ROW: f32 = 28.0;
 
     pub fn new() -> Tree {
-        let open = ["Server, Images und USB", "home/Bilder"].map(String::from).into();
+        let open = ["Schnellzugriff", "Server, Images und USB", "home/Bilder"].map(String::from).into();
         Tree { open, turned: HashSet::new(), last: SHORT.into(), unfolding: Unfolding::new(Effect::Cascade, 0.28) }
     }
 

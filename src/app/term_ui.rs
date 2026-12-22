@@ -185,7 +185,7 @@ impl ChallengerApp {
         let text = Color32::from_gray(230).gamma_multiply(k);
         let mut faded = p.clone();
         faded.multiply_opacity(k);
-        icons::folder(&faded, icon);
+        super::folder_icon(&faded, icon, folder);
         let line = |y: f32, words: String| {
             let galley = p.layout(words, FontId::proportional(13.5), text, area.width() - 40.0);
             p.galley(pos2(area.center().x - galley.size().x / 2.0, y), galley, text);

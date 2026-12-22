@@ -13,6 +13,7 @@
 //! `LAB_BENCH=1` plays everything and prints how long the frames took, `LAB_LIGHT=1`; each
 //! experiment reads more (see there).
 
+mod desktops;
 mod dialogs;
 mod dragging;
 mod look;
@@ -119,6 +120,7 @@ fn experiments(window: &mut Window, chosen: usize) -> Vec<Box<dyn Experiment>> {
         Box::new(pointers::Pointers::new(window, chosen == 7)),
         Box::new(symbols::Symbols::new(window, chosen == 8)),
         Box::new(terminals::Terminals::new(window, chosen == 9)),
+        Box::new(desktops::Desktops::new(window, chosen == 10)),
     ]
 }
 
@@ -327,6 +329,7 @@ impl eframe::App for Lab {
         self.window.long = self.chosen == 2;
         self.window.disk = None;
         self.window.symbol_cards = false;
+        self.window.desktop_cards = None;
         self.window.in_terminal = false;
         self.window.card_moving = false;
         self.all[self.chosen].before(ctx, &mut self.window);
@@ -366,7 +369,7 @@ fn main() -> eframe::Result {
     let shot = std::env::var("LAB_SHOT").ok();
     let bench = std::env::var_os("LAB_BENCH").is_some();
     look::DARK.store(std::env::var_os("LAB_LIGHT").is_none(), Relaxed);
-    let chosen = var("LAB_TAB").unwrap_or(9usize).min(9);
+    let chosen = var("LAB_TAB").unwrap_or(10usize).min(10);
     let viewport = egui::ViewportBuilder::default().with_title("Challenger – Labor").with_inner_size([1180.0, 900.0]).with_min_inner_size([900.0, 560.0]).with_active(shot.is_none() && !bench);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(

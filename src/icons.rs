@@ -10,10 +10,53 @@ fn s(r: Rect) -> f32 {
 }
 
 pub fn folder(p: &Painter, r: Rect) {
+    folder_in(p, r, &YELLOW);
+}
+
+/// The colours of a folder: behind, in front, its light upper edge, the shade below.
+struct FolderColors {
+    back: Color32,
+    front: Color32,
+    edge: Color32,
+    shade: Color32,
+}
+
+const YELLOW: FolderColors = FolderColors {
+    back: Color32::from_rgb(232, 176, 44),
+    front: Color32::from_rgb(255, 205, 77),
+    edge: Color32::from_rgba_premultiplied(200, 185, 133, 200),
+    shade: Color32::from_rgba_premultiplied(59, 41, 5, 70),
+};
+
+const BLUE: FolderColors = FolderColors {
+    back: Color32::from_rgb(26, 100, 192),
+    front: Color32::from_rgb(74, 158, 240),
+    edge: Color32::from_rgb(168, 212, 255),
+    shade: Color32::from_rgba_premultiplied(4, 28, 62, 70),
+};
+
+/// The user's desktop: blue among the yellow folders, to find it at a glance.
+pub fn desktop(p: &Painter, r: Rect) {
+    desktop_in(p, r, Color32::from_rgb(10, 58, 128));
+}
+
+/// With its screen in that colour.
+pub fn desktop_in(p: &Painter, r: Rect, ink: Color32) {
+    folder_in(p, r, &BLUE);
+    let w = s(r);
+    let c = pos2(r.center().x, r.center().y + w * 0.13);
+    let st = Stroke::new((w * 0.055).max(1.2), ink);
+    let g = w * 0.36;
+    let screen = Rect::from_center_size(c - vec2(0.0, g * 0.12), vec2(g, g * 0.64));
+    p.rect_stroke(screen, CornerRadius::same((g * 0.1) as u8), st, StrokeKind::Middle);
+    let foot = screen.max.y + g * 0.2;
+    p.line_segment([pos2(c.x, screen.max.y), pos2(c.x, foot)], st);
+    p.line_segment([pos2(c.x - g * 0.27, foot), pos2(c.x + g * 0.27, foot)], st);
+}
+
+fn folder_in(p: &Painter, r: Rect, &FolderColors { back, front, edge, shade: dark }: &FolderColors) {
     let w = s(r);
     let r = Rect::from_center_size(r.center(), vec2(w, w * 0.8));
-    let back = Color32::from_rgb(232, 176, 44);
-    let front = Color32::from_rgb(255, 205, 77);
     let tab = Rect::from_min_size(r.min, vec2(w * 0.42, w * 0.2));
     p.rect_filled(tab, CornerRadius::same((w * 0.06) as u8), back);
     let body = Rect::from_min_max(pos2(r.min.x, r.min.y + w * 0.1), r.max);
@@ -22,9 +65,9 @@ pub fn folder(p: &Painter, r: Rect) {
     p.rect_filled(fr, CornerRadius::same((w * 0.07) as u8), front);
     // Light top edge and a slightly darker bottom: a bit of depth.
     let k = (w * 0.07).max(1.0);
-    p.line_segment([pos2(fr.min.x + k, fr.min.y + 0.5), pos2(fr.max.x - k, fr.min.y + 0.5)], Stroke::new((w * 0.03).max(1.0), Color32::from_rgba_unmultiplied(255, 236, 170, 200)));
+    p.line_segment([pos2(fr.min.x + k, fr.min.y + 0.5), pos2(fr.max.x - k, fr.min.y + 0.5)], Stroke::new((w * 0.03).max(1.0), edge));
     let shade = Rect::from_min_max(pos2(fr.min.x, fr.max.y - w * 0.1), fr.max);
-    p.rect_filled(shade, CornerRadius { nw: 0, ne: 0, sw: (w * 0.07) as u8, se: (w * 0.07) as u8 }, Color32::from_rgba_unmultiplied(214, 150, 20, 70));
+    p.rect_filled(shade, CornerRadius { nw: 0, ne: 0, sw: (w * 0.07) as u8, se: (w * 0.07) as u8 }, dark);
 }
 
 /// Sheet of paper with a folded corner (file icons); returns the area for the
@@ -768,5 +811,17 @@ pub fn airdrop(p: &Painter, r: Rect) {
         }).collect();
         let alpha = 255 - i as u8 * 55;
         p.add(Shape::line(pts, Stroke::new(1.8, Color32::from_rgba_unmultiplied(30, 140, 230, alpha))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The see-through colours are written multiplied (only those can be constants).
+    #[test]
+    fn folder_colors() {
+        assert_eq!(YELLOW.edge, Color32::from_rgba_unmultiplied(255, 236, 170, 200));
+        assert_eq!(YELLOW.shade, Color32::from_rgba_unmultiplied(214, 150, 20, 70));
     }
 }
