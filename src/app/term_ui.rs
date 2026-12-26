@@ -5,7 +5,8 @@
 use super::*;
 use term::{Refused, Term};
 
-const FONT: f32 = 10.5;
+/// The pane's; narrower its buttons have no room.
+pub(super) const WIDTHS: egui::Rangef = egui::Rangef { min: 320.0, max: 900.0 };
 
 #[derive(Default)]
 pub(super) struct TermPane {
@@ -14,6 +15,10 @@ pub(super) struct TermPane {
     failed: Option<String>,
     /// Goes along whenever another folder is opened (setting `terminal_follow`).
     pub follow: bool,
+    /// Which of `term_look::SIZES` (setting `terminal_font`, the same in all windows).
+    pub size: usize,
+    /// Setting `terminal_design`, also the same in all windows.
+    pub skin: term_look::Skin,
     /// The folder it went to last by itself.
     followed: Option<PathBuf>,
     note: Option<Refused>,
@@ -25,6 +30,11 @@ pub(super) struct TermPane {
     files: term_files::Finder,
     /// Files are dragged over it: the folder it offers to put them into.
     offers: Option<PathBuf>,
+}
+
+/// The window's colours for the terminal.
+pub(super) fn ink() -> term_look::Ink {
+    term_look::Ink { back: c_bg(), text: c_text(), muted: c_muted(), border: c_border(), hover: c_hover(), accent: ACCENT }
 }
 
 /// The same place: the shell knows it without links ("/tmp" is "/private/tmp"). Nothing is looked
@@ -101,10 +111,15 @@ impl ChallengerApp {
                 pane.followed = None;
                 term.take_focus();
             }
+            let hints = [t("Kleine Schrift"), t("Mittlere Schrift"), t("Große Schrift")];
+            if term_look::letters(ui, &mut pane.size, term_look::LETTERS, &ink(), hints) {
+                term.take_focus();
+            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 28.0), Sense::hover());
                 icons::terminal(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), c_muted());
-                if let Some(at) = &at {
+                // Without room for a few letters even the "…" would lie over what is on the right.
+                if let Some(at) = at.as_ref().filter(|_| ui.available_width() > 30.0) {
                     let name = if at.parent().is_none() { "/".into() } else { fsops::shown_name(at) };
                     ui.add(egui::Label::new(egui::RichText::new(name).size(13.0).color(c_text())).truncate()).on_hover_text(fsops::shown_path(at));
                 }
@@ -142,7 +157,7 @@ impl ChallengerApp {
             return;
         }
         term.steady = crate::mac::reduce_motion();
-        let resp = term.show(ui, id, FONT, term::Colors::black(there), keys);
+        let resp = term.show(ui, id, term_look::SIZES[pane.size], pane.skin.colors(there, &ink()), keys);
         let ctx = ui.ctx().clone();
         pane.files.update(term, move || ctx.request_repaint_of(windows::viewport_of(win)));
         let (pulled, area) = (term.pulled.clone(), resp.rect);

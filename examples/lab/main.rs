@@ -56,6 +56,8 @@ mod switch;
 mod unfold;
 #[path = "../../src/app/term.rs"]
 mod term;
+#[path = "../../src/app/term_look.rs"]
+mod term_look;
 #[path = "../../src/app/view_icon.rs"]
 mod view_icon;
 #[path = "../../src/icons.rs"]
@@ -369,7 +371,7 @@ fn main() -> eframe::Result {
     let shot = std::env::var("LAB_SHOT").ok();
     let bench = std::env::var_os("LAB_BENCH").is_some();
     look::DARK.store(std::env::var_os("LAB_LIGHT").is_none(), Relaxed);
-    let chosen = var("LAB_TAB").unwrap_or(10usize).min(10);
+    let chosen = var("LAB_TAB").unwrap_or(9usize).min(10);
     let viewport = egui::ViewportBuilder::default().with_title("Challenger – Labor").with_inner_size([1180.0, 900.0]).with_min_inner_size([900.0, 560.0]).with_active(shot.is_none() && !bench);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(

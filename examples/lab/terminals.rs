@@ -1,11 +1,13 @@
 //! Experiment: a terminal of our own as a third pane on the right (`src/app/term.rs`), with a real
 //! shell in it. Ways to bring it to the folder of the window ("Im Ordner anwenden") and colours to
-//! choose from (Challenger has `Head::Both` and `Skin::Black`, `src/app/term_ui.rs`). The folders are made up, but they are there: in the temporary folder.
+//! choose from (Challenger has `Head::Both`, `src/app/term_ui.rs`), and three font sizes to
+//! tick (`src/app/term_look.rs`). The folders are made up, but they are there: in the temporary folder.
 //!
-//! `LAB_EFFECT=0..3` (head), `LAB_SKIN=0..3` (colours), `LAB_FOLDER=1` (the other folder is open),
+//! `LAB_EFFECT=0..2` (look of the three letters), `LAB_SIZE=0..2` (the one ticked), `LAB_HEAD=0..3`, `LAB_SKIN=0..3` (colours), `LAB_FOLDER=1` (the other folder is open),
 //! `LAB_TYPE=text` (typed after a moment, `\r` = Enter), `LAB_APPLY=1` (then clicked).
 
-use crate::term::{Colors, Refused, Term};
+use crate::term::{Refused, Term};
+use crate::term_look::{self, Look, Skin};
 use crate::window::{Window, FILES, LONG};
 use crate::{look, step, var, Experiment, Timing};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Id, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
@@ -44,36 +46,19 @@ impl Head {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Skin {
-    Challenger,
-    Black,
-    Amiga,
-    C64,
-}
-
-impl Skin {
-    const ALL: [(Skin, &'static str); 4] = [(Skin::Challenger, "Challenger"), (Skin::Black, "Schwarz"), (Skin::Amiga, "Amiga"), (Skin::C64, "C64")];
-
-    fn colors(self, here: bool) -> Colors {
-        let c = Color32::from_rgb;
-        let black = Colors::black(here);
-        let skin = |back, text, cursor| Colors { back, text, cursor, prompt: if here { black.prompt } else { text } };
-        match self {
-            Skin::Challenger => skin(look::bg(), look::text(), look::muted()),
-            Skin::Black => black,
-            // Workbench 1.3.
-            Skin::Amiga => skin(c(0, 85, 170), Color32::WHITE, c(255, 136, 0)),
-            Skin::C64 => skin(c(53, 40, 121), c(158, 148, 236), c(158, 148, 236)),
-        }
-    }
+/// Challenger's colours.
+fn ink() -> term_look::Ink {
+    term_look::Ink { back: look::bg(), text: look::text(), muted: look::muted(), border: look::border(), hover: look::hover(), accent: ACCENT }
 }
 
 /// The pane: the terminal and what is above it.
 pub struct Side {
     pub head: Head,
     pub skin: Skin,
-    pub size: f32,
+    pub letters: Look,
+    pub sizes: [f32; 3],
+    /// Which of them.
+    pub size: usize,
     /// The folders of the window; which is open.
     pub folders: [PathBuf; 2],
     pub open: usize,
@@ -90,7 +75,9 @@ impl Side {
         Side {
             head: Head::Both,
             skin: Skin::Black,
-            size: 10.5,
+            letters: term_look::LETTERS,
+            sizes: term_look::SIZES,
+            size: 0,
             folders: [root.join("Sommer 2026"), root.join("Kurz & Lang")],
             open: 0,
             follow: false,
@@ -182,11 +169,11 @@ impl Side {
             });
             return;
         }
-        let colors = self.skin.colors(there);
+        let colors = self.skin.colors(there, &ink());
         if let Some(t) = &mut self.term {
             let id = Id::new("terminal");
             let keys = crate::term::take_keys(ui.ctx(), id, |_| false);
-            let resp = t.show(ui, id, self.size, colors, keys);
+            let resp = t.show(ui, id, self.sizes[self.size], colors, keys);
             if let Some(at) = &t.over {
                 resp.on_hover_text_at_pointer(at.display().to_string());
             }
@@ -219,6 +206,11 @@ impl Side {
                     apply = button(ui, APPLY, can).clicked();
                     if self.head == Head::Both && ui.checkbox(&mut self.follow, "Folgen").changed() {
                         self.followed = None;
+                    }
+                    if term_look::letters(ui, &mut self.size, self.letters, &ink(), ["Kleine Schrift", "Mittlere Schrift", "Große Schrift"]) {
+                        if let Some(t) = &mut self.term {
+                            t.take_focus();
+                        }
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), place);
                 });
@@ -262,8 +254,10 @@ impl Terminals {
         let mut tests = vec![];
         if chosen {
             let t = &mut w.terminal;
-            t.head = Head::ALL[var("LAB_EFFECT").unwrap_or(3usize).min(3)];
-            t.skin = Skin::ALL[var("LAB_SKIN").unwrap_or(1usize).min(3)].0;
+            t.head = Head::ALL[var("LAB_HEAD").unwrap_or(3usize).min(3)];
+            t.letters = var::<usize>("LAB_EFFECT").map_or(t.letters, |e| Look::ALL[e.min(2)]);
+            t.size = var("LAB_SIZE").unwrap_or(0usize).min(2);
+            t.skin = Skin::ALL[var("LAB_SKIN").unwrap_or(0usize).min(3)];
             t.follow = var::<u32>("LAB_FOLLOW") == Some(1);
             if var::<u32>("LAB_FOLDER") == Some(1) {
                 tests.push((1.5, Test::Folder));
@@ -286,25 +280,42 @@ impl Experiment for Terminals {
 
     fn controls(&mut self, ui: &mut Ui, w: &mut Window) {
         let t = &mut w.terminal;
-        crate::effects(ui, &mut t.head, Head::ALL.map(|h| (h, h.name(), h.hint())), &mut self.timing);
+        crate::effects(ui, &mut t.letters, Look::ALL.map(|l| (l, l.name(), l.hint())), &mut self.timing);
         ui.horizontal(|ui| {
-            ui.label("Farben");
-            for (skin, name) in Skin::ALL {
-                if ui.selectable_label(t.skin == skin, name).clicked() {
-                    (t.skin, self.timing.copied) = (skin, false);
+            ui.label("Schriftgrößen: klein");
+            for (i, name) in ["", "mittel", "groß"].into_iter().enumerate() {
+                if i > 0 {
+                    ui.label(name);
+                }
+                let least = if i == 0 { 8.0 } else { t.sizes[i - 1] + 0.5 };
+                let most = t.sizes.get(i + 1).map_or(24.0, |s| s - 0.5);
+                if ui.add(egui::DragValue::new(&mut t.sizes[i]).range(least..=most).speed(0.1).fixed_decimals(1).suffix(" pt")).changed() {
+                    (t.sizes[i], t.size, self.timing.copied) = ((t.sizes[i] * 2.0).round() / 2.0, i, false);
+                }
+            }
+            ui.label(RichText::new("– zum Ändern auf der Zahl ziehen oder doppelklicken").color(Color32::GRAY));
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label("Kopf");
+            for h in Head::ALL {
+                if ui.selectable_label(t.head == h, h.name()).on_hover_text(h.hint()).clicked() {
+                    t.head = h;
                 }
             }
             ui.separator();
-            ui.label("Schrift");
-            if ui.add(egui::Slider::new(&mut t.size, 10.0..=16.0).step_by(0.5)).changed() {
-                self.timing.copied = false;
+            ui.label("Farben");
+            for skin in Skin::ALL {
+                if ui.selectable_label(t.skin == skin, skin.name()).clicked() {
+                    (t.skin, self.timing.copied) = (skin, false);
+                }
             }
             ui.separator();
             crate::dark_switch(ui);
             ui.separator();
             if ui.button(if self.timing.copied { "Kopiert" } else { "Einstellung kopieren" }).clicked() {
-                let skin = Skin::ALL.iter().find(|s| s.0 == t.skin).map_or("", |s| s.1);
-                ui.ctx().copy_text(format!("Terminal: {}, Farben {skin}, Schrift {}", t.head.name(), t.size));
+                let [small, medium, large] = t.sizes;
+                ui.ctx().copy_text(format!("Terminal-Schrift AAA: {}, {small} / {medium} / {large}", t.letters.name()));
                 self.timing.copied = true;
             }
         });
@@ -325,7 +336,7 @@ impl Experiment for Terminals {
         if std::mem::take(&mut self.first) {
             w.toggle_to(3);
         }
-        w.terminal.head = step(ctx, w.terminal.head, &Head::ALL);
+        w.terminal.letters = step(ctx, w.terminal.letters, &Look::ALL);
         w.in_terminal = true;
         (w.tab, w.open) = (2, true);
         // Test aids.

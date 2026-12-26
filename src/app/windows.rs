@@ -210,8 +210,8 @@ struct Common {
 }
 
 static COMMON: std::sync::LazyLock<Mutex<Common>> = std::sync::LazyLock::new(Default::default);
-const COMMON_KEYS: [&str; 10] =
-    ["hidden", "extensions", "checkboxes", "striped", "zip_format", "zip_windows", "zip_ask", "fda_asked", "desktop_folders", "dark"];
+const COMMON_KEYS: [&str; 12] =
+    ["hidden", "extensions", "checkboxes", "striped", "zip_format", "zip_windows", "zip_ask", "fda_asked", "desktop_folders", "dark", "terminal_font", "terminal_design"];
 
 /// Items cut on the Mac: the clipboard's change count and the items. Pasting them in any window
 /// moves them, once.

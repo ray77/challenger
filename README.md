@@ -65,7 +65,8 @@ don't need this again.
   for pictures, a preview, dimensions, colour profile and camera data (EXIF: date taken, camera, lens,
   exposure, focal length, location with a link to Maps, all metadata)
 - Terminal pane with your own shell: "Go to This Folder" takes it to the open folder, "Follow" keeps it there while you browse.
-  The prompt is only `>`, green while the terminal is in the open folder; point at it for the full path. Long lines scroll to the side
+  The prompt is only `>`, green while the terminal is in the open folder; point at it for the full path. Long lines scroll to the side.
+  Three font sizes ("A A A" above it) and four designs in the settings: Black, Challenger, Amiga and C64.
 - Show or hide hidden items and file name extensions, item check boxes, striped rows
 - Cloud status for iCloud "online only" files
 - Fast listing of network shares (NAS) through a change-aware cache

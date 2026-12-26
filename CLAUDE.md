@@ -174,9 +174,9 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   download, opened together at its end (`transfer_done`). Test: `CHALLENGER_OPEN_DRY=1` prints `OPEN [files] with app`
   instead of starting apps; `CHALLENGER_TEST_APP=/x.app CHALLENGER_TEST_LOG=/log cargo test -- --ignored opens_files_together`
 - `src/app/settings_ui.rs` – settings window (app menu "Einstellungen …" ⌘-, from `mac::install`, File menu) with the tabs
-  Kompression, Systemintegration, Sprache, fstool; the ribbon's "Optionen" keeps only what belongs to the view. While a
+  Kompression, Systemintegration, Terminal, Sprache, fstool; the ribbon's "Optionen" keeps only what belongs to the view. While a
   window opened from it (or the update window) is in front it is not `interactable`, so a click cannot raise it. Test:
-  `CHALLENGER_SHOT_SETTINGS=compression|integration|language|fstool` opens a tab, `=menu` presses ⌘-, in the menu bar
+  `CHALLENGER_SHOT_SETTINGS=compression|integration|terminal|language|fstool` opens a tab, `=menu` presses ⌘-, in the menu bar
   (both print the app menu's titles)
 - `src/app/licenses.rs` – fstool's link in the About window and the window with the licenses of everything built in, from
   `assets/licenses/third-party.txt`. After any change of `Cargo.lock` run `python3 scripts/licenses.py` (offline; a test
@@ -339,14 +339,14 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
 - Dark or light is Challenger's own setting (`dark`, dark by default), never macOS's appearance: `setup_style` sets egui's
   theme too (`set_theme`), else egui switches to its other, unstyled style when macOS changes (test `system_theme_does_not_win`).
 - `examples/lab/` – the lab, a small window for trying out effects before they go into Challenger (builds in 2 s; shares
-  `src/icons.rs`, `src/app/motion.rs`, `src/app/switch.rs`, `src/app/fold.rs`, `unfold.rs`, `long_name.rs`, `drag.rs`, `popup.rs`, `pointer.rs`, `view_icon.rs`, `term.rs` and `glass.rs` by `#[path]`; their tests also run with
+  `src/icons.rs`, `src/app/motion.rs`, `src/app/switch.rs`, `src/app/fold.rs`, `unfold.rs`, `long_name.rs`, `drag.rs`, `popup.rs`, `pointer.rs`, `view_icon.rs`, `term.rs`, `term_look.rs` and `glass.rs` by `#[path]`; their tests also run with
   `cargo test --example lab`). `main.rs`: frame, frame times, `Timing`, list of experiments
   (`trait Experiment`); `look.rs`: Challenger's colours and ribbon buttons; `window.rs`: made-up Challenger window with all
   panes and views, same sizes as in `src/app.rs`; `panes.rs` / `views.rs` / `names.rs` (long names running out
   at the end of their column, `LAB_COMPARE=0` = in the list) / `ribbon.rs` / `dragging.rs` (dragging files with the real mouse onto
   the made-up folders, or a demo: `LAB_COUNT=1..5` files, `LAB_AT` holds the demo, played frame by frame up to there; `LAB_VIEW=0` = extra large icons, `LAB_SLOW=1`, `LAB_ENDLESS=1`) /
   `tree.rs` (branches of the navigation pane opening and closing), `popups.rs` (windows opening: copy window, shortcuts, question, settings, made up in `dialogs.rs`;
-  `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. `tree.rs` takes `LAB_LONG=1`; `pointers.rs` (the real mouse pointer, enlarged in a card; `LAB_KIND=c64`, `LAB_DOTS=n`), `symbols.rs` (symbols of the views, all looks side by side; `LAB_COMPARE=0` = the files), `terminals.rs` (the terminal as a third pane on the right with a real shell, in made-up folders in the temporary folder; `LAB_SKIN`, `LAB_FOLDER=1`, `LAB_TYPE`, `LAB_APPLY=1`, `LAB_FOLLOW=1`; with `LAB_SHOT` always `HOME=<scratch folder>`), `desktops.rs` (the folder "Desktop" in blue, five looks; `LAB_COMPARE=0` = the files). Tests: `LAB_TAB=0..10` (the order in `main.rs`, 10 by default), `LAB_WAIT=secs` before the picture, `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
+  `LAB_OPEN=copy|keys|ask|settings`, `LAB_GLASS=0..90` percent see-through, negative = with the text, `LAB_BLUR=0..40` points, `LAB_TURN` degrees, `LAB_MS`): the experiments. `tree.rs` takes `LAB_LONG=1`; `pointers.rs` (the real mouse pointer, enlarged in a card; `LAB_KIND=c64`, `LAB_DOTS=n`), `symbols.rs` (symbols of the views, all looks side by side; `LAB_COMPARE=0` = the files), `terminals.rs` (the terminal as a third pane on the right with a real shell, in made-up folders in the temporary folder; `LAB_EFFECT=0..2` = look of the three letters, `LAB_SIZE=0..2`, `LAB_HEAD`, `LAB_SKIN`, `LAB_FOLDER=1`, `LAB_TYPE`, `LAB_APPLY=1`, `LAB_FOLLOW=1`; with `LAB_SHOT` always `HOME=<scratch folder>`), `desktops.rs` (the folder "Desktop" in blue, five looks; `LAB_COMPARE=0` = the files). Tests: `LAB_TAB=0..10` (the order in `main.rs`, 9 by default), `LAB_WAIT=secs` before the picture, `LAB_SHOT=out.png` with `LAB_EFFECT=n`, `LAB_AT=0..1` (held
   there), `LAB_FROM` / `LAB_TO` (views in ribbon order, or ribbon tabs), `LAB_RIGHT=details`, `LAB_LIGHT=1`; `LAB_BENCH=1` plays every
   effect and prints the frame times.
 - `assets/logo.png` – wordmark (1200 px) for the About and Keyboard shortcuts windows (`ChallengerApp::logo`: scaled on
@@ -375,7 +375,9 @@ from macOS 11 on (`MACOSX_DEPLOYMENT_TARGET=11.0` in `bundle-macos.sh`, `LSMinim
   never drawn, the number of the folder it was printed in: with the mouse over a ">" `Term::over` is that folder (hint). The block cursor fades
   (`fade`, 25 frames a second, for a minute after the last key; steady with "Reduce motion"). Dropped, it sends SIGHUP several times: right between fork and exec a signal is lost
 - `src/app/term_ui.rs` – the terminal as third pane on the right (`Pane::Terminal`, a `motion::Pane` and width of its own, also on
-  server tabs), with "Folgen" (setting `terminal_follow`) and "Im Ordner anwenden", chosen in the lab, as are the colours (black, in light mode too) and the font size 10.5. One per window; the shell starts
+  server tabs), with "Folgen" (setting `terminal_follow`) and "Im Ordner anwenden", chosen in the lab. How it looks is in `term_look.rs`: three font sizes to
+  tick (`SIZES`, `LETTERS`; setting `terminal_font`) and four designs (`Skin`, black by default; settings tab "Terminal", setting `terminal_design`),
+  the same in all windows. One per window; the shell starts
   when the pane is first shown, runs on while it is closed, ends with the window (`terminal_keeps_open` asks while a
   program runs; ⌘Q does not ask). While it has the keyboard `terminal_keys` takes the keys out of egui's input at the start of the frame, so
   no shortcut or question acts on them too; only ⌘N, ⌘W, ⌘F1, ⌘, and ⌘Q stay Challenger's. Focus: `Memory::has_focus`, not

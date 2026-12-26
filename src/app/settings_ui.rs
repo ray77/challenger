@@ -9,17 +9,19 @@ pub(super) enum SettingsTab {
     #[default]
     Compression,
     Integration,
+    Terminal,
     Language,
     Fstool,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] = [SettingsTab::Compression, SettingsTab::Integration, SettingsTab::Language, SettingsTab::Fstool];
+    const ALL: [SettingsTab; 5] = [SettingsTab::Compression, SettingsTab::Integration, SettingsTab::Terminal, SettingsTab::Language, SettingsTab::Fstool];
 
     fn label(self) -> &'static str {
         match self {
             SettingsTab::Compression => t("Kompression"),
             SettingsTab::Integration => t("Systemintegration"),
+            SettingsTab::Terminal => t("Terminal"),
             SettingsTab::Language => t("Sprache"),
             SettingsTab::Fstool => "fstool",
         }
@@ -30,6 +32,7 @@ impl SettingsTab {
         Some(match s {
             "compression" => SettingsTab::Compression,
             "integration" => SettingsTab::Integration,
+            "terminal" => SettingsTab::Terminal,
             "language" => SettingsTab::Language,
             "fstool" => SettingsTab::Fstool,
             _ => return None,
@@ -133,6 +136,7 @@ impl ChallengerApp {
                     match tab {
                         SettingsTab::Compression => self.settings_compression(ui),
                         SettingsTab::Integration => self.settings_integration(ui),
+                        SettingsTab::Terminal => settings_terminal(ui, &mut self.terminal.skin),
                         SettingsTab::Language => settings_language(ui),
                         SettingsTab::Fstool => self.settings_fstool(ui),
                     }
@@ -280,6 +284,46 @@ impl ChallengerApp {
             self.show_about = true;
         }
     }
+}
+
+/// The designs of the terminal, each as a small picture of it.
+fn settings_terminal(ui: &mut Ui, chosen: &mut term_look::Skin) {
+    use term_look::Skin;
+    heading(ui, t("Design"));
+    ui.add_space(4.0);
+    let gap = 6.0;
+    let wide = (ui.available_width() - gap * (Skin::ALL.len() - 1) as f32) / Skin::ALL.len() as f32;
+    let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), 118.0), Sense::hover());
+    for (i, skin) in Skin::ALL.into_iter().enumerate() {
+        let card = Rect::from_min_size(all.min + vec2(i as f32 * (wide + gap), 0.0), vec2(wide, all.height()));
+        let resp = ui.interact(card, ui.id().with(("terminal design", i)), Sense::click());
+        if resp.clicked() {
+            *chosen = skin;
+        }
+        let on = *chosen == skin;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, t(skin.name())));
+        let colors = skin.colors(true, &term_ui::ink());
+        let around = card.with_max_y(card.max.y - 24.0);
+        let screen = around.shrink(4.0);
+        let p = ui.painter().with_clip_rect(card.expand(1.0));
+        p.rect_filled(screen, CornerRadius::same(3), colors.back);
+        p.rect_stroke(screen, CornerRadius::same(3), Stroke::new(1.0_f32, if resp.hovered() { c_text() } else { c_border() }), StrokeKind::Inside);
+        if on {
+            // With a gap, since "Amiga" is as blue as this.
+            p.rect_stroke(around, CornerRadius::same(5), Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
+        }
+        let font = FontId::monospace(11.0);
+        let at = |row: f32| screen.min + vec2(10.0, 9.0 + row * 17.0);
+        let after = |row: f32| p.text(at(row), Align2::LEFT_TOP, "> ", font.clone(), colors.prompt).max.x;
+        let x = after(0.0);
+        p.text(pos2(x, at(0.0).y), Align2::LEFT_TOP, "ls", font.clone(), colors.text);
+        p.text(at(1.0), Align2::LEFT_TOP, "README.md", font.clone(), colors.text);
+        let x = after(2.0);
+        p.rect_filled(Rect::from_min_size(pos2(x, at(2.0).y), vec2(7.0, 14.0)), CornerRadius::ZERO, colors.cursor);
+        p.text(pos2(card.center().x, card.max.y - 10.0), Align2::CENTER_CENTER, t(skin.name()), FontId::proportional(13.0), if on { c_text() } else { c_muted() });
+    }
+    ui.add_space(8.0);
+    hint(ui, t("Gilt für das Terminal rechts im Fenster, in allen Fenstern. „Challenger“ ist hell oder dunkel wie das übrige Fenster."));
 }
 
 /// Language: automatic (German only if the system is German), Deutsch, English.

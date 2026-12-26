@@ -37,6 +37,7 @@ mod switch;
 mod take_out;
 mod term;
 mod term_files;
+mod term_look;
 mod term_ui;
 mod unfold;
 mod update_ui;
@@ -4380,7 +4381,7 @@ impl ChallengerApp {
             id: self.own_id("terminal pane"),
             side: motion::Side::Right,
             width: self.terminal_width,
-            range: egui::Rangef::new(260.0, 900.0),
+            range: term_ui::WIDTHS,
             frame: egui::Frame::new().fill(c_bg()).inner_margin(Margin { left: 8, right: 8, top: 4, bottom: 4 }),
             content: 0,
             button: None,
@@ -5574,7 +5575,7 @@ impl ChallengerApp {
                 }
             }
         }
-        // Test aid: CHALLENGER_SHOT_SETTINGS=compression|integration|language|fstool opens the
+        // Test aid: CHALLENGER_SHOT_SETTINGS=compression|integration|terminal|language|fstool opens the
         // settings window at that tab, =menu presses ⌘-, in the menu bar; prints the app menu too.
         if self.frame == 5 {
             if let Ok(v) = std::env::var("CHALLENGER_SHOT_SETTINGS") {
@@ -5985,6 +5986,8 @@ impl ChallengerApp {
             format!("nav_width={}", self.nav_width.round()),
             format!("terminal_width={}", self.terminal_width.round()),
             format!("terminal_follow={}", b(self.terminal.follow)),
+            format!("terminal_font={}", self.terminal.size),
+            format!("terminal_design={}", self.terminal.skin.key()),
             format!(
                 "pane={}",
                 match self.pane {
@@ -6085,10 +6088,16 @@ impl ChallengerApp {
             self.nav_width = w.clamp(150.0, 420.0);
         }
         if let Some(w) = m.get("terminal_width").and_then(|v| v.parse::<f32>().ok()) {
-            self.terminal_width = w.clamp(260.0, 900.0);
+            self.terminal_width = term_ui::WIDTHS.clamp(w);
         }
         if let Some(v) = flag("terminal_follow") {
             self.terminal.follow = v;
+        }
+        if let Some(n) = m.get("terminal_font").and_then(|v| v.parse::<usize>().ok()) {
+            self.terminal.size = n.min(term_look::SIZES.len() - 1);
+        }
+        if let Some(s) = m.get("terminal_design").and_then(|v| term_look::Skin::from_key(v)) {
+            self.terminal.skin = s;
         }
         match m.get("pane").map(|s| s.as_str()) {
             Some("preview") => self.pane = Some(Pane::Preview),
